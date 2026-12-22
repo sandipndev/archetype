@@ -100,10 +100,11 @@ export function FlowsView(props: Props) {
               nState = "blast";
             }
           }
+          const scope = label.includes("::") ? label.split("::")[0] : "";
           nodesMap.set(id, {
             id,
             label: label.split("::").pop() || label,
-            sublabel: `${kind} · ${label.includes("::") ? label.split("::")[0] : ""}`,
+            sublabel: scope ? `${kind} · ${scope}` : kind,
             diffState: nState,
           });
         }

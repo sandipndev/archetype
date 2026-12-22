@@ -1,7 +1,8 @@
-import { For, Show, createSignal } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import { Check, Copy, ExternalLink, FileCode2, X } from "lucide-solid";
 import type { InspectorTarget, SourceLoc, UiPayload } from "../types";
 import { buildGithubUrl, buildVscodeUrl, diffBadgeClass, diffPrefix } from "../helpers";
+import { DiffDetails } from "./DiffDetails";
 
 interface Props {
   payload: UiPayload;
@@ -117,18 +118,10 @@ export function InspectorDrawer(props: Props) {
 
             <Show when={t().details && t().details!.length > 0}>
               <div>
-                <div class="text-[11px] font-semibold uppercase tracking-wide text-[var(--muted-foreground)] mb-1.5">
-                  Details
+                <div class="text-[11px] font-semibold uppercase tracking-wide text-[var(--muted-foreground)] mb-1">
+                  Changes &amp; Details
                 </div>
-                <ul class="space-y-1.5">
-                  <For each={t().details}>
-                    {(d) => (
-                      <li class="rounded border bg-[var(--sidebar)] px-2.5 py-1.5 font-mono text-xs break-words">
-                        {d}
-                      </li>
-                    )}
-                  </For>
-                </ul>
+                <DiffDetails details={t().details!} compact />
               </div>
             </Show>
 

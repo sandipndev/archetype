@@ -26,8 +26,12 @@ interface Props {
   onSelectNode?: (node: GraphNodeSpec) => void;
 }
 
-const NODE_W = 220;
-const NODE_H = 54;
+const NODE_H = 58;
+
+function measureNodeWidth(n: GraphNodeSpec): number {
+  const maxChars = Math.max(n.label.length, (n.sublabel?.length ?? 0) * 0.85);
+  return Math.max(220, Math.min(360, Math.round(maxChars * 7.8 + 36)));
+}
 
 export function DagreGraph(props: Props) {
   const [scale, setScale] = createSignal(1);
@@ -39,17 +43,18 @@ export function DagreGraph(props: Props) {
     const g = new dagre.graphlib.Graph();
     g.setGraph({
       rankdir: props.rankdir ?? "LR",
-      nodesep: 28,
-      ranksep: 64,
-      marginx: 24,
-      marginy: 24,
+      nodesep: 36,
+      ranksep: 165,
+      marginx: 40,
+      marginy: 40,
     });
     g.setDefaultEdgeLabel(() => ({}));
 
-    const nodeMap = new Map<string, GraphNodeSpec>();
+    const nodeMap = new Map<string, { spec: GraphNodeSpec; width: number }>();
     for (const n of props.nodes) {
-      nodeMap.set(n.id, n);
-      g.setNode(n.id, { width: NODE_W, height: NODE_H });
+      const width = measureNodeWidth(n);
+      nodeMap.set(n.id, { spec: n, width });
+      g.setNode(n.id, { width, height: NODE_H });
     }
     for (const e of props.edges) {
       if (nodeMap.has(e.from) && nodeMap.has(e.to)) {
@@ -61,9 +66,11 @@ export function DagreGraph(props: Props) {
 
     const laidNodes = props.nodes.map((n) => {
       const pos = g.node(n.id);
+      const width = nodeMap.get(n.id)!.width;
       return {
         spec: n,
-        x: (pos?.x ?? 0) - NODE_W / 2,
+        width,
+        x: (pos?.x ?? 0) - width / 2,
         y: (pos?.y ?? 0) - NODE_H / 2,
       };
     });
@@ -77,14 +84,19 @@ export function DagreGraph(props: Props) {
           pts.length >= 2
             ? pts.map((p, idx) => `${idx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ")
             : "";
-        const mid = pts[Math.floor(pts.length / 2)] ?? { x: 0, y: 0 };
+        const first = pts[0] ?? { x: 0, y: 0 };
+        const last = pts[pts.length - 1] ?? first;
+        const mid =
+          pts.length === 2
+            ? { x: (first.x + last.x) / 2, y: (first.y + last.y) / 2 }
+            : pts[Math.floor(pts.length / 2)] ?? first;
         return { spec: e, d, mid };
       });
 
     const graphMeta = g.graph();
     return {
-      width: Math.max((graphMeta?.width ?? 600) + 48, 600),
-      height: Math.max((graphMeta?.height ?? 360) + 48, 360),
+      width: Math.max((graphMeta?.width ?? 600) + 80, 600),
+      height: Math.max((graphMeta?.height ?? 360) + 80, 360),
       nodes: laidNodes,
       edges: laidEdges,
     };
@@ -282,16 +294,35 @@ export function DagreGraph(props: Props) {
                       opacity={edge.spec.diffState ? 0.95 : 0.65}
                     />
                     <Show when={edge.spec.label}>
-                      <text
-                        x={edge.mid.x}
-                        y={edge.mid.y - 5}
-                        text-anchor="middle"
-                        class="text-[10px] font-mono fill-[var(--muted-foreground)]"
-                      >
-                        {edge.spec.label!.length > 26
-                          ? `${edge.spec.label!.slice(0, 24)}…`
-                          : edge.spec.label}
-                      </text>
+                      {(() => {
+                        const text =
+                          edge.spec.label!.length > 28
+                            ? `${edge.spec.label!.slice(0, 26)}…`
+                            : edge.spec.label!;
+                        const pillW = Math.max(64, text.length * 6.4 + 14);
+                        return (
+                          <g transform={`translate(${edge.mid.x}, ${edge.mid.y - 16})`}>
+                            <rect
+                              x={-pillW / 2}
+                              y={-10}
+                              width={pillW}
+                              height={18}
+                              rx="9"
+                              fill="var(--card)"
+                              stroke="var(--border)"
+                              stroke-width="1"
+                            />
+                            <text
+                              x="0"
+                              y="2"
+                              text-anchor="middle"
+                              class="text-[10px] font-mono fill-[var(--muted-foreground)]"
+                            >
+                              {text}
+                            </text>
+                          </g>
+                        );
+                      })()}
                     </Show>
                   </g>
                 );
@@ -302,12 +333,12 @@ export function DagreGraph(props: Props) {
               {(node) => {
                 const st = nodeStyle(node.spec);
                 const shortLabel =
-                  node.spec.label.length > 28
-                    ? `${node.spec.label.slice(0, 26)}…`
+                  node.spec.label.length > 42
+                    ? `${node.spec.label.slice(0, 40)}…`
                     : node.spec.label;
                 const shortSub =
-                  node.spec.sublabel && node.spec.sublabel.length > 32
-                    ? `${node.spec.sublabel.slice(0, 30)}…`
+                  node.spec.sublabel && node.spec.sublabel.length > 44
+                    ? `${node.spec.sublabel.slice(0, 42)}…`
                     : node.spec.sublabel;
                 return (
                   <g
@@ -320,27 +351,27 @@ export function DagreGraph(props: Props) {
                     }}
                   >
                     <rect
-                      width={NODE_W}
+                      width={node.width}
                       height={NODE_H}
-                      rx="8"
-                      ry="8"
+                      rx="10"
+                      ry="10"
                       fill={st.fill}
                       stroke={st.stroke}
                       stroke-width={node.spec.diffState ? 2 : 1.2}
                       stroke-dasharray={st.dash}
                     />
                     <text
-                      x="12"
-                      y={shortSub ? 22 : 31}
-                      class="text-[12px] font-medium fill-[var(--foreground)]"
+                      x="14"
+                      y={shortSub ? 24 : 33}
+                      class="text-[12px] font-semibold fill-[var(--foreground)]"
                       text-decoration={st.strike ? "line-through" : undefined}
                     >
                       {shortLabel}
                     </text>
                     <Show when={shortSub}>
                       <text
-                        x="12"
-                        y="39"
+                        x="14"
+                        y="42"
                         class="text-[10px] font-mono fill-[var(--muted-foreground)]"
                       >
                         {shortSub}

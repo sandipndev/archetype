@@ -104,8 +104,9 @@ pub fn diff(
                 }
                 if br.rejection_family != hr.rejection_family {
                     details.push(format!(
-                        "rejects_family: {:?} -> {:?}",
-                        br.rejection_family, hr.rejection_family
+                        "rejects_family: {} -> {}",
+                        br.rejection_family.as_deref().unwrap_or("none"),
+                        hr.rejection_family.as_deref().unwrap_or("none")
                     ));
                 }
                 out.boundaries_and_authz.push(DiffItem {
@@ -286,17 +287,56 @@ fn diff_crate(
                 {
                     let mut details = Vec::new();
                     if be.fields != he.fields {
-                        details.push(format!(
-                            "fields: {} -> {}",
-                            be.fields.len(),
-                            he.fields.len()
-                        ));
+                        let bf: BTreeMap<_, _> = be.fields.iter().map(|f| (&f.name, f)).collect();
+                        let hf: BTreeMap<_, _> = he.fields.iter().map(|f| (&f.name, f)).collect();
+                        for fname in bf.keys().chain(hf.keys()).cloned().collect::<BTreeSet<_>>() {
+                            match (bf.get(fname), hf.get(fname)) {
+                                (None, Some(f)) => details.push(format!(
+                                    "+ field {} {}: {}",
+                                    f.vis.as_str(),
+                                    f.name,
+                                    f.ty
+                                )),
+                                (Some(f), None) => details.push(format!(
+                                    "- field {} {}: {}",
+                                    f.vis.as_str(),
+                                    f.name,
+                                    f.ty
+                                )),
+                                (Some(o), Some(n)) if o != n => details
+                                    .push(format!("~ field {}: {} -> {}", n.name, o.ty, n.ty)),
+                                _ => {}
+                            }
+                        }
                     }
                     if be.nested != he.nested {
                         details.push("nested child entities changed".to_string());
                     }
                     if be.hydration != he.hydration {
-                        details.push("TryFromEvents hydration map changed".to_string());
+                        for ev in be
+                            .hydration
+                            .keys()
+                            .chain(he.hydration.keys())
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                        {
+                            match (be.hydration.get(&ev), he.hydration.get(&ev)) {
+                                (None, Some(fs)) => details.push(format!(
+                                    "+ hydrate {ev} -> {}",
+                                    fs.iter().cloned().collect::<Vec<_>>().join(", ")
+                                )),
+                                (Some(fs), None) => details.push(format!(
+                                    "- hydrate {ev} -> {}",
+                                    fs.iter().cloned().collect::<Vec<_>>().join(", ")
+                                )),
+                                (Some(o), Some(n)) if o != n => details.push(format!(
+                                    "~ hydrate {ev}: {} -> {}",
+                                    o.iter().cloned().collect::<Vec<_>>().join(", "),
+                                    n.iter().cloned().collect::<Vec<_>>().join(", ")
+                                )),
+                                _ => {}
+                            }
+                        }
                     }
                     out.invariants.push(DiffItem {
                         kind: ChangeKind::Modified,
@@ -413,8 +453,9 @@ fn diff_crate(
                 let mut details = Vec::new();
                 if br.post_persist_hook != hr.post_persist_hook {
                     details.push(format!(
-                        "post_persist_hook: {:?} -> {:?}",
-                        br.post_persist_hook, hr.post_persist_hook
+                        "post_persist_hook: {} -> {}",
+                        br.post_persist_hook.as_deref().unwrap_or("none"),
+                        hr.post_persist_hook.as_deref().unwrap_or("none")
                     ));
                 }
                 if br.columns != hr.columns {
@@ -515,13 +556,35 @@ fn diff_crate(
                 summary: format!("template {code}"),
                 details: Vec::new(),
             }),
-            (Some(bt), Some(ht)) if bt != ht => out.ledger.push(DiffItem {
-                kind: ChangeKind::Modified,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("template {code}"),
-                details: vec![format!("legs: {} -> {}", bt.legs.len(), ht.legs.len())],
-            }),
+            (Some(bt), Some(ht)) if bt != ht => {
+                let mut details = Vec::new();
+                for leg in &bt.legs {
+                    if !ht.legs.contains(leg) {
+                        details.push(format!(
+                            "- leg {} {} [{}]",
+                            leg.direction, leg.account, leg.layer
+                        ));
+                    }
+                }
+                for leg in &ht.legs {
+                    if !bt.legs.contains(leg) {
+                        details.push(format!(
+                            "+ leg {} {} [{}]",
+                            leg.direction, leg.account, leg.layer
+                        ));
+                    }
+                }
+                if details.is_empty() {
+                    details.push(format!("legs: {} -> {}", bt.legs.len(), ht.legs.len()));
+                }
+                out.ledger.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("template {code}"),
+                    details,
+                });
+            }
             _ => {}
         }
     }
@@ -567,9 +630,17 @@ fn diff_crate(
                 });
             }
             (Some(bp), Some(hp)) if bp != hp => {
-                for m in hp.mappings.iter().chain(bp.mappings.iter()) {
-                    if !bp.mappings.contains(m) || !hp.mappings.contains(m) {
+                let mut details = Vec::new();
+                for m in &bp.mappings {
+                    if !hp.mappings.contains(m) {
                         touched_public_events.insert(m.target_event.clone());
+                        details.push(format!("- {} => {}", m.source_event, m.target_event));
+                    }
+                }
+                for m in &hp.mappings {
+                    if !bp.mappings.contains(m) {
+                        touched_public_events.insert(m.target_event.clone());
+                        details.push(format!("+ {} => {}", m.source_event, m.target_event));
                     }
                 }
                 out.events_and_effects.push(DiffItem {
@@ -577,11 +648,7 @@ fn diff_crate(
                     node_id: id,
                     crate_name: crate_name.to_string(),
                     summary: format!("publisher {name}"),
-                    details: vec![format!(
-                        "projections: {} -> {}",
-                        bp.mappings.len(),
-                        hp.mappings.len()
-                    )],
+                    details,
                 });
             }
             _ => {}
@@ -633,19 +700,69 @@ fn diff_crate(
                     ));
                 }
                 if be.hosts != he.hosts {
-                    details.push(format!("hosts: {:?} -> {:?}", be.hosts, he.hosts));
+                    for h in be.hosts.difference(&he.hosts) {
+                        details.push(format!("- host {h}"));
+                    }
+                    for h in he.hosts.difference(&be.hosts) {
+                        details.push(format!("+ host {h}"));
+                    }
+                }
+                if be.args_type != he.args_type {
+                    details.push(format!("args: {} -> {}", be.args_type, he.args_type));
+                }
+                if be.done_type != he.done_type {
+                    details.push(format!("done: {} -> {}", be.done_type, he.done_type));
+                }
+                if be.error_type != he.error_type {
+                    details.push(format!("error: {} -> {}", be.error_type, he.error_type));
+                }
+                if be.phases != he.phases {
+                    details.push(format!(
+                        "phases: [{}] -> [{}]",
+                        be.phases.join(" -> "),
+                        he.phases.join(" -> ")
+                    ));
                 }
                 if be.authz_mints != he.authz_mints {
                     details.push("authz mints changed".to_string());
                 }
                 if be.spawned_effects != he.spawned_effects {
+                    for s in be.spawned_effects.difference(&he.spawned_effects) {
+                        details.push(format!("- spawn {s}"));
+                    }
+                    for s in he.spawned_effects.difference(&be.spawned_effects) {
+                        details.push(format!("+ spawn {s}"));
+                    }
+                }
+                if be.called_services != he.called_services {
+                    for s in be.called_services.difference(&he.called_services) {
+                        details.push(format!("- calls {s}"));
+                    }
+                    for s in he.called_services.difference(&be.called_services) {
+                        details.push(format!("+ calls {s}"));
+                    }
+                }
+                if be.inline_calls != he.inline_calls {
+                    for s in be.inline_calls.difference(&he.inline_calls) {
+                        details.push(format!("- inline {s}"));
+                    }
+                    for s in he.inline_calls.difference(&be.inline_calls) {
+                        details.push(format!("+ inline {s}"));
+                    }
+                }
+                if be.queue_expr != he.queue_expr {
                     details.push(format!(
-                        "spawns: {:?} -> {:?}",
-                        be.spawned_effects, he.spawned_effects
+                        "queue: {} -> {}",
+                        be.queue_expr.as_deref().unwrap_or("none"),
+                        he.queue_expr.as_deref().unwrap_or("none")
                     ));
                 }
-                if be.error_type != he.error_type {
-                    details.push(format!("error: {} -> {}", be.error_type, he.error_type));
+                if be.dedup_key_expr != he.dedup_key_expr {
+                    details.push(format!(
+                        "dedup: {} -> {}",
+                        be.dedup_key_expr.as_deref().unwrap_or("none"),
+                        he.dedup_key_expr.as_deref().unwrap_or("none")
+                    ));
                 }
                 if be.uses_io_permit != he.uses_io_permit {
                     details.push(format!(
@@ -681,10 +798,21 @@ fn diff_crate(
                 node_id: id,
                 crate_name: crate_name.to_string(),
                 summary: format!(
-                    "trigger \"{}\" ({name}) -> {:?}",
-                    t.subscriber, t.target_effect
+                    "trigger \"{}\" ({name}) -> {}",
+                    t.subscriber,
+                    t.target_effect.as_deref().unwrap_or("unresolved")
                 ),
-                details: Vec::new(),
+                details: t
+                    .matched_events
+                    .iter()
+                    .map(|m| {
+                        let ev = match &m.event_enum {
+                            Some(e) => format!("{e}::{}", m.variant),
+                            None => m.variant.clone(),
+                        };
+                        format!("on {ev}")
+                    })
+                    .collect(),
             }),
             (Some(t), None) => out.events_and_effects.push(DiffItem {
                 kind: ChangeKind::Removed,
@@ -693,16 +821,38 @@ fn diff_crate(
                 summary: format!("trigger \"{}\" ({name})", t.subscriber),
                 details: Vec::new(),
             }),
-            (Some(bt), Some(ht)) if bt != ht => out.events_and_effects.push(DiffItem {
-                kind: ChangeKind::Modified,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("trigger \"{}\" ({name})", ht.subscriber),
-                details: vec![format!(
-                    "target: {:?} -> {:?}",
-                    bt.target_effect, ht.target_effect
-                )],
-            }),
+            (Some(bt), Some(ht)) if bt != ht => {
+                let mut details = Vec::new();
+                if bt.target_effect != ht.target_effect {
+                    details.push(format!(
+                        "target: {} -> {}",
+                        bt.target_effect.as_deref().unwrap_or("unresolved"),
+                        ht.target_effect.as_deref().unwrap_or("unresolved")
+                    ));
+                }
+                if bt.channel != ht.channel {
+                    details.push(format!("channel: {} -> {}", bt.channel, ht.channel));
+                }
+                if bt.matched_events != ht.matched_events {
+                    for m in &bt.matched_events {
+                        if !ht.matched_events.contains(m) {
+                            details.push(format!("- on {}", m.variant));
+                        }
+                    }
+                    for m in &ht.matched_events {
+                        if !bt.matched_events.contains(m) {
+                            details.push(format!("+ on {}", m.variant));
+                        }
+                    }
+                }
+                out.events_and_effects.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("trigger \"{}\" ({name})", ht.subscriber),
+                    details,
+                });
+            }
             _ => {}
         }
     }
@@ -733,19 +883,36 @@ fn diff_crate(
                 summary: format!("rejection {name}"),
                 details: Vec::new(),
             }),
-            (Some(br), Some(hr)) if br != hr => out.invariants.push(DiffItem {
-                kind: ChangeKind::Modified,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("rejection {name}"),
-                details: vec![format!(
-                    "codes: {} -> {}, delegates: {:?} -> {:?}",
-                    br.codes.len(),
-                    hr.codes.len(),
-                    br.delegates,
-                    hr.delegates
-                )],
-            }),
+            (Some(br), Some(hr)) if br != hr => {
+                let mut details = Vec::new();
+                let bc: BTreeSet<&str> = br.codes.iter().map(|c| c.code.as_str()).collect();
+                let hc: BTreeSet<&str> = hr.codes.iter().map(|c| c.code.as_str()).collect();
+                for c in bc.difference(&hc) {
+                    details.push(format!("- code {c}"));
+                }
+                for c in hc.difference(&bc) {
+                    details.push(format!("+ code {c}"));
+                }
+                for d in br.delegates.difference(&hr.delegates) {
+                    details.push(format!("- delegate {d}"));
+                }
+                for d in hr.delegates.difference(&br.delegates) {
+                    details.push(format!("+ delegate {d}"));
+                }
+                for c in br.composes.difference(&hr.composes) {
+                    details.push(format!("- compose {c}"));
+                }
+                for c in hr.composes.difference(&br.composes) {
+                    details.push(format!("+ compose {c}"));
+                }
+                out.invariants.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("rejection {name}"),
+                    details,
+                });
+            }
             _ => {}
         }
     }
@@ -833,13 +1000,24 @@ fn diff_crate(
                             details.push("authz checks changed".to_string());
                         }
                         if bm.scopes != hm.scopes {
-                            details.push(format!("scopes: {:?} -> {:?}", bm.scopes, hm.scopes));
+                            for s in bm.scopes.difference(&hm.scopes) {
+                                details.push(format!("- scope {s}"));
+                            }
+                            for s in hm.scopes.difference(&bm.scopes) {
+                                details.push(format!("+ scope {s}"));
+                            }
                         }
                         if bm.ledger_posts != hm.ledger_posts {
-                            details.push(format!(
-                                "ledger_posts: {:?} -> {:?}",
-                                bm.ledger_posts, hm.ledger_posts
-                            ));
+                            for l in &bm.ledger_posts {
+                                if !hm.ledger_posts.contains(l) {
+                                    details.push(format!("- ledger_post {l}"));
+                                }
+                            }
+                            for l in &hm.ledger_posts {
+                                if !bm.ledger_posts.contains(l) {
+                                    details.push(format!("+ ledger_post {l}"));
+                                }
+                            }
                         }
                         if !details.is_empty() {
                             out.boundaries_and_authz.push(DiffItem {
@@ -948,35 +1126,50 @@ fn diff_entity_methods(
                 }
                 let mut details = Vec::new();
                 if bm.idempotent_if != hm.idempotent_if {
-                    details.push(format!(
-                        "idempotent_if: {:?} -> {:?}",
-                        bm.idempotent_if, hm.idempotent_if
-                    ));
-                }
-                if bm.guards != hm.guards {
-                    for g in &hm.guards {
-                        if !bm.guards.contains(g) {
-                            details.push(format!("+ reject {} when {}", g.rejection, g.condition));
+                    for old in &bm.idempotent_if {
+                        if !hm.idempotent_if.contains(old) {
+                            details.push(format!("- idempotent_if: {old}"));
                         }
                     }
+                    for new in &hm.idempotent_if {
+                        if !bm.idempotent_if.contains(new) {
+                            details.push(format!("+ idempotent_if: {new}"));
+                        }
+                    }
+                }
+                if bm.guards != hm.guards {
                     for g in &bm.guards {
                         if !hm.guards.contains(g) {
                             details.push(format!("- reject {} when {}", g.rejection, g.condition));
                         }
                     }
+                    for g in &hm.guards {
+                        if !bm.guards.contains(g) {
+                            details.push(format!("+ reject {} when {}", g.rejection, g.condition));
+                        }
+                    }
                 }
                 if bm.emitted_events != hm.emitted_events {
-                    details.push(format!(
-                        "emits: {:?} -> {:?}",
-                        bm.emitted_events
-                            .iter()
-                            .map(|e| &e.variant)
-                            .collect::<Vec<_>>(),
-                        hm.emitted_events
-                            .iter()
-                            .map(|e| &e.variant)
-                            .collect::<Vec<_>>()
-                    ));
+                    let b_ev: Vec<&str> = bm
+                        .emitted_events
+                        .iter()
+                        .map(|e| e.variant.as_str())
+                        .collect();
+                    let h_ev: Vec<&str> = hm
+                        .emitted_events
+                        .iter()
+                        .map(|e| e.variant.as_str())
+                        .collect();
+                    for v in &b_ev {
+                        if !h_ev.contains(v) {
+                            details.push(format!("- emit {v}"));
+                        }
+                    }
+                    for v in &h_ev {
+                        if !b_ev.contains(v) {
+                            details.push(format!("+ emit {v}"));
+                        }
+                    }
                 }
                 if bm.return_type != hm.return_type {
                     details.push(format!("return: {} -> {}", bm.return_type, hm.return_type));

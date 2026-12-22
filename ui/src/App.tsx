@@ -18,7 +18,7 @@ import { FlowsView } from "./components/FlowsView";
 import { BoundariesView } from "./components/BoundariesView";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { CommandPalette, type SearchHit } from "./components/CommandPalette";
-import { lookupLocs } from "./helpers";
+import { formatGitRef, lookupLocs } from "./helpers";
 
 type TabKey = "overview" | "entities" | "accounting" | "flows" | "boundaries";
 
@@ -101,29 +101,42 @@ export function App() {
         <div class="min-h-screen flex flex-col">
           {/* Top Navigation Bar */}
           <header class="sticky top-0 z-20 flex h-12 items-center justify-between gap-3 border-b bg-[var(--card)]/95 px-4 backdrop-blur">
-            <div class="flex items-center gap-3 min-w-0">
-              <div class="flex items-center gap-2 font-semibold text-sm">
+            <div class="flex items-center gap-3 min-w-0 shrink-0">
+              <div class="flex items-center gap-2 font-semibold text-sm shrink-0">
                 <span class="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold">
                   A
                 </span>
                 <span>archetype</span>
               </div>
-              <span class="hidden sm:inline-flex items-center gap-1.5 rounded-full border bg-[var(--sidebar)] px-2.5 py-0.5 font-mono text-[11px] truncate">
+              <span
+                class="hidden sm:inline-flex items-center gap-1.5 rounded-full border bg-[var(--sidebar)] px-2.5 py-0.5 font-mono text-[11px] whitespace-nowrap"
+                title={
+                  p().mode === "diff" && p().diff
+                    ? `${p().atlas.repo_name}: ${p().diff!.base_ref} .. ${p().diff!.head_ref}`
+                    : `${p().atlas.repo_name} @ ${p().atlas.git_ref}`
+                }
+              >
                 <Show
                   when={p().mode === "diff" && p().diff}
                   fallback={
                     <>
-                      {p().atlas.repo_name} @ {p().atlas.git_ref}
+                      <span class="font-semibold">{p().atlas.repo_name}</span>
+                      <span class="text-[var(--muted-foreground)]">
+                        @ {formatGitRef(p().atlas.git_ref)}
+                      </span>
                     </>
                   }
                 >
-                  <GitCompareArrows class="h-3 w-3 text-[var(--primary)]" />
-                  {p().atlas.repo_name} · {p().diff!.base_ref} .. {p().diff!.head_ref}
+                  <GitCompareArrows class="h-3 w-3 shrink-0 text-[var(--primary)]" />
+                  <span class="font-semibold">{p().atlas.repo_name}</span>
+                  <span class="text-[var(--muted-foreground)]">
+                    {formatGitRef(p().diff!.base_ref)} → {formatGitRef(p().diff!.head_ref)}
+                  </span>
                 </Show>
               </span>
             </div>
 
-            <nav class="flex items-center gap-1">
+            <nav class="flex items-center gap-1 shrink-0">
               {(
                 [
                   ["overview", p().mode === "diff" ? "Diff Overview" : "Overview", LayoutDashboard],
@@ -135,14 +148,14 @@ export function App() {
               ).map(([key, label, Icon]) => (
                 <button
                   type="button"
-                  class={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                  class={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
                     tab() === key
                       ? "bg-[var(--primary)] text-[var(--primary-foreground)]"
                       : "text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
                   }`}
                   onClick={() => setTab(key)}
                 >
-                  <Icon class="h-3.5 w-3.5" />
+                  <Icon class="h-3.5 w-3.5 shrink-0" />
                   <span class="hidden md:inline">{label}</span>
                 </button>
               ))}
@@ -178,9 +191,9 @@ export function App() {
                 <OverviewView
                   payload={p()}
                   onInspect={setInspector}
-                  onSelectCrate={(cname, nextTab) => {
+                  onSelectCrate={(cname, nextTab, entityName) => {
                     setSelectedCrate(cname);
-                    setSelectedEntity(null);
+                    setSelectedEntity(entityName ?? null);
                     setTab(nextTab ?? "entities");
                   }}
                 />
