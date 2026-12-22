@@ -766,7 +766,11 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
         diff.repo_name, diff.base_ref, diff.head_ref
     ));
     w.writeln(&format!(
-        "# changes: invariants={} ledger={} events_and_effects={} boundaries_and_authz={} escape_hatches={} plans={} blast_radius={}",
+        "# summary: use_cases={} reroutes={} crate_deps={} internal_logic={} | invariants={} ledger={} events_and_effects={} boundaries_and_authz={} escape_hatches={} plans={} blast_radius={}",
+        diff.use_cases.len(),
+        diff.reroutes.len(),
+        diff.crate_deps.len(),
+        diff.internal_changes.len(),
         diff.invariants.len(),
         diff.ledger.len(),
         diff.events_and_effects.len(),
@@ -780,6 +784,78 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
     if diff.is_empty() {
         w.writeln("no domain model changes detected.");
         return w.finish();
+    }
+
+    if !diff.crate_deps.is_empty() {
+        w.writeln("crate_dependencies:");
+        for d in &diff.crate_deps {
+            w.writeln(&format!(
+                "  {} {} -> {}",
+                d.kind.prefix(),
+                d.from_crate,
+                d.to_crate
+            ));
+        }
+        w.blank();
+    }
+
+    if !diff.reroutes.is_empty() {
+        w.writeln("rerouted_call_paths:");
+        for r in &diff.reroutes {
+            let ln = w.writeln(&format!("  ~ [{}] {}", r.crate_name, r.display));
+            if let Some(entry) = dmap.entries.get_mut(&r.node_id) {
+                entry.output_line = Some(ln);
+            }
+            for rem in &r.removed_edges {
+                w.writeln(&format!("      - {rem}"));
+            }
+            for add in &r.added_edges {
+                w.writeln(&format!("      + {add}"));
+            }
+        }
+        w.blank();
+    }
+
+    if !diff.use_cases.is_empty() {
+        w.writeln("affected_use_cases:");
+        for uc in &diff.use_cases {
+            let tags = if uc.summary_tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", uc.summary_tags.join("; "))
+            };
+            let ln = w.writeln(&format!(
+                "  [{}] [{}] {}{}",
+                uc.impact.label(),
+                uc.crate_name,
+                uc.display,
+                tags
+            ));
+            if let Some(entry) = dmap.entries.get_mut(&uc.entry_id) {
+                entry.output_line = Some(ln);
+            }
+            for path in &uc.witness_paths {
+                w.writeln(&format!("      path: {}", path.join(" -> ")));
+            }
+            if !uc.touched_configs.is_empty() {
+                w.writeln(&format!("      configs: {}", uc.touched_configs.join(", ")));
+            }
+        }
+        w.blank();
+    }
+
+    if !diff.internal_changes.is_empty() {
+        w.writeln("internal_logic_changes (verify in Rust):");
+        for ic in &diff.internal_changes {
+            let ln = w.writeln(&format!("  ~ [{}] {}", ic.crate_name, ic.display));
+            if let Some(entry) = dmap.entries.get_mut(&ic.node_id) {
+                entry.output_line = Some(ln);
+            }
+            if !ic.reached_by.is_empty() {
+                w.writeln(&format!("      reached_by: {}", ic.reached_by.join(", ")));
+            }
+        }
+        w.blank();
     }
 
     render_diff_bucket(&mut w, dmap, "invariants", &diff.invariants);

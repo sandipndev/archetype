@@ -4,6 +4,8 @@ use archetype_hooks::FileFacts;
 use archetype_ir::{CausalEdge, CrateModel, DomainAtlas, PublicEventModule, SourceMap};
 use archetype_loader::LoadedRepo;
 
+mod callgraph;
+
 pub fn link(
     repo: &LoadedRepo,
     active_hooks: BTreeSet<String>,
@@ -24,6 +26,7 @@ pub fn link(
     }
 
     let mut const_table: BTreeMap<String, String> = BTreeMap::new();
+    let mut crate_const_table: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut job_effect_args: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     let mut pending_impls: Vec<(String, archetype_hooks::es_entity::EntityImplFragment)> =
         Vec::new();
@@ -31,10 +34,22 @@ pub fn link(
     let mut pending_hydrations: Vec<(String, String, BTreeMap<String, BTreeSet<String>>)> =
         Vec::new();
     let mut raw_pub_modules: Vec<PublicEventModule> = Vec::new();
+    let mut all_struct_types: Vec<(String, archetype_hooks::callgraph::StructTypeFact)> =
+        Vec::new();
+    let mut all_fn_calls: Vec<(String, archetype_hooks::callgraph::FnCallFact)> = Vec::new();
 
     for f in facts {
         for (k, v) in f.const_strings {
+            crate_const_table
+                .entry((f.crate_name.clone(), k.clone()))
+                .or_insert_with(|| v.clone());
             const_table.entry(k).or_insert(v);
+        }
+        for st in f.struct_types {
+            all_struct_types.push((f.crate_name.clone(), st));
+        }
+        for fc in f.fn_calls {
+            all_fn_calls.push((f.crate_name.clone(), fc));
         }
         for (k, v) in f.job_effect_args {
             job_effect_args.insert(k, v);
@@ -185,9 +200,9 @@ pub fn link(
 
     // Resolve $const:FOO references & attach JobEffectArgs
     let mut effect_struct_to_name: BTreeMap<String, String> = BTreeMap::new();
-    for cm in atlas.crates.values_mut() {
+    for (cname, cm) in atlas.crates.iter_mut() {
         for eff in cm.effects.values_mut() {
-            eff.name = resolve_const(&eff.name, &const_table);
+            eff.name = resolve_const(cname, &eff.name, &crate_const_table, &const_table);
             effect_struct_to_name.insert(eff.struct_name.clone(), eff.name.clone());
             let args_key = eff
                 .args_type
@@ -200,18 +215,18 @@ pub fn link(
             }
         }
         for tr in cm.triggers.values_mut() {
-            tr.subscriber = resolve_const(&tr.subscriber, &const_table);
+            tr.subscriber = resolve_const(cname, &tr.subscriber, &crate_const_table, &const_table);
         }
         for sw in cm.sweeps.values_mut() {
-            sw.name = resolve_const(&sw.name, &const_table);
+            sw.name = resolve_const(cname, &sw.name, &crate_const_table, &const_table);
         }
         for lt in cm.ledger_templates.values_mut() {
-            lt.code = resolve_const(&lt.code, &const_table);
+            lt.code = resolve_const(cname, &lt.code, &crate_const_table, &const_table);
             if let Some(et) = &lt.entity_type {
-                lt.entity_type = Some(resolve_const(et, &const_table));
+                lt.entity_type = Some(resolve_const(cname, et, &crate_const_table, &const_table));
             }
             if let Some(desc) = &lt.description {
-                lt.description = Some(resolve_const(desc, &const_table));
+                lt.description = Some(resolve_const(cname, desc, &crate_const_table, &const_table));
             }
         }
         cm.hosts.sort();
@@ -283,6 +298,9 @@ pub fn link(
         }
     }
 
+    // Build end-to-end typed call graph across entry points, services, entities, configs & ledger
+    callgraph::build_call_graph(&mut atlas, &mut sourcemap, all_struct_types, all_fn_calls);
+
     // Prune empty non-domain crates so output stays crisp
     atlas.crates.retain(|_, cm| !cm.is_empty());
 
@@ -296,8 +314,20 @@ pub fn link(
     (atlas, sourcemap)
 }
 
-fn resolve_const(val: &str, table: &BTreeMap<String, String>) -> String {
+fn resolve_const(
+    crate_name: &str,
+    val: &str,
+    crate_table: &BTreeMap<(String, String), String>,
+    table: &BTreeMap<String, String>,
+) -> String {
     if let Some(ident) = val.strip_prefix("$const:") {
+        if let Some(v) = crate_table.get(&(crate_name.to_string(), ident.to_string())) {
+            return v.clone();
+        }
+        // Never resolve generic associated const names like `NAME` globally across unrelated crates
+        if matches!(ident, "NAME" | "KEY" | "SUBSCRIBER" | "CODE") {
+            return val.to_string();
+        }
         table.get(ident).cloned().unwrap_or_else(|| val.to_string())
     } else {
         val.to_string()

@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod diff;
 pub use diff::{
-    BlastRadiusItem, ChangeKind, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainDiff,
+    BlastRadiusItem, CallPathReroute, ChangeKind, CrateDepChange, DiffItem, DiffSourceMap,
+    DiffSourceMapEntry, DomainDiff, InternalLogicChange, UseCaseImpact, UseCaseImpactKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +103,7 @@ pub struct DomainAtlas {
     pub causal_edges: Vec<CausalEdge>,
     pub routes: Vec<IngressRoute>,
     pub plans: PlansModel,
+    pub call_graph: CallGraph,
     pub warnings: Vec<ParserWarning>,
 }
 
@@ -116,6 +118,7 @@ impl DomainAtlas {
             causal_edges: Vec::new(),
             routes: Vec::new(),
             plans: PlansModel::default(),
+            call_graph: CallGraph::default(),
             warnings: Vec::new(),
         }
     }
@@ -518,8 +521,10 @@ pub struct ValueInvariantModel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainConfigModel {
     pub key: String,
+    pub struct_name: Option<String>,
     pub ty: String,
     pub visibility: String,
+    pub fields: Vec<FieldModel>,
     pub default_expr: Option<String>,
 }
 
@@ -579,4 +584,81 @@ pub struct ParserWarning {
     pub crate_name: String,
     pub message: String,
     pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallGraph {
+    pub nodes: BTreeMap<String, CallNode>,
+    pub edges: Vec<CallEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallNode {
+    pub id: String,
+    pub kind: CallNodeKind,
+    pub crate_name: String,
+    pub display: String,
+    pub is_entry_point: bool,
+    pub body_hash: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallNodeKind {
+    Route,
+    Effect,
+    Trigger,
+    SurfaceFn,
+    ServiceFn,
+    EntityFn,
+    HelperFn,
+    Config,
+    LedgerTemplate,
+}
+
+impl CallNodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Effect => "effect",
+            Self::Trigger => "trigger",
+            Self::SurfaceFn => "surface",
+            Self::ServiceFn => "service",
+            Self::EntityFn => "entity",
+            Self::HelperFn => "fn",
+            Self::Config => "config",
+            Self::LedgerTemplate => "ledger",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEdgeKind {
+    Calls,
+    ConfigRead,
+    ConfigWrite,
+    SpawnsEffect,
+    TriggersEffect,
+    LedgerPost,
+}
+
+impl CallEdgeKind {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Calls => "calls",
+            Self::ConfigRead => "reads",
+            Self::ConfigWrite => "writes",
+            Self::SpawnsEffect => "spawns",
+            Self::TriggersEffect => "triggers",
+            Self::LedgerPost => "posts",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: CallEdgeKind,
 }

@@ -25,6 +25,7 @@ impl Deref for ParsedFile<'_> {
 
 pub mod ast_util;
 pub mod cala;
+pub mod callgraph;
 pub mod decision_policy;
 pub mod effects;
 pub mod errlanes;
@@ -70,6 +71,8 @@ pub struct FileFacts {
     pub pii_erasure_phases: Vec<PlanPhase>,
     pub escape_hatches: Vec<EscapeHatch>,
     pub causal_edges: Vec<CausalEdge>,
+    pub struct_types: Vec<callgraph::StructTypeFact>,
+    pub fn_calls: Vec<callgraph::FnCallFact>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,
 }
@@ -114,6 +117,7 @@ pub fn run_all_hooks(repo: &LoadedRepo) -> (BTreeSet<String>, Vec<FileFacts>) {
         hooks.push(Box::new(plans::PlansHook));
     }
     hooks.push(Box::new(visibility_and_hatches::VisibilityAndHatchesHook));
+    hooks.push(Box::new(callgraph::CallGraphHook));
 
     let facts: Vec<FileFacts> = repo
         .files

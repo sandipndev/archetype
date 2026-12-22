@@ -5,6 +5,8 @@ use archetype_ir::{
     DomainAtlas, DomainDiff, EntityMethodModel, SourceMap,
 };
 
+mod callgraph;
+
 pub fn diff(
     base: &DomainAtlas,
     base_map: &SourceMap,
@@ -15,6 +17,10 @@ pub fn diff(
         repo_name: head.repo_name.clone(),
         base_ref: base.git_ref.clone(),
         head_ref: head.git_ref.clone(),
+        crate_deps: Vec::new(),
+        reroutes: Vec::new(),
+        use_cases: Vec::new(),
+        internal_changes: Vec::new(),
         invariants: Vec::new(),
         ledger: Vec::new(),
         events_and_effects: Vec::new(),
@@ -216,6 +222,9 @@ pub fn diff(
         out.warnings
             .push(format!("[{}] {}: {}", w.hook, w.crate_name, w.message));
     }
+
+    // Compose call-path reroutes, crate dependency shifts, affected use cases & internal logic changes
+    callgraph::compose_call_path_diff(base, base_map, head, head_map, &mut out, &mut dmap);
 
     out.invariants.sort();
     out.ledger.sort();
@@ -1032,6 +1041,69 @@ fn diff_crate(
                     _ => {}
                 }
             }
+        }
+    }
+
+    // 7b. Domain Configs (define_internal_config! / define_exposed_config!)
+    let empty_cfgs = BTreeMap::new();
+    let b_cfgs = base.map(|c| &c.configs).unwrap_or(&empty_cfgs);
+    let h_cfgs = head.map(|c| &c.configs).unwrap_or(&empty_cfgs);
+    for key in b_cfgs
+        .keys()
+        .chain(h_cfgs.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let id = format!("config:{crate_name}::{key}");
+        match (b_cfgs.get(&key), h_cfgs.get(&key)) {
+            (None, Some(c)) => out.boundaries_and_authz.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id: id,
+                crate_name: crate_name.to_string(),
+                summary: format!("config \"{key}\" [{}]: {}", c.visibility, c.ty),
+                details: c
+                    .fields
+                    .iter()
+                    .map(|f| format!("+ field {}: {}", f.name, f.ty))
+                    .collect(),
+            }),
+            (Some(c), None) => out.boundaries_and_authz.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: id,
+                crate_name: crate_name.to_string(),
+                summary: format!("config \"{key}\" [{}]", c.visibility),
+                details: Vec::new(),
+            }),
+            (Some(bc), Some(hc)) if bc != hc => {
+                let mut details = Vec::new();
+                if bc.struct_name != hc.struct_name {
+                    details.push(format!(
+                        "struct: {} -> {}",
+                        bc.struct_name.as_deref().unwrap_or("?"),
+                        hc.struct_name.as_deref().unwrap_or("?")
+                    ));
+                }
+                let bf: BTreeMap<_, _> = bc.fields.iter().map(|f| (&f.name, f)).collect();
+                let hf: BTreeMap<_, _> = hc.fields.iter().map(|f| (&f.name, f)).collect();
+                for fname in bf.keys().chain(hf.keys()).cloned().collect::<BTreeSet<_>>() {
+                    match (bf.get(fname), hf.get(fname)) {
+                        (None, Some(f)) => details.push(format!("+ field {}: {}", f.name, f.ty)),
+                        (Some(f), None) => details.push(format!("- field {}: {}", f.name, f.ty)),
+                        (Some(o), Some(n)) if o.ty != n.ty => {
+                            details.push(format!("~ field {}: {} -> {}", n.name, o.ty, n.ty))
+                        }
+                        _ => {}
+                    }
+                }
+                out.boundaries_and_authz.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("config \"{key}\" [{}]", hc.visibility),
+                    details,
+                });
+            }
+            _ => {}
         }
     }
 
