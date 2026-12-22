@@ -314,5 +314,36 @@ pub const RECORD_DISBURSAL: TemplateFamily<LoanAccounts> = TemplateFamily {
     assert!(diff_sm_txt.contains("cmd:core-demo::Loan::approve"));
     assert!(diff_sm_txt.contains("ledger_template:core-demo::RECORD_DISBURSAL"));
 
+    // 3. Test self-contained HTML output (Atlas + Diff)
+    let atlas_html_out = tmp.join("atlas.html");
+    let atlas_html_status = Command::new(bin)
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&atlas_html_out)
+        .status()
+        .expect("run archetype atlas html");
+    assert!(atlas_html_status.success());
+    let atlas_html = std::fs::read_to_string(&atlas_html_out).unwrap();
+    assert!(atlas_html.contains("<!doctype html>") || atlas_html.contains("<!DOCTYPE html>"));
+    assert!(atlas_html.contains(r#""mode":"atlas""#));
+    assert!(atlas_html.contains("LoanFrozen"));
+    assert!(!atlas_html.contains(
+        r#"<script id="archetype-data" type="application/json">__ARCHETYPE_PAYLOAD__</script>"#
+    ));
+
+    let diff_html_out = tmp.join("diff.html");
+    let diff_html_status = Command::new(bin)
+        .arg("diff")
+        .arg("HEAD~1..HEAD")
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&diff_html_out)
+        .status()
+        .expect("run archetype diff html");
+    assert!(diff_html_status.success());
+    let diff_html = std::fs::read_to_string(&diff_html_out).unwrap();
+    assert!(diff_html.contains(r#""mode":"diff""#));
+    assert!(diff_html.contains("RECORD_DISBURSAL"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

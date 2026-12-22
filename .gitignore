@@ -1,4 +1,5 @@
 /target
+/ui/node_modules
 *.archetype
 *.sourcemap
 .DS_Store

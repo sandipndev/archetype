@@ -125,6 +125,8 @@ name = "archetype-render"
 version = "0.1.0"
 dependencies = [
  "archetype-ir",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

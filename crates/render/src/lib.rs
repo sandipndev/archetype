@@ -1,6 +1,84 @@
 use archetype_ir::{
     DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EntityMethodModel, SourceMap,
 };
+use serde::Serialize;
+
+const UI_TEMPLATE_HTML: &str = include_str!("../../../ui/dist/index.html");
+const PAYLOAD_SCRIPT_TAG: &str =
+    r#"<script id="archetype-data" type="application/json">__ARCHETYPE_PAYLOAD__</script>"#;
+
+#[derive(Debug, Clone, Default)]
+pub struct HtmlContext {
+    pub repo_root: Option<String>,
+    pub github_url: Option<String>,
+    pub head_sha: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UiPayload<'a> {
+    mode: &'static str,
+    repo_root: Option<&'a str>,
+    github_url: Option<&'a str>,
+    head_sha: Option<&'a str>,
+    atlas: &'a DomainAtlas,
+    base_atlas: Option<&'a DomainAtlas>,
+    diff: Option<&'a DomainDiff>,
+    sourcemap: &'a SourceMap,
+    diff_sourcemap: Option<&'a DiffSourceMap>,
+}
+
+pub fn render_atlas_html(
+    atlas: &DomainAtlas,
+    sourcemap: &SourceMap,
+    ctx: &HtmlContext,
+) -> Result<String, serde_json::Error> {
+    let payload = UiPayload {
+        mode: "atlas",
+        repo_root: ctx.repo_root.as_deref(),
+        github_url: ctx.github_url.as_deref(),
+        head_sha: ctx.head_sha.as_deref(),
+        atlas,
+        base_atlas: None,
+        diff: None,
+        sourcemap,
+        diff_sourcemap: None,
+    };
+    inject_payload_into_html(&payload)
+}
+
+pub fn render_diff_html(
+    base_atlas: &DomainAtlas,
+    head_atlas: &DomainAtlas,
+    diff: &DomainDiff,
+    head_sourcemap: &SourceMap,
+    diff_sourcemap: &DiffSourceMap,
+    ctx: &HtmlContext,
+) -> Result<String, serde_json::Error> {
+    let payload = UiPayload {
+        mode: "diff",
+        repo_root: ctx.repo_root.as_deref(),
+        github_url: ctx.github_url.as_deref(),
+        head_sha: ctx.head_sha.as_deref(),
+        atlas: head_atlas,
+        base_atlas: Some(base_atlas),
+        diff: Some(diff),
+        sourcemap: head_sourcemap,
+        diff_sourcemap: Some(diff_sourcemap),
+    };
+    inject_payload_into_html(&payload)
+}
+
+fn inject_payload_into_html(payload: &UiPayload<'_>) -> Result<String, serde_json::Error> {
+    let json = serde_json::to_string(payload)?;
+    let safe_json = json
+        .replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let replacement =
+        format!(r#"<script id="archetype-data" type="application/json">{safe_json}</script>"#);
+    Ok(UI_TEMPLATE_HTML.replacen(PAYLOAD_SCRIPT_TAG, &replacement, 1))
+}
 
 struct Writer {
     buf: String,

@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use archetype_loader::{LoadedRepo, SourceTree};
+use archetype_render::HtmlContext;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -21,9 +23,13 @@ struct Cli {
     #[arg(long = "ref")]
     git_ref: Option<String>,
 
-    /// Output file path (defaults to stdout; if set with --sourcemap, writes <out>.sourcemap)
+    /// Output file path (defaults to stdout; `.html` outputs the self-contained interactive UI)
     #[arg(short, long)]
     out: Option<PathBuf>,
+
+    /// Emit the self-contained interactive HTML UI (also inferred automatically when `-o` ends with `.html`)
+    #[arg(long)]
+    html: bool,
 
     /// Generate a companion .sourcemap file (or specify an explicit sourcemap path)
     #[arg(long)]
@@ -41,9 +47,13 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
 
-        /// Output file path (defaults to stdout)
+        /// Output file path (defaults to stdout; `.html` outputs the self-contained interactive UI)
         #[arg(short, long)]
         out: Option<PathBuf>,
+
+        /// Emit the self-contained interactive HTML UI (also inferred automatically when `-o` ends with `.html`)
+        #[arg(long)]
+        html: bool,
 
         /// Generate a companion .sourcemap file (or specify an explicit sourcemap path)
         #[arg(long)]
@@ -58,12 +68,14 @@ fn main() -> Result<()> {
             range,
             path,
             out,
+            html,
             sourcemap,
-        }) => run_diff(&path, &range, out.as_deref(), sourcemap),
+        }) => run_diff(&path, &range, out.as_deref(), html, sourcemap),
         None => run_atlas(
             &cli.path,
             cli.git_ref.as_deref(),
             cli.out.as_deref(),
+            cli.html,
             cli.sourcemap,
         ),
     }
@@ -78,10 +90,72 @@ fn build_atlas(
     Ok(archetype_linker::link(&loaded, active_hooks, facts))
 }
 
+fn wants_html(html_flag: bool, out_path: Option<&Path>) -> bool {
+    if html_flag {
+        return true;
+    }
+    out_path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+        .unwrap_or(false)
+}
+
+fn detect_html_context(repo_root: &Path, head_tree: &SourceTree) -> HtmlContext {
+    let abs_root = std::fs::canonicalize(repo_root)
+        .unwrap_or_else(|_| repo_root.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+
+    let github_url = git_stdout(repo_root, &["remote", "get-url", "origin"])
+        .and_then(|raw| normalize_github_url(&raw));
+
+    let ref_to_resolve = match head_tree {
+        SourceTree::GitRef(r) => r.as_str(),
+        SourceTree::Worktree => "HEAD",
+    };
+    let head_sha = git_stdout(repo_root, &["rev-parse", ref_to_resolve]);
+
+    HtmlContext {
+        repo_root: Some(abs_root),
+        github_url,
+        head_sha,
+    }
+}
+
+fn git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn normalize_github_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        return Some(format!("https://github.com/{rest}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
+        return Some(format!("https://github.com/{rest}"));
+    }
+    if trimmed.starts_with("https://github.com/") || trimmed.starts_with("http://github.com/") {
+        return Some(trimmed.replace("http://", "https://"));
+    }
+    None
+}
+
 fn run_atlas(
     repo_root: &Path,
     git_ref: Option<&str>,
     out_path: Option<&Path>,
+    html_flag: bool,
     sourcemap_opt: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let tree = match git_ref {
@@ -89,7 +163,14 @@ fn run_atlas(
         None => SourceTree::Worktree,
     };
     let (atlas, mut sm) = build_atlas(repo_root, &tree)?;
-    let rendered = archetype_render::render_atlas(&atlas, &mut sm);
+
+    let rendered = if wants_html(html_flag, out_path) {
+        let ctx = detect_html_context(repo_root, &tree);
+        archetype_render::render_atlas_html(&atlas, &sm, &ctx)
+            .context("failed to serialize HTML atlas payload")?
+    } else {
+        archetype_render::render_atlas(&atlas, &mut sm)
+    };
 
     write_output(&rendered, out_path)?;
 
@@ -107,6 +188,7 @@ fn run_diff(
     repo_root: &Path,
     range: &str,
     out_path: Option<&Path>,
+    html_flag: bool,
     sourcemap_opt: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let (base_tree, head_tree) = parse_range(range);
@@ -114,7 +196,21 @@ fn run_diff(
     let (head_atlas, head_sm) = build_atlas(repo_root, &head_tree)?;
 
     let (diff, mut diff_sm) = archetype_differ::diff(&base_atlas, &base_sm, &head_atlas, &head_sm);
-    let rendered = archetype_render::render_diff(&diff, &mut diff_sm);
+
+    let rendered = if wants_html(html_flag, out_path) {
+        let ctx = detect_html_context(repo_root, &head_tree);
+        archetype_render::render_diff_html(
+            &base_atlas,
+            &head_atlas,
+            &diff,
+            &head_sm,
+            &diff_sm,
+            &ctx,
+        )
+        .context("failed to serialize HTML diff payload")?
+    } else {
+        archetype_render::render_diff(&diff, &mut diff_sm)
+    };
 
     write_output(&rendered, out_path)?;
 

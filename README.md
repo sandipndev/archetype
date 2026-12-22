@@ -17,6 +17,9 @@ archetype /path/to/repo
 # Write atlas + companion .sourcemap
 archetype /path/to/repo -o atlas.archetype --sourcemap
 
+# Generate self-contained interactive HTML UI (zero server, works via file://)
+archetype /path/to/repo -o atlas.html
+
 # Parse a specific git ref without touching the working tree
 archetype /path/to/repo --ref main -o main.archetype --sourcemap
 ```
@@ -31,7 +34,19 @@ archetype diff main /path/to/repo
 
 # Diff any git ref range + companion diff sourcemap
 archetype diff main..HEAD /path/to/repo -o pr.diff.archetype --sourcemap
+
+# Generate self-contained interactive PR Review HTML UI
+archetype diff main..HEAD /path/to/repo -o pr-diff.html
 ```
+
+Passing `-o <file>.html` (or `--html`) emits a single self-contained HTML file with the SolidJS + Tailwind v4 + Dagre explorer embedded directly inside the `archetype` binary (no backend, no network required):
+
+- **Overview / Diff Overview** — High-risk callout strip (removed guards, visibility widenings to `pub`, `DbOnly -> WithIo`, new escape hatches, 1-hop blast radius) and categorized diff ledger.
+- **Entities & Invariants** — Entity cards with `idempotent_if`, guard-to-rejection tables, event hydration maps, `EsRepo` columns/scopes, and publisher projections.
+- **Accounting** — Cala `purposes!` catalog and double-entry T-account templates (`Debit` / `Credit`, `Settled` / `Pending`).
+- **Flows & Graphs** — Interactive pan/zoom Dagre graphs for OBIX event cascades (auto-scoped to the PR ego-graph in Diff mode with `Unified | Before | After` toggle), EOD & PII erasure DAGs, and the 3-layer architectural swimlane.
+- **Boundaries** — Effects/Jobs, Rejection families, Decision Policies, GraphQL Ingress Routes, and Escape Hatches.
+- **`⌘K` Command Palette + Sourcemap Inspector Drawer** — Jump to any symbol and open its exact `file:start..end` in VS Code (`vscode://file/...`) or GitHub (`blob/<sha>/...`).
 
 ## What It Captures (Auto-Detected via `Cargo.toml`)
 
@@ -68,6 +83,16 @@ crates/
 ├── hooks/    # Pluggable per-library AST hooks (es-entity, cala, obix, effects, errlanes, ...)
 ├── linker/   # Cross-file const resolution, host/trigger linking, causal event DAG
 ├── differ/   # Structural base..head semantic diff + 1-hop blast radius
-├── render/   # Single canonical .archetype renderer + line-indexed sourcemap writer
+├── render/   # Canonical .archetype renderer, sourcemap writer & embedded single-file HTML renderer
 └── cli/      # `archetype` (Atlas default) and `archetype diff <base>[..<head>]`
+ui/           # SolidJS + Tailwind v4 + Dagre explorer bundled into ui/dist/index.html via vite-plugin-singlefile
+```
+
+### Rebuilding the UI
+
+`ui/dist/index.html` is checked in so `cargo build --release` works without Node. If you modify `ui/src/*`:
+
+```sh
+cd ui && pnpm install && pnpm build
+cargo build --release
 ```
