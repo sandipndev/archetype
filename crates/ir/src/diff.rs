@@ -11,6 +11,7 @@ pub struct DomainDiff {
     pub reroutes: Vec<CallPathReroute>,
     pub use_cases: Vec<UseCaseImpact>,
     pub internal_changes: Vec<InternalLogicChange>,
+    pub call_path_graph: CallPathDiffGraph,
     pub invariants: Vec<DiffItem>,
     pub ledger: Vec<DiffItem>,
     pub events_and_effects: Vec<DiffItem>,
@@ -112,6 +113,31 @@ pub struct InternalLogicChange {
     pub crate_name: String,
     pub display: String,
     pub reached_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallPathDiffGraph {
+    pub nodes: Vec<DiffGraphNode>,
+    pub edges: Vec<DiffGraphEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DiffGraphNode {
+    pub id: String,
+    pub label: String,
+    pub component: String,
+    pub crate_name: String,
+    pub kind: crate::CallNodeKind,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DiffGraphEdge {
+    pub from: String,
+    pub to: String,
+    pub label: String,
+    pub state: String,
+    pub is_new_crate_dep: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

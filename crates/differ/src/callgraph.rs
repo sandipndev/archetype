@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use archetype_ir::{
-    CallEdge, CallEdgeKind, CallGraph, CallNode, CallNodeKind, CallPathReroute, ChangeKind,
-    CrateDepChange, DiffSourceMap, DiffSourceMapEntry, DomainAtlas, DomainDiff,
-    InternalLogicChange, SourceLoc, SourceMap, UseCaseImpact, UseCaseImpactKind,
+    CallEdge, CallEdgeKind, CallGraph, CallNode, CallNodeKind, CallPathDiffGraph, CallPathReroute,
+    ChangeKind, CrateDepChange, DiffGraphEdge, DiffGraphNode, DiffSourceMap, DiffSourceMapEntry,
+    DomainAtlas, DomainDiff, InternalLogicChange, SourceLoc, SourceMap, UseCaseImpact,
+    UseCaseImpactKind,
 };
 
 pub fn compose_call_path_diff(
@@ -423,11 +424,304 @@ pub fn compose_call_path_diff(
         });
     }
 
+    // 7. Build the focused PR-scoped CallPathDiffGraph for the interactive UI
+    out.call_path_graph = build_call_path_diff_graph(
+        base,
+        head,
+        &base_fwd,
+        &head_fwd,
+        &head_rev,
+        &rerouted_nodes,
+        &structural_changed_cg,
+        &body_changed_only,
+        &out.crate_deps,
+    );
+
     out.crate_deps.sort();
     out.crate_deps.dedup();
     out.reroutes.sort();
     out.use_cases.sort();
     out.internal_changes.sort();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_call_path_diff_graph(
+    base: &DomainAtlas,
+    head: &DomainAtlas,
+    base_fwd: &BTreeMap<&str, Vec<&CallEdge>>,
+    head_fwd: &BTreeMap<&str, Vec<&CallEdge>>,
+    head_rev: &BTreeMap<&str, Vec<&CallEdge>>,
+    rerouted_nodes: &BTreeMap<String, (Vec<CallEdge>, Vec<CallEdge>)>,
+    structural_changed_cg: &BTreeMap<String, Vec<String>>,
+    body_changed_only: &BTreeSet<String>,
+    crate_deps: &[CrateDepChange],
+) -> CallPathDiffGraph {
+    let new_crate_deps: BTreeSet<(&str, &str)> = crate_deps
+        .iter()
+        .filter(|d| d.kind == ChangeKind::Added)
+        .map(|d| (d.from_crate.as_str(), d.to_crate.as_str()))
+        .collect();
+
+    let mut nodes: BTreeMap<String, DiffGraphNode> = BTreeMap::new();
+    let mut edges: BTreeSet<DiffGraphEdge> = BTreeSet::new();
+
+    let add_node =
+        |nodes: &mut BTreeMap<String, DiffGraphNode>, cg: &CallGraph, id: &str, state: &str| {
+            if let Some(n) = cg.nodes.get(id) {
+                let component = component_for_node(n);
+                nodes
+                    .entry(id.to_string())
+                    .and_modify(|existing| {
+                        if state_priority(state) < state_priority(&existing.state) {
+                            existing.state = state.to_string();
+                        }
+                    })
+                    .or_insert_with(|| DiffGraphNode {
+                        id: n.id.clone(),
+                        label: n.display.clone(),
+                        component,
+                        crate_name: n.crate_name.clone(),
+                        kind: n.kind,
+                        state: state.to_string(),
+                    });
+            }
+        };
+
+    // 1. Add all rerouted nodes + their added/removed edges + forward path to configs/ledger
+    for (nid, (removed, added)) in rerouted_nodes {
+        add_node(&mut nodes, &head.call_graph, nid, "rerouted");
+        let from_crate = head
+            .call_graph
+            .nodes
+            .get(nid)
+            .map(|n| n.crate_name.as_str())
+            .unwrap_or("");
+
+        for e in removed {
+            let to_state = if !head.call_graph.nodes.contains_key(&e.to) {
+                "removed"
+            } else {
+                "unchanged"
+            };
+            add_node(&mut nodes, &base.call_graph, &e.to, to_state);
+            edges.insert(DiffGraphEdge {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                label: e.kind.verb().to_string(),
+                state: "removed".to_string(),
+                is_new_crate_dep: false,
+            });
+            // Follow 1 hop forward in base to any Config/LedgerTemplate
+            if let Some(next_es) = base_fwd.get(e.to.as_str()) {
+                for ne in next_es {
+                    if matches!(
+                        ne.kind,
+                        CallEdgeKind::ConfigRead
+                            | CallEdgeKind::ConfigWrite
+                            | CallEdgeKind::LedgerPost
+                    ) {
+                        add_node(&mut nodes, &base.call_graph, &ne.to, "unchanged");
+                        edges.insert(DiffGraphEdge {
+                            from: ne.from.clone(),
+                            to: ne.to.clone(),
+                            label: ne.kind.verb().to_string(),
+                            state: "unchanged".to_string(),
+                            is_new_crate_dep: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        for e in added {
+            let to_state = if !base.call_graph.nodes.contains_key(&e.to) {
+                "added"
+            } else {
+                "unchanged"
+            };
+            add_node(&mut nodes, &head.call_graph, &e.to, to_state);
+            let to_crate = head
+                .call_graph
+                .nodes
+                .get(&e.to)
+                .map(|n| n.crate_name.as_str())
+                .unwrap_or("");
+            let is_new_dep = new_crate_deps.contains(&(from_crate, to_crate));
+            edges.insert(DiffGraphEdge {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                label: e.kind.verb().to_string(),
+                state: "added".to_string(),
+                is_new_crate_dep: is_new_dep,
+            });
+            // Follow up to 3 hops forward to nearest Config / LedgerTemplate
+            if let Some((cfg_path, _)) = find_nearest_config(&e.to, head_fwd, &head.call_graph, 3) {
+                let mut prev = e.to.clone();
+                for step_id in cfg_path {
+                    add_node(&mut nodes, &head.call_graph, &step_id, "unchanged");
+                    let lbl = head_fwd
+                        .get(prev.as_str())
+                        .and_then(|es| es.iter().find(|x| x.to == step_id))
+                        .map(|x| x.kind.verb())
+                        .unwrap_or("calls");
+                    edges.insert(DiffGraphEdge {
+                        from: prev,
+                        to: step_id.clone(),
+                        label: lbl.to_string(),
+                        state: "unchanged".to_string(),
+                        is_new_crate_dep: false,
+                    });
+                    prev = step_id;
+                }
+            }
+        }
+
+        // Also include kept Config/Ledger edges of this rerouted node for full context
+        if let Some(h_es) = head_fwd.get(nid.as_str()) {
+            for e in h_es {
+                if matches!(
+                    e.kind,
+                    CallEdgeKind::ConfigRead | CallEdgeKind::ConfigWrite | CallEdgeKind::LedgerPost
+                ) && !added.contains(e)
+                {
+                    add_node(&mut nodes, &head.call_graph, &e.to, "unchanged");
+                    edges.insert(DiffGraphEdge {
+                        from: e.from.clone(),
+                        to: e.to.clone(),
+                        label: e.kind.verb().to_string(),
+                        state: "unchanged".to_string(),
+                        is_new_crate_dep: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Include structurally changed configs, added/removed entry points, and body-only seeds (if graph is still small)
+    let mut seed_ids: Vec<String> = rerouted_nodes.keys().cloned().collect();
+    for nid in structural_changed_cg.keys() {
+        if let Some(hn) = head.call_graph.nodes.get(nid) {
+            if hn.is_entry_point || hn.kind == CallNodeKind::Config {
+                let st = if !base.call_graph.nodes.contains_key(nid) {
+                    "added"
+                } else {
+                    "modified"
+                };
+                add_node(&mut nodes, &head.call_graph, nid, st);
+                seed_ids.push(nid.clone());
+                // Include direct outgoing edges of newly added entry points
+                if st == "added"
+                    && let Some(es) = head_fwd.get(nid.as_str())
+                {
+                    for e in es.iter().take(6) {
+                        add_node(&mut nodes, &head.call_graph, &e.to, "added");
+                        edges.insert(DiffGraphEdge {
+                            from: e.from.clone(),
+                            to: e.to.clone(),
+                            label: e.kind.verb().to_string(),
+                            state: "added".to_string(),
+                            is_new_crate_dep: false,
+                        });
+                    }
+                }
+            }
+        } else if base.call_graph.nodes.contains_key(nid) {
+            add_node(&mut nodes, &base.call_graph, nid, "removed");
+        }
+    }
+
+    if seed_ids.is_empty() || nodes.len() < 12 {
+        for nid in body_changed_only {
+            add_node(&mut nodes, &head.call_graph, nid, "modified");
+            seed_ids.push(nid.clone());
+        }
+    }
+
+    // 3. Walk up to 2 hops UPWARD from seeds to capture direct callers & reaching entry points (capped so graph stays crisp!)
+    let mut visited_up: BTreeSet<String> = seed_ids.iter().cloned().collect();
+    let mut q: VecDeque<(String, usize)> = seed_ids.into_iter().map(|s| (s, 0)).collect();
+    let max_nodes = 140usize;
+
+    while let Some((cur, depth)) = q.pop_front() {
+        if depth >= 3 || nodes.len() >= max_nodes {
+            continue;
+        }
+        let Some(incoming) = head_rev.get(cur.as_str()) else {
+            continue;
+        };
+        for e in incoming.iter().take(12) {
+            if nodes.len() >= max_nodes {
+                break;
+            }
+            let caller_state = if !base.call_graph.nodes.contains_key(&e.from) {
+                "added"
+            } else if rerouted_nodes.contains_key(&e.from) {
+                "rerouted"
+            } else if structural_changed_cg.contains_key(&e.from)
+                || body_changed_only.contains(&e.from)
+            {
+                "modified"
+            } else {
+                "transitive"
+            };
+            add_node(&mut nodes, &head.call_graph, &e.from, caller_state);
+            let from_crate = head
+                .call_graph
+                .nodes
+                .get(&e.from)
+                .map(|n| n.crate_name.as_str())
+                .unwrap_or("");
+            let to_crate = head
+                .call_graph
+                .nodes
+                .get(&e.to)
+                .map(|n| n.crate_name.as_str())
+                .unwrap_or("");
+            edges.insert(DiffGraphEdge {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                label: e.kind.verb().to_string(),
+                state: if base.call_graph.edges.binary_search(e).is_ok() {
+                    "unchanged".to_string()
+                } else {
+                    "added".to_string()
+                },
+                is_new_crate_dep: new_crate_deps.contains(&(from_crate, to_crate)),
+            });
+            if visited_up.insert(e.from.clone()) {
+                q.push_back((e.from.clone(), depth + 1));
+            }
+        }
+    }
+
+    CallPathDiffGraph {
+        nodes: nodes.into_values().collect(),
+        edges: edges.into_iter().collect(),
+    }
+}
+
+fn component_for_node(n: &CallNode) -> String {
+    match n.kind {
+        CallNodeKind::Config | CallNodeKind::LedgerTemplate => n.display.clone(),
+        CallNodeKind::Route | CallNodeKind::Effect | CallNodeKind::Trigger => {
+            format!("[{}] {}", n.crate_name, n.display)
+        }
+        _ => {
+            let ty = n.display.split("::").next().unwrap_or(&n.display);
+            format!("[{}] {ty}", n.crate_name)
+        }
+    }
+}
+
+fn state_priority(s: &str) -> u8 {
+    match s {
+        "added" => 0,
+        "removed" => 1,
+        "rerouted" => 2,
+        "modified" => 3,
+        "transitive" => 4,
+        _ => 5,
+    }
 }
 
 fn prune_witness_paths(mut paths: Vec<Vec<String>>) -> Vec<Vec<String>> {

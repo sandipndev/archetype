@@ -394,10 +394,72 @@ export interface BlastRadiusItem {
   note: string;
 }
 
+export interface CrateDepChange {
+  kind: ChangeKind;
+  from_crate: string;
+  to_crate: string;
+}
+
+export interface CallPathReroute {
+  node_id: string;
+  crate_name: string;
+  display: string;
+  removed_edges: string[];
+  added_edges: string[];
+}
+
+export type UseCaseImpactKind = "added" | "removed" | "rerouted" | "direct" | "transitive";
+
+export interface UseCaseImpact {
+  impact: UseCaseImpactKind;
+  entry_id: string;
+  entry_kind: string;
+  crate_name: string;
+  display: string;
+  summary_tags: string[];
+  witness_paths: string[][];
+  touched_configs: string[];
+  touched_entities: string[];
+}
+
+export interface InternalLogicChange {
+  node_id: string;
+  crate_name: string;
+  display: string;
+  reached_by: string[];
+}
+
+export interface DiffGraphNode {
+  id: string;
+  label: string;
+  component: string;
+  crate_name: string;
+  kind: string;
+  state: string;
+}
+
+export interface DiffGraphEdge {
+  from: string;
+  to: string;
+  label: string;
+  state: string;
+  is_new_crate_dep: boolean;
+}
+
+export interface CallPathDiffGraph {
+  nodes: DiffGraphNode[];
+  edges: DiffGraphEdge[];
+}
+
 export interface DomainDiff {
   repo_name: string;
   base_ref: string;
   head_ref: string;
+  crate_deps: CrateDepChange[];
+  reroutes: CallPathReroute[];
+  use_cases: UseCaseImpact[];
+  internal_changes: InternalLogicChange[];
+  call_path_graph?: CallPathDiffGraph;
   invariants: DiffItem[];
   ledger: DiffItem[];
   events_and_effects: DiffItem[];

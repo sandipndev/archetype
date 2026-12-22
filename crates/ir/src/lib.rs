@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 
 pub mod diff;
 pub use diff::{
-    BlastRadiusItem, CallPathReroute, ChangeKind, CrateDepChange, DiffItem, DiffSourceMap,
-    DiffSourceMapEntry, DomainDiff, InternalLogicChange, UseCaseImpact, UseCaseImpactKind,
+    BlastRadiusItem, CallPathDiffGraph, CallPathReroute, ChangeKind, CrateDepChange, DiffGraphEdge,
+    DiffGraphNode, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainDiff, InternalLogicChange,
+    UseCaseImpact, UseCaseImpactKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,7 @@ pub struct DomainAtlas {
     pub causal_edges: Vec<CausalEdge>,
     pub routes: Vec<IngressRoute>,
     pub plans: PlansModel,
+    #[serde(skip)]
     pub call_graph: CallGraph,
     pub warnings: Vec<ParserWarning>,
 }

@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import dagre from "@dagrejs/dagre";
 import { Maximize2, ZoomIn, ZoomOut } from "lucide-solid";
 import type { DiffState } from "../helpers";
@@ -34,6 +34,7 @@ function measureNodeWidth(n: GraphNodeSpec): number {
 }
 
 export function DagreGraph(props: Props) {
+  let svgRef: SVGSVGElement | undefined;
   const [scale, setScale] = createSignal(1);
   const [pan, setPan] = createSignal({ x: 24, y: 24 });
   const [dragging, setDragging] = createSignal(false);
@@ -94,18 +95,45 @@ export function DagreGraph(props: Props) {
       });
 
     const graphMeta = g.graph();
+    const minX = laidNodes.length ? Math.min(...laidNodes.map((n) => n.x)) : 0;
+    const minY = laidNodes.length ? Math.min(...laidNodes.map((n) => n.y)) : 0;
+    const maxX = laidNodes.length ? Math.max(...laidNodes.map((n) => n.x + n.width)) : 600;
+    const maxY = laidNodes.length ? Math.max(...laidNodes.map((n) => n.y + NODE_H)) : 360;
     return {
-      width: Math.max((graphMeta?.width ?? 600) + 80, 600),
-      height: Math.max((graphMeta?.height ?? 360) + 80, 360),
+      width: Math.max((graphMeta?.width ?? maxX - minX) + 40, 200),
+      height: Math.max((graphMeta?.height ?? maxY - minY) + 40, 120),
+      minX,
+      minY,
+      maxX,
+      maxY,
       nodes: laidNodes,
       edges: laidEdges,
     };
   });
 
-  const resetView = () => {
-    setScale(1);
-    setPan({ x: 16, y: 16 });
+  const fitToView = () => {
+    const l = layout();
+    const boxW = svgRef?.clientWidth || 1100;
+    const boxH = props.height ?? 540;
+    const contentW = Math.max(l.maxX - l.minX + 64, 1);
+    const contentH = Math.max(l.maxY - l.minY + 64, 1);
+    const nextScale = Math.max(
+      0.28,
+      Math.min(1.0, +(Math.min((boxW - 32) / contentW, (boxH - 32) / contentH)).toFixed(2)),
+    );
+    const offsetX = (boxW - contentW * nextScale) / 2 - (l.minX - 32) * nextScale;
+    const offsetY = (boxH - contentH * nextScale) / 2 - (l.minY - 32) * nextScale;
+    setScale(nextScale);
+    setPan({ x: Math.round(offsetX), y: Math.round(offsetY) });
   };
+
+  createEffect(() => {
+    // Re-fit cleanly whenever nodes/edges change
+    void layout();
+    requestAnimationFrame(() => fitToView());
+  });
+
+  const resetView = () => fitToView();
 
   const nodeStyle = (n: GraphNodeSpec) => {
     if (n.diffState === "added") {
@@ -202,6 +230,7 @@ export function DagreGraph(props: Props) {
         }
       >
         <svg
+          ref={svgRef}
           class="w-full select-none"
           style={{ height: `${props.height ?? 540}px`, cursor: dragging() ? "grabbing" : "grab" }}
           onMouseDown={(e) => {

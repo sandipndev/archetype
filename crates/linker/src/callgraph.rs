@@ -707,10 +707,20 @@ impl ResolveCtx<'_> {
                         continue;
                     }
 
-                    // Effect handle field (e.g. self.update_collateralization.enqueue(...))
+                    // Effect handle field (e.g. self.set_config.execute(...), self.update_collateralization.spawn_all_in_op(...))
                     if matches!(
                         name.as_str(),
-                        "enqueue" | "enqueue_batch" | "call" | "spawn" | "start" | "schedule"
+                        "enqueue"
+                            | "enqueue_batch"
+                            | "call"
+                            | "execute"
+                            | "run"
+                            | "dispatch"
+                            | "spawn"
+                            | "spawn_in_op"
+                            | "spawn_all_in_op"
+                            | "start"
+                            | "schedule"
                     ) && let Some(eid) = pick_by_crate(
                         self.effect_struct_to_nodes,
                         &cur_ty,
@@ -759,6 +769,14 @@ impl ResolveCtx<'_> {
                             | "first"
                             | "get"
                             | "get_mut"
+                            | "get_persisted"
+                            | "get_persisted_mut"
+                            | "find_persisted"
+                            | "find_persisted_mut"
+                            | "iter_persisted"
+                            | "iter_persisted_mut"
+                            | "entities"
+                            | "entities_mut"
                             | "remove"
                             | "maybe_value"
                             | "value"

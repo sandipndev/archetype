@@ -21,6 +21,7 @@ pub fn diff(
         reroutes: Vec::new(),
         use_cases: Vec::new(),
         internal_changes: Vec::new(),
+        call_path_graph: archetype_ir::CallPathDiffGraph::default(),
         invariants: Vec::new(),
         ledger: Vec::new(),
         events_and_effects: Vec::new(),

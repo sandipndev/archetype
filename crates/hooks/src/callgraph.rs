@@ -413,12 +413,52 @@ impl<'ast> Visit<'ast> for BodyCallVisitor {
         syn::visit::visit_expr_let(self, el);
     }
 
+    fn visit_expr_macro(&mut self, mac: &'ast syn::ExprMacro) {
+        // Descend into GraphQL / guard helper macros whose arguments are normal Rust expressions
+        let mname = mac
+            .mac
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default();
+        if matches!(
+            mname.as_str(),
+            "exec_mutation_rejected"
+                | "maybe_fetch_one"
+                | "list_with_cursor"
+                | "list_with_combo_cursor"
+                | "list_with_cursor_and_id"
+                | "forward_connection"
+        ) {
+            if let Ok(exprs) = syn::parse::Parser::parse2(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                mac.mac.tokens.clone(),
+            ) {
+                for expr in &exprs {
+                    self.visit_expr(expr);
+                }
+            }
+        }
+        syn::visit::visit_expr_macro(self, mac);
+    }
+
     fn visit_expr_method_call(&mut self, mc: &'ast syn::ExprMethodCall) {
         let method = mc.method.to_string();
         // Detect `caller.call(&SomeEffect::new(...), ...)` or `spawn::<SomeEffect>(...)`
         if matches!(
             method.as_str(),
-            "call" | "spawn" | "enqueue" | "enqueue_job" | "schedule" | "run_effect"
+            "call"
+                | "execute"
+                | "run"
+                | "dispatch"
+                | "spawn"
+                | "spawn_in_op"
+                | "spawn_all_in_op"
+                | "enqueue"
+                | "enqueue_job"
+                | "schedule"
+                | "run_effect"
         ) {
             for t in turbofish_type_idents(&mc.turbofish) {
                 if looks_like_type_name(&t) {

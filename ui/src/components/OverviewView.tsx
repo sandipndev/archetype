@@ -3,13 +3,25 @@ import {
   AlertTriangle,
   ArrowRight,
   Boxes,
-  Flame,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  GitBranch,
+  PackagePlus,
+  Route,
   Search,
   ShieldAlert,
-  Sparkles,
   X,
 } from "lucide-solid";
-import type { ChangeKind, DiffItem, InspectorTarget, Layer, UiPayload } from "../types";
+import type {
+  ChangeKind,
+  DiffItem,
+  InspectorTarget,
+  Layer,
+  UiPayload,
+  UseCaseImpact,
+  UseCaseImpactKind,
+} from "../types";
 import {
   analyzeRisks,
   diffAccentBarClass,
@@ -19,6 +31,7 @@ import {
   parseDiffItem,
 } from "../helpers";
 import { DiffDetails } from "./DiffDetails";
+import { CallPathGraphCard } from "./CallPathGraphCard";
 
 interface Props {
   payload: UiPayload;
@@ -30,12 +43,21 @@ interface Props {
   ) => void;
 }
 
-type RiskFilter = null | "removedGuards" | "visibilityWidenings" | "capabilityUpgrades" | "newEscapeHatches";
+type RiskFilter =
+  | null
+  | "removedGuards"
+  | "visibilityWidenings"
+  | "capabilityUpgrades"
+  | "newEscapeHatches";
 
 const LAYER_ORDER: { key: Layer; label: string; desc: string }[] = [
   { key: "ingress", label: "Ingress Layer", desc: "GraphQL servers, MCP, CLI entry points" },
   { key: "app", label: "Application Layer", desc: "Cross-domain composition, EOD/PII plans, relays" },
-  { key: "domain", label: "Domain Layer (Core)", desc: "Event-sourced entities, invariants, ledger, policies" },
+  {
+    key: "domain",
+    label: "Domain Layer (Core)",
+    desc: "Event-sourced entities, invariants, ledger, policies",
+  },
   { key: "lib", label: "Shared Libraries", desc: "Effects, use-case, text/money policy, guards" },
   { key: "adapter", label: "External Adapters", desc: "Outbound I/O clients behind IoPermit" },
 ];
@@ -57,6 +79,41 @@ const CHANGE_PRIORITY: Record<ChangeKind, number> = {
   added: 2,
 };
 
+function impactBadge(impact: UseCaseImpactKind): { label: string; cls: string; bar: string } {
+  switch (impact) {
+    case "added":
+      return {
+        label: "+ ADDED",
+        cls: diffBadgeClass("added"),
+        bar: diffAccentBarClass("added"),
+      };
+    case "removed":
+      return {
+        label: "− REMOVED",
+        cls: diffBadgeClass("removed"),
+        bar: diffAccentBarClass("removed"),
+      };
+    case "rerouted":
+      return {
+        label: "⇄ REROUTED",
+        cls: "bg-[var(--primary)]/12 text-[var(--primary)] border-[var(--primary)]/35",
+        bar: "border-l-[3px] border-l-[var(--primary)]",
+      };
+    case "direct":
+      return {
+        label: "~ MODIFIED",
+        cls: diffBadgeClass("modified"),
+        bar: diffAccentBarClass("modified"),
+      };
+    case "transitive":
+      return {
+        label: "! TRANSITIVE",
+        cls: diffBadgeClass("blast"),
+        bar: diffAccentBarClass("blast"),
+      };
+  }
+}
+
 function kindPillStyle(kind: string): string {
   switch (kind) {
     case "cmd":
@@ -77,6 +134,12 @@ function kindPillStyle(kind: string): string {
 
 export function OverviewView(props: Props) {
   const risks = createMemo(() => analyzeRisks(props.payload.diff));
+  const [ucImpactFilter, setUcImpactFilter] = createSignal<"all" | UseCaseImpactKind>("all");
+  const [ucSearch, setUcSearch] = createSignal("");
+  const [ucCrateFilter, setUcCrateFilter] = createSignal("all");
+  const [showReroutes, setShowReroutes] = createSignal(true);
+  const [showStructural, setShowStructural] = createSignal(true);
+
   const [kindFilter, setKindFilter] = createSignal<"all" | ChangeKind>("all");
   const [riskFilter, setRiskFilter] = createSignal<RiskFilter>(null);
   const [crateFilter, setCrateFilter] = createSignal<string>("all");
@@ -108,6 +171,39 @@ export function OverviewView(props: Props) {
       rejections: crates.reduce((a, c) => a + Object.keys(c.rejections).length, 0),
       routes: props.payload.atlas.routes.length,
     };
+  });
+
+  const useCaseStats = createMemo(() => {
+    const list = props.payload.diff?.use_cases ?? [];
+    const crates = new Set<string>();
+    const counts: Record<UseCaseImpactKind, number> = {
+      added: 0,
+      removed: 0,
+      rerouted: 0,
+      direct: 0,
+      transitive: 0,
+    };
+    for (const uc of list) {
+      counts[uc.impact]++;
+      crates.add(uc.crate_name);
+    }
+    return { total: list.length, counts, crates: [...crates].sort() };
+  });
+
+  const filteredUseCases = createMemo(() => {
+    const list = props.payload.diff?.use_cases ?? [];
+    const imp = ucImpactFilter();
+    const cf = ucCrateFilter();
+    const q = ucSearch().trim().toLowerCase();
+    return list.filter((uc) => {
+      if (imp !== "all" && uc.impact !== imp) return false;
+      if (cf !== "all" && uc.crate_name !== cf) return false;
+      if (q) {
+        const hay = `${uc.crate_name} ${uc.display} ${uc.summary_tags.join(" ")} ${uc.touched_configs.join(" ")} ${uc.witness_paths.flat().join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
   });
 
   const diffStats = createMemo(() => {
@@ -175,6 +271,26 @@ export function OverviewView(props: Props) {
       badge: item.crate_name,
       diffState: item.kind,
       details: item.details,
+      ...locs,
+    });
+  };
+
+  const inspectUseCase = (uc: UseCaseImpact) => {
+    const locs = lookupLocs(props.payload, uc.entry_id);
+    props.onInspect({
+      nodeId: uc.entry_id,
+      title: uc.display,
+      subtitle: `${uc.crate_name} · ${uc.entry_kind} (${uc.impact})`,
+      badge: uc.crate_name,
+      diffState:
+        uc.impact === "added"
+          ? "added"
+          : uc.impact === "removed"
+            ? "removed"
+            : uc.impact === "transitive"
+              ? "blast"
+              : "modified",
+      details: uc.witness_paths.map((p) => p.join(" → ")),
       ...locs,
     });
   };
@@ -336,16 +452,6 @@ export function OverviewView(props: Props) {
 
     return (
       <div class="space-y-3">
-        <div class="flex items-center justify-between px-1">
-          <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-            Invariants, Entities &amp; Rejections
-          </h3>
-          <span class="font-mono text-xs text-[var(--muted-foreground)]">
-            {visible.length} changes across {groups.length}{" "}
-            {groups.length === 1 ? "subject" : "subjects"}
-          </span>
-        </div>
-
         <For each={groups}>
           {(group) => (
             <section class="rounded-xl border bg-[var(--card)] overflow-hidden shadow-2xs">
@@ -360,17 +466,23 @@ export function OverviewView(props: Props) {
                   </span>
                   <div class="flex items-center gap-1 font-mono text-[10px]">
                     <Show when={group.modified > 0}>
-                      <span class={`rounded border px-1.5 py-0.5 font-semibold ${diffBadgeClass("modified")}`}>
+                      <span
+                        class={`rounded border px-1.5 py-0.5 font-semibold ${diffBadgeClass("modified")}`}
+                      >
                         ~{group.modified}
                       </span>
                     </Show>
                     <Show when={group.removed > 0}>
-                      <span class={`rounded border px-1.5 py-0.5 font-semibold ${diffBadgeClass("removed")}`}>
+                      <span
+                        class={`rounded border px-1.5 py-0.5 font-semibold ${diffBadgeClass("removed")}`}
+                      >
                         −{group.removed}
                       </span>
                     </Show>
                     <Show when={group.added > 0}>
-                      <span class={`rounded border px-1.5 py-0.5 font-semibold ${diffBadgeClass("added")}`}>
+                      <span
+                        class={`rounded border px-1.5 py-0.5 font-semibold ${diffBadgeClass("added")}`}
+                      >
                         +{group.added}
                       </span>
                     </Show>
@@ -425,6 +537,7 @@ export function OverviewView(props: Props) {
   const toggleRisk = (key: RiskFilter, count: number) => {
     if (count === 0) return;
     setRiskFilter((cur) => (cur === key ? null : key));
+    setShowStructural(true);
   };
 
   return (
@@ -480,7 +593,11 @@ export function OverviewView(props: Props) {
                                   onClick={() =>
                                     props.onSelectCrate(
                                       cname,
-                                      ents > 0 ? "entities" : tpls > 0 ? "accounting" : "boundaries",
+                                      ents > 0
+                                        ? "entities"
+                                        : tpls > 0
+                                          ? "accounting"
+                                          : "boundaries",
                                     )
                                   }
                                 >
@@ -526,11 +643,64 @@ export function OverviewView(props: Props) {
           </>
         }
       >
-        {/* DIFF MODE OVERVIEW */}
+        {/* DIFF MODE OVERVIEW — COMPOSED MEANING FIRST */}
         {(diff) => (
           <>
-            {/* High-Risk Reviewer Callout Strip */}
+            {/* Top Architecture & Risk KPI Strip */}
             <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              <div
+                class={`rounded-xl border p-3.5 ${
+                  useCaseStats().total > 0
+                    ? "bg-[var(--info-soft)]/50 border-[var(--primary)]/35"
+                    : "bg-[var(--card)] opacity-60"
+                }`}
+              >
+                <div class="flex items-center gap-1.5 text-xs font-semibold">
+                  <Route class="h-4 w-4 shrink-0 text-[var(--primary)]" />
+                  <span class="truncate">Affected Use Cases</span>
+                </div>
+                <div class="mt-1 flex items-baseline justify-between gap-2">
+                  <span class="text-2xl font-bold tabular-nums">{useCaseStats().total}</span>
+                  <Show when={useCaseStats().counts.rerouted > 0}>
+                    <span class="font-mono text-[10px] font-semibold text-[var(--primary)]">
+                      {useCaseStats().counts.rerouted} rerouted
+                    </span>
+                  </Show>
+                </div>
+              </div>
+
+              <div
+                class={`rounded-xl border p-3.5 ${
+                  (diff().reroutes?.length ?? 0) > 0
+                    ? "bg-[var(--info-soft)]/40 border-[var(--info)]/35"
+                    : "bg-[var(--card)] opacity-60"
+                }`}
+              >
+                <div class="flex items-center gap-1.5 text-xs font-semibold">
+                  <GitBranch class="h-4 w-4 shrink-0 text-[var(--info)]" />
+                  <span class="truncate">Rerouted Call Paths</span>
+                </div>
+                <div class="mt-1 text-2xl font-bold tabular-nums">
+                  {diff().reroutes?.length ?? 0}
+                </div>
+              </div>
+
+              <div
+                class={`rounded-xl border p-3.5 ${
+                  (diff().crate_deps?.length ?? 0) > 0
+                    ? "bg-[var(--success-soft)]/70 border-[var(--success)]/40"
+                    : "bg-[var(--card)] opacity-60"
+                }`}
+              >
+                <div class="flex items-center gap-1.5 text-xs font-semibold">
+                  <PackagePlus class="h-4 w-4 shrink-0 text-[var(--success)]" />
+                  <span class="truncate">Crate Dependencies</span>
+                </div>
+                <div class="mt-1 text-2xl font-bold tabular-nums">
+                  {diff().crate_deps?.length ?? 0}
+                </div>
+              </div>
+
               <button
                 type="button"
                 disabled={risks().removedGuards.length === 0}
@@ -559,155 +729,433 @@ export function OverviewView(props: Props) {
                 </div>
               </button>
 
-              <button
-                type="button"
-                disabled={risks().visibilityWidenings.length === 0}
-                onClick={() => toggleRisk("visibilityWidenings", risks().visibilityWidenings.length)}
-                class={`rounded-xl border p-3.5 text-left transition ${
-                  risks().visibilityWidenings.length > 0
-                    ? `cursor-pointer bg-[var(--warning-soft)] border-[var(--warning)]/40 hover:border-[var(--warning)] ${
-                        riskFilter() === "visibilityWidenings" ? "ring-2 ring-[var(--warning)]" : ""
-                      }`
-                    : "bg-[var(--card)] opacity-60 cursor-default"
-                }`}
-              >
-                <div class="flex items-center gap-1.5 text-xs font-semibold">
-                  <AlertTriangle class="h-4 w-4 shrink-0 text-[var(--warning)]" />
-                  <span class="truncate">Visibility → pub</span>
-                </div>
-                <div class="mt-1 flex items-baseline justify-between">
-                  <span class="text-2xl font-bold tabular-nums">
-                    {risks().visibilityWidenings.length}
-                  </span>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                disabled={risks().capabilityUpgrades.length === 0}
-                onClick={() => toggleRisk("capabilityUpgrades", risks().capabilityUpgrades.length)}
-                class={`rounded-xl border p-3.5 text-left transition ${
-                  risks().capabilityUpgrades.length > 0
-                    ? `cursor-pointer bg-[var(--warning-soft)] border-[var(--warning)]/40 hover:border-[var(--warning)] ${
-                        riskFilter() === "capabilityUpgrades" ? "ring-2 ring-[var(--warning)]" : ""
-                      }`
-                    : "bg-[var(--card)] opacity-60 cursor-default"
-                }`}
-              >
-                <div class="flex items-center gap-1.5 text-xs font-semibold">
-                  <Flame class="h-4 w-4 shrink-0 text-[var(--warning)]" />
-                  <span class="truncate">DbOnly → WithIo</span>
-                </div>
-                <div class="mt-1 flex items-baseline justify-between">
-                  <span class="text-2xl font-bold tabular-nums">
-                    {risks().capabilityUpgrades.length}
-                  </span>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                disabled={risks().newEscapeHatches.length === 0}
-                onClick={() => toggleRisk("newEscapeHatches", risks().newEscapeHatches.length)}
-                class={`rounded-xl border p-3.5 text-left transition ${
-                  risks().newEscapeHatches.length > 0
-                    ? `cursor-pointer bg-[var(--destructive-soft)] border-[var(--destructive)]/40 hover:border-[var(--destructive)] ${
-                        riskFilter() === "newEscapeHatches" ? "ring-2 ring-[var(--destructive)]" : ""
-                      }`
-                    : "bg-[var(--card)] opacity-60 cursor-default"
-                }`}
-              >
-                <div class="flex items-center gap-1.5 text-xs font-semibold">
-                  <AlertTriangle class="h-4 w-4 shrink-0 text-[var(--destructive)]" />
-                  <span class="truncate">New Escape Hatches</span>
-                </div>
-                <div class="mt-1 flex items-baseline justify-between">
-                  <span class="text-2xl font-bold tabular-nums">
-                    {risks().newEscapeHatches.length}
-                  </span>
-                </div>
-              </button>
-
               <div
                 class={`rounded-xl border p-3.5 ${
-                  risks().blastRadiusCount > 0
-                    ? "bg-[var(--warning-soft)] border-[var(--warning)]/40 border-dashed"
+                  (diff().internal_changes?.length ?? 0) > 0
+                    ? "bg-[var(--warning-soft)]/70 border-[var(--warning)]/40"
                     : "bg-[var(--card)] opacity-60"
                 }`}
               >
                 <div class="flex items-center gap-1.5 text-xs font-semibold">
-                  <Sparkles class="h-4 w-4 shrink-0 text-[var(--warning)]" />
-                  <span class="truncate">Blast Radius</span>
+                  <Code2 class="h-4 w-4 shrink-0 text-[var(--warning)]" />
+                  <span class="truncate">Internal Logic (Rust)</span>
                 </div>
-                <div class="mt-1 text-2xl font-bold tabular-nums">{risks().blastRadiusCount}</div>
+                <div class="mt-1 text-2xl font-bold tabular-nums">
+                  {diff().internal_changes?.length ?? 0}
+                </div>
               </div>
             </div>
 
-            {/* Filter & Summary Bar */}
-            <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-[var(--card)] px-3.5 py-2.5">
-              <div class="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    ["all", `All (${diffStats().total})`, ""],
-                    ["modified", `~ Modified (${diffStats().modified})`, "modified"],
-                    ["removed", `− Removed (${diffStats().removed})`, "removed"],
-                    ["added", `+ Added (${diffStats().added})`, "added"],
-                  ] as const
-                ).map(([key, label, tone]) => (
+            {/* Crate Dependency Shifts Banner */}
+            <Show when={(diff().crate_deps?.length ?? 0) > 0}>
+              <section class="rounded-xl border border-[var(--success)]/40 bg-[var(--success-soft)]/50 px-4 py-3">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-[var(--success)] mb-2">
+                  Workspace Crate Dependency Changes
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <For each={diff().crate_deps}>
+                    {(d) => (
+                      <span
+                        class={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-xs font-semibold ${diffBadgeClass(d.kind)}`}
+                      >
+                        <span>{diffPrefix(d.kind)}</span>
+                        <span>{d.from_crate}</span>
+                        <span class="opacity-60">→</span>
+                        <span>{d.to_crate}</span>
+                      </span>
+                    )}
+                  </For>
+                </div>
+              </section>
+            </Show>
+
+            {/* 1. Interactive Call-Path & Dependency Diff Graph (Arvin's PR #12558 Diagram!) */}
+            <Show when={diff().call_path_graph && diff().call_path_graph!.edges.length > 0}>
+              <CallPathGraphCard
+                payload={props.payload}
+                graph={diff().call_path_graph!}
+                onInspect={props.onInspect}
+              />
+            </Show>
+
+            {/* 2. Affected Use Cases (Grouped by Entry Point) */}
+            <Show when={useCaseStats().total > 0}>
+              <section class="rounded-xl border bg-[var(--card)] overflow-hidden shadow-2xs">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b bg-[var(--sidebar)] px-4 py-2.5">
+                  <div class="flex items-center gap-2">
+                    <Route class="h-4 w-4 text-[var(--primary)]" />
+                    <h3 class="text-xs font-semibold uppercase tracking-wider">
+                      Affected Use Cases &amp; Entry Points
+                    </h3>
+                    <span class="rounded-full bg-[var(--muted)] px-2 py-0.5 font-mono text-[11px]">
+                      {filteredUseCases().length} / {useCaseStats().total}
+                    </span>
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        ["all", `All (${useCaseStats().total})`],
+                        ["added", `+ Added (${useCaseStats().counts.added})`],
+                        ["removed", `− Removed (${useCaseStats().counts.removed})`],
+                        ["rerouted", `⇄ Rerouted (${useCaseStats().counts.rerouted})`],
+                        ["direct", `~ Modified (${useCaseStats().counts.direct})`],
+                        ["transitive", `! Transitive (${useCaseStats().counts.transitive})`],
+                      ] as const
+                    )
+                      .filter(
+                        ([k]) =>
+                          k === "all" || useCaseStats().counts[k as UseCaseImpactKind] > 0,
+                      )
+                      .map(([k, label]) => (
+                        <button
+                          type="button"
+                          class={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${
+                            ucImpactFilter() === k
+                              ? "bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold"
+                              : "bg-[var(--card)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                          }`}
+                          onClick={() => setUcImpactFilter(k)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+
+                    <Show when={useCaseStats().crates.length > 1}>
+                      <select
+                        value={ucCrateFilter()}
+                        onChange={(e) => setUcCrateFilter(e.currentTarget.value)}
+                        class="rounded-md border bg-[var(--card)] px-2 py-0.5 font-mono text-[11px] outline-none"
+                      >
+                        <option value="all">All crates</option>
+                        <For each={useCaseStats().crates}>
+                          {(c) => <option value={c}>{c}</option>}
+                        </For>
+                      </select>
+                    </Show>
+
+                    <div class="relative w-48">
+                      <Search class="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+                      <input
+                        type="text"
+                        value={ucSearch()}
+                        onInput={(e) => setUcSearch(e.currentTarget.value)}
+                        placeholder="Filter use cases…"
+                        class="w-full rounded-md border bg-[var(--card)] pl-7 pr-2 py-0.5 text-xs outline-none focus:border-[var(--primary)]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="divide-y max-h-[640px] overflow-y-auto">
+                  <For each={filteredUseCases()}>
+                    {(uc) => {
+                      const b = impactBadge(uc.impact);
+                      return (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          class={`cursor-pointer px-4 py-3 hover:bg-[var(--muted)]/40 space-y-2 ${b.bar}`}
+                          onClick={() => inspectUseCase(uc)}
+                        >
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex flex-wrap items-center gap-2 min-w-0">
+                              <span
+                                class={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold ${b.cls}`}
+                              >
+                                {b.label}
+                              </span>
+                              <span class="rounded bg-[var(--muted)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
+                                {uc.crate_name}
+                              </span>
+                              <span class="font-mono text-[13px] font-semibold text-[var(--foreground)]">
+                                {uc.display}
+                              </span>
+                            </div>
+
+                            <Show when={uc.touched_configs.length > 0}>
+                              <div class="flex flex-wrap gap-1">
+                                <For each={uc.touched_configs}>
+                                  {(cfg) => (
+                                    <span class="rounded border border-[var(--primary)]/30 bg-[var(--info-soft)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--info)]">
+                                      {cfg}
+                                    </span>
+                                  )}
+                                </For>
+                              </div>
+                            </Show>
+                          </div>
+
+                          {/* Visual Call-Path Chains */}
+                          <Show when={uc.witness_paths.length > 0}>
+                            <div class="space-y-1.5 pl-1">
+                              <For each={uc.witness_paths}>
+                                {(path) => (
+                                  <div class="flex flex-wrap items-center gap-1 font-mono text-[11px] leading-snug">
+                                    <For each={path}>
+                                      {(step, idx) => {
+                                        const isNew = step.startsWith("[+NEW ");
+                                        const isConfig = step.startsWith("config ");
+                                        return (
+                                          <>
+                                            <Show when={idx() > 0}>
+                                              <span class="text-[var(--muted-foreground)]">→</span>
+                                            </Show>
+                                            <span
+                                              class={`rounded border px-1.5 py-0.5 ${
+                                                isNew
+                                                  ? "border-[var(--success)]/40 bg-[var(--success-soft)] text-[var(--success)] font-semibold"
+                                                  : isConfig
+                                                    ? "border-[var(--primary)]/35 bg-[var(--info-soft)] text-[var(--info)] font-semibold"
+                                                    : idx() === 0
+                                                      ? "bg-[var(--sidebar)] text-[var(--muted-foreground)]"
+                                                      : "bg-[var(--card)] text-[var(--foreground)]"
+                                              }`}
+                                            >
+                                              {step}
+                                            </span>
+                                          </>
+                                        );
+                                      }}
+                                    </For>
+                                  </div>
+                                )}
+                              </For>
+                            </div>
+                          </Show>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </section>
+            </Show>
+
+            {/* 3. Rerouted Call Paths */}
+            <Show when={(diff().reroutes?.length ?? 0) > 0}>
+              <section class="rounded-xl border bg-[var(--card)] overflow-hidden shadow-2xs">
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between border-b bg-[var(--sidebar)] px-4 py-2.5 text-left"
+                  onClick={() => setShowReroutes((v) => !v)}
+                >
+                  <div class="flex items-center gap-2">
+                    <Show when={showReroutes()} fallback={<ChevronRight class="h-4 w-4" />}>
+                      <ChevronDown class="h-4 w-4" />
+                    </Show>
+                    <GitBranch class="h-4 w-4 text-[var(--info)]" />
+                    <h3 class="text-xs font-semibold uppercase tracking-wider">
+                      Rerouted Call Paths (What Calls / Configs Changed)
+                    </h3>
+                    <span class="rounded-full bg-[var(--muted)] px-2 py-0.5 font-mono text-[11px]">
+                      {diff().reroutes.length}
+                    </span>
+                  </div>
+                </button>
+
+                <Show when={showReroutes()}>
+                  <div class="divide-y">
+                    <For each={diff().reroutes}>
+                      {(r) => (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          class="cursor-pointer px-4 py-3 hover:bg-[var(--muted)]/40 border-l-[3px] border-l-[var(--info)]"
+                          onClick={() =>
+                            props.onInspect({
+                              nodeId: r.node_id,
+                              title: r.display,
+                              subtitle: `${r.crate_name} · rerouted call path`,
+                              badge: r.crate_name,
+                              diffState: "modified",
+                              details: [
+                                ...r.removed_edges.map((e) => `- ${e}`),
+                                ...r.added_edges.map((e) => `+ ${e}`),
+                              ],
+                              ...lookupLocs(props.payload, r.node_id),
+                            })
+                          }
+                        >
+                          <div class="flex items-center gap-2">
+                            <span class="rounded bg-[var(--muted)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
+                              {r.crate_name}
+                            </span>
+                            <span class="font-mono text-[13px] font-semibold">{r.display}</span>
+                          </div>
+                          <DiffDetails
+                            compact
+                            details={[
+                              ...r.removed_edges.map((e) => `- ${e}`),
+                              ...r.added_edges.map((e) => `+ ${e}`),
+                            ]}
+                          />
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </section>
+            </Show>
+
+            {/* 4. Internal Logic Changes (Verify in Rust — body changed without structural diff) */}
+            <Show when={(diff().internal_changes?.length ?? 0) > 0}>
+              <section class="rounded-xl border border-[var(--warning)]/35 bg-[var(--card)] overflow-hidden shadow-2xs">
+                <div class="flex items-center justify-between border-b bg-[var(--warning-soft)]/60 px-4 py-2.5">
+                  <div class="flex items-center gap-2">
+                    <Code2 class="h-4 w-4 text-[var(--warning)]" />
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--foreground)]">
+                      Internal Logic Changes (Verify in Rust)
+                    </h3>
+                    <span class="rounded-full bg-[var(--card)] border px-2 py-0.5 font-mono text-[11px]">
+                      {diff().internal_changes.length}
+                    </span>
+                  </div>
+                  <span class="text-[11px] text-[var(--muted-foreground)]">
+                    Function body changed without altering structural invariants
+                  </span>
+                </div>
+                <div class="divide-y max-h-80 overflow-y-auto">
+                  <For each={diff().internal_changes}>
+                    {(ic) => (
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        class="cursor-pointer px-4 py-2.5 hover:bg-[var(--muted)]/40 border-l-[3px] border-l-[var(--warning)] space-y-1"
+                        onClick={() =>
+                          props.onInspect({
+                            nodeId: ic.node_id,
+                            title: ic.display,
+                            subtitle: `${ic.crate_name} · internal body changed`,
+                            badge: ic.crate_name,
+                            diffState: "modified",
+                            details: ic.reached_by.map((r) => `reached by: ${r}`),
+                            ...lookupLocs(props.payload, ic.node_id),
+                          })
+                        }
+                      >
+                        <div class="flex items-center gap-2">
+                          <span class="rounded bg-[var(--muted)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
+                            {ic.crate_name}
+                          </span>
+                          <span class="font-mono text-xs font-semibold">{ic.display}</span>
+                        </div>
+                        <Show when={ic.reached_by.length > 0}>
+                          <div class="flex flex-wrap items-center gap-1 text-[10px] font-mono">
+                            <span class="text-[var(--muted-foreground)]">reached by:</span>
+                            <For each={ic.reached_by}>
+                              {(rb) => (
+                                <span class="rounded border bg-[var(--sidebar)] px-1.5 py-0.5 text-[var(--foreground)]">
+                                  {rb}
+                                </span>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </section>
+            </Show>
+
+            {/* 5. Structural Diff Details (Entities, Ledger, Events/Effects, Boundaries) */}
+            <Show when={diffStats().total > 0}>
+              <div class="space-y-4 pt-2">
+                <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-[var(--card)] px-3.5 py-2.5">
                   <button
                     type="button"
-                    class={`rounded-md border px-2.5 py-1 font-mono text-xs font-medium transition ${
-                      kindFilter() === key
-                        ? tone
-                          ? `${diffBadgeClass(tone as ChangeKind)} font-semibold ring-1 ring-current/30`
-                          : "bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]"
-                        : "bg-[var(--sidebar)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-                    }`}
-                    onClick={() => setKindFilter(key)}
+                    class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider"
+                    onClick={() => setShowStructural((v) => !v)}
                   >
-                    {label}
+                    <Show when={showStructural()} fallback={<ChevronRight class="h-4 w-4" />}>
+                      <ChevronDown class="h-4 w-4" />
+                    </Show>
+                    Structural Domain Changes ({diffStats().total})
                   </button>
-                ))}
 
-                <Show when={diffStats().crates.length > 1}>
-                  <select
-                    value={crateFilter()}
-                    onChange={(e) => setCrateFilter(e.currentTarget.value)}
-                    class="ml-1 rounded-md border bg-[var(--sidebar)] px-2 py-1 font-mono text-xs outline-none"
-                  >
-                    <option value="all">All crates ({diffStats().crates.length})</option>
-                    <For each={diffStats().crates}>{(c) => <option value={c}>{c}</option>}</For>
-                  </select>
-                </Show>
+                  <Show when={showStructural()}>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          ["all", `All (${diffStats().total})`, ""],
+                          ["modified", `~ Modified (${diffStats().modified})`, "modified"],
+                          ["removed", `− Removed (${diffStats().removed})`, "removed"],
+                          ["added", `+ Added (${diffStats().added})`, "added"],
+                        ] as const
+                      ).map(([key, label, tone]) => (
+                        <button
+                          type="button"
+                          class={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium transition ${
+                            kindFilter() === key
+                              ? tone
+                                ? `${diffBadgeClass(tone as ChangeKind)} font-semibold ring-1 ring-current/30`
+                                : "bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]"
+                              : "bg-[var(--sidebar)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                          }`}
+                          onClick={() => setKindFilter(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
 
-                <Show when={riskFilter()}>
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded-md border border-[var(--destructive)]/40 bg-[var(--destructive-soft)] px-2 py-1 text-xs font-medium text-[var(--destructive)]"
-                    onClick={() => setRiskFilter(null)}
-                  >
-                    Risk filter active
-                    <X class="h-3 w-3" />
-                  </button>
+                      <Show when={diffStats().crates.length > 1}>
+                        <select
+                          value={crateFilter()}
+                          onChange={(e) => setCrateFilter(e.currentTarget.value)}
+                          class="rounded-md border bg-[var(--sidebar)] px-2 py-0.5 font-mono text-[11px] outline-none"
+                        >
+                          <option value="all">All crates ({diffStats().crates.length})</option>
+                          <For each={diffStats().crates}>
+                            {(c) => <option value={c}>{c}</option>}
+                          </For>
+                        </select>
+                      </Show>
+
+                      <Show when={riskFilter()}>
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-1 rounded-md border border-[var(--destructive)]/40 bg-[var(--destructive-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--destructive)]"
+                          onClick={() => setRiskFilter(null)}
+                        >
+                          Risk filter
+                          <X class="h-3 w-3" />
+                        </button>
+                      </Show>
+
+                      <div class="relative w-48">
+                        <Search class="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+                        <input
+                          type="text"
+                          value={search()}
+                          onInput={(e) => setSearch(e.currentTarget.value)}
+                          placeholder="Filter structural diff…"
+                          class="w-full rounded-md border bg-[var(--sidebar)] pl-7 pr-2 py-0.5 text-xs outline-none focus:border-[var(--primary)]"
+                        />
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+
+                <Show when={showStructural()}>
+                  <div class="space-y-4">
+                    {renderGroupedInvariants(diff().invariants)}
+                    {renderBucket("Accounting & Ledger (Cala)", diff().ledger)}
+                    {renderBucket("Events, Triggers & Effects", diff().events_and_effects)}
+                    {renderBucket(
+                      "Boundaries, Configs, Layering, Visibility & Authz",
+                      diff().boundaries_and_authz,
+                    )}
+                    {renderBucket("Scheduled Plans (EOD & PII)", diff().plans)}
+                    {renderBucket("Escape Hatches", diff().escape_hatches)}
+                  </div>
                 </Show>
               </div>
-
-              <div class="relative w-full sm:w-64">
-                <Search class="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--muted-foreground)]" />
-                <input
-                  type="text"
-                  value={search()}
-                  onInput={(e) => setSearch(e.currentTarget.value)}
-                  placeholder="Filter changes, guards, symbols…"
-                  class="w-full rounded-md border bg-[var(--sidebar)] pl-8 pr-3 py-1.5 text-xs outline-none focus:border-[var(--primary)]"
-                />
-              </div>
-            </div>
+            </Show>
 
             <Show when={diff().blast_radius.length > 0}>
               <section class="rounded-xl border border-dashed border-[var(--warning)]/60 bg-[var(--warning-soft)] p-4">
                 <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--warning)] mb-2">
-                  ! Unchanged Downstream Blast Radius ({diff().blast_radius.length})
+                  ! Unchanged Downstream OBIX Blast Radius ({diff().blast_radius.length})
                 </h3>
                 <div class="space-y-1.5">
                   <For each={diff().blast_radius}>
@@ -725,25 +1173,17 @@ export function OverviewView(props: Props) {
             </Show>
 
             <Show
-              when={diffStats().total > 0}
-              fallback={
-                <div class="rounded-xl border bg-[var(--card)] p-8 text-center text-sm text-[var(--muted-foreground)]">
-                  No domain model changes detected between{" "}
-                  <code class="font-mono">{diff().base_ref}</code> and{" "}
-                  <code class="font-mono">{diff().head_ref}</code>.
-                </div>
+              when={
+                diffStats().total === 0 &&
+                useCaseStats().total === 0 &&
+                (diff().internal_changes?.length ?? 0) === 0
               }
             >
-              <div class="space-y-6">
-                {renderGroupedInvariants(diff().invariants)}
-                {renderBucket("Accounting & Ledger (Cala)", diff().ledger)}
-                {renderBucket("Events, Triggers & Effects", diff().events_and_effects)}
-                {renderBucket(
-                  "Boundaries, Layering, Visibility & Authz",
-                  diff().boundaries_and_authz,
-                )}
-                {renderBucket("Scheduled Plans (EOD & PII)", diff().plans)}
-                {renderBucket("Escape Hatches", diff().escape_hatches)}
+              <div class="rounded-xl border bg-[var(--card)] p-8 text-center text-sm text-[var(--muted-foreground)]">
+                <AlertTriangle class="mx-auto mb-2 h-5 w-5 opacity-50" />
+                No domain model or call-path changes detected between{" "}
+                <code class="font-mono">{diff().base_ref}</code> and{" "}
+                <code class="font-mono">{diff().head_ref}</code>.
               </div>
             </Show>
           </>
