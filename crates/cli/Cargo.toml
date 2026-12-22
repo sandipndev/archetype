@@ -1,0 +1,19 @@
+[package]
+name = "archetype"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "archetype"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+archetype-differ.workspace = true
+archetype-hooks.workspace = true
+archetype-ir.workspace = true
+archetype-linker.workspace = true
+archetype-loader.workspace = true
+archetype-render.workspace = true
+clap.workspace = true
+serde_json.workspace = true

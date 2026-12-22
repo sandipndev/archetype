@@ -1,0 +1,9 @@
+[package]
+name = "archetype-linker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+archetype-hooks.workspace = true
+archetype-ir.workspace = true
+archetype-loader.workspace = true

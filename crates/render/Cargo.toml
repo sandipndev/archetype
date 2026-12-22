@@ -1,0 +1,7 @@
+[package]
+name = "archetype-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+archetype-ir.workspace = true

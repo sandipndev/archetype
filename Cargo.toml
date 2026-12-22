@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ir",
+    "crates/loader",
+    "crates/hooks",
+    "crates/linker",
+    "crates/differ",
+    "crates/render",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+archetype-ir = { path = "crates/ir" }
+archetype-loader = { path = "crates/loader" }
+archetype-hooks = { path = "crates/hooks" }
+archetype-linker = { path = "crates/linker" }
+archetype-differ = { path = "crates/differ" }
+archetype-render = { path = "crates/render" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+toml = "0.8"
+walkdir = "2"
