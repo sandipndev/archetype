@@ -26,7 +26,7 @@ archetype /path/to/repo --ref main -o main.archetype --sourcemap
 
 ### 2. Diff mode
 
-Compare two git refs (or `<base>` against the current working tree) to see **only the domain changes** — grouped into `invariants`, `ledger`, `events_and_effects`, `boundaries_and_authz`, `plans`, `escape_hatches`, and 1-hop `blast_radius`:
+Compare two git refs (or `<base>` against the current working tree) to emit a razor-sharp, LLM-ready domain diff — covering `crate_dependencies`, `rerouted_call_paths`, `affected_use_cases` (with pass-through route/trigger folding), `internal_logic_changes`, `invariants` (with untruncated guards, moved-guard detection, and event payload field diffs), `ledger`, `events_and_effects` (including public events & OBIX publisher mappings), `boundaries_and_authz`, `plans`, `escape_hatches`, and `blast_radius`, with inline `@ file:start-end` source spans:
 
 ```sh
 # Diff main against current working tree
@@ -39,14 +39,11 @@ archetype diff main..HEAD /path/to/repo -o pr.diff.archetype --sourcemap
 archetype diff main..HEAD /path/to/repo -o pr-diff.html
 ```
 
-Passing `-o <file>.html` (or `--html`) emits a single self-contained HTML file with the SolidJS + Tailwind v4 + Dagre explorer embedded directly inside the `archetype` binary (no backend, no network required):
+Passing `-o <file>.html` (or `--html`) emits a single self-contained HTML file (~80–250 KB) with the SolidJS + Tailwind v4 Spec Diff viewer embedded directly inside the `archetype` binary (no backend, no network required):
 
-- **Overview / Diff Overview** — High-risk callout strip (removed guards, visibility widenings to `pub`, `DbOnly -> WithIo`, new escape hatches, 1-hop blast radius) and categorized diff ledger.
-- **Entities & Invariants** — Entity cards with `idempotent_if`, guard-to-rejection tables, event hydration maps, `EsRepo` columns/scopes, and publisher projections.
-- **Accounting** — Cala `purposes!` catalog and double-entry T-account templates (`Debit` / `Credit`, `Settled` / `Pending`).
-- **Flows & Graphs** — Interactive pan/zoom Dagre graphs for OBIX event cascades (auto-scoped to the PR ego-graph in Diff mode with `Unified | Before | After` toggle), EOD & PII erasure DAGs, and the 3-layer architectural swimlane.
-- **Boundaries** — Effects/Jobs, Rejection families, Decision Policies, GraphQL Ingress Routes, and Escape Hatches.
-- **`⌘K` Command Palette + Sourcemap Inspector Drawer** — Jump to any symbol and open its exact `file:start..end` in VS Code (`vscode://file/...`) or GitHub (`blob/<sha>/...`).
+- **Lossless Before / After Spec Diff** — Side-by-side (`Split`) and `Unified` monospace code diffs of canonical `.archetype` blocks (`deps`, `call_paths`, `configs`, `entities` + companion `events`, `ledger`, `effects`/`triggers`/`publishers`/`public_events`, `rejections`, `use_cases`, `internal`) with collapsible unchanged context lines.
+- **Raw `.archetype` Tab + 1-Click Copy for LLM** — Inspect, filter, and copy the exact LLM-optimized text diff with line count and token estimate.
+- **Direct Source Navigation** — Every block links straight to its exact `file:start..end` in VS Code (`vscode://file/...`) and GitHub (`blob/<sha>/...`).
 
 ## What It Captures (Auto-Detected via `Cargo.toml`)
 
@@ -85,7 +82,7 @@ crates/
 ├── differ/   # Structural base..head semantic diff + 1-hop blast radius
 ├── render/   # Canonical .archetype renderer, sourcemap writer & embedded single-file HTML renderer
 └── cli/      # `archetype` (Atlas default) and `archetype diff <base>[..<head>]`
-ui/           # SolidJS + Tailwind v4 + Dagre explorer bundled into ui/dist/index.html via vite-plugin-singlefile
+ui/           # SolidJS + Tailwind v4 lossless Spec Diff UI bundled into ui/dist/index.html via vite-plugin-singlefile
 ```
 
 ### Rebuilding the UI

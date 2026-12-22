@@ -90,6 +90,23 @@ impl Hook for CallGraphHook {
 
         for item in &file.ast.items {
             match item {
+                syn::Item::Type(t) if !is_cfg_test(&t.attrs) => {
+                    if let Some(target) = unwrap_core_type_ident(&t.ty) {
+                        out.type_aliases.push((t.ident.to_string(), target));
+                    }
+                }
+                syn::Item::Mod(m) if !is_cfg_test(&m.attrs) => {
+                    if let Some((_, items)) = &m.content {
+                        for sub in items {
+                            if let syn::Item::Type(t) = sub
+                                && !is_cfg_test(&t.attrs)
+                                && let Some(target) = unwrap_core_type_ident(&t.ty)
+                            {
+                                out.type_aliases.push((t.ident.to_string(), target));
+                            }
+                        }
+                    }
+                }
                 syn::Item::Struct(s) if !is_cfg_test(&s.attrs) => {
                     let sname = s.ident.to_string();
                     let mut fields = BTreeMap::new();
@@ -394,10 +411,22 @@ impl<'ast> Visit<'ast> for BodyCallVisitor {
     }
 
     fn visit_expr_for_loop(&mut self, fl: &'ast syn::ExprForLoop) {
-        if let Some(var) = pat_ident(&fl.pat)
-            && let Some(chain) = extract_receiver_chain(&fl.expr)
-        {
-            self.local_expr_bindings.push((var, chain));
+        if let Some(var) = pat_ident(&fl.pat) {
+            if let Some(chain) = extract_receiver_chain(&fl.expr) {
+                self.local_expr_bindings.push((var, chain));
+            } else if let syn::Expr::Path(ep) = &*fl.expr
+                && ep.path.segments.len() == 1
+            {
+                // `for basis in pending` — bind `basis` to the same element type as `pending`
+                let src = ep.path.segments[0].ident.to_string();
+                self.local_expr_bindings.push((
+                    var,
+                    RawChain {
+                        base: ReceiverBase::Var(src),
+                        steps: Vec::new(),
+                    },
+                ));
+            }
         }
         syn::visit::visit_expr_for_loop(self, fl);
     }
@@ -665,6 +694,25 @@ pub fn unwrap_core_type_ident(ty: &syn::Type) -> Option<String> {
             }
             None
         }
+        syn::Type::ImplTrait(it) => {
+            // Unwrap `impl Iterator<Item = &PrincipalBasis>` or `impl IntoIterator<Item = T>`
+            for bound in &it.bounds {
+                if let syn::TypeParamBound::Trait(tb) = bound
+                    && let Some(seg) = tb.path.segments.last()
+                    && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                {
+                    for arg in &ab.args {
+                        if let syn::GenericArgument::AssocType(at) = arg
+                            && at.ident == "Item"
+                            && let Some(id) = unwrap_core_type_ident(&at.ty)
+                        {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            None
+        }
         syn::Type::Path(p) => {
             let seg = p.path.segments.last()?;
             let name = seg.ident.to_string();
@@ -710,6 +758,19 @@ pub fn unwrap_core_type_ident(ty: &syn::Type) -> Option<String> {
                 }
             }
             if looks_like_type_name(&name) {
+                if p.path.segments.len() >= 2
+                    && let Some(first) = p.path.segments.first()
+                {
+                    let root = first.ident.to_string();
+                    if root.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                        && !matches!(
+                            root.as_str(),
+                            "std" | "core" | "alloc" | "crate" | "super" | "self"
+                        )
+                    {
+                        return Some(format!("{}::{name}", root.replace('_', "-")));
+                    }
+                }
                 Some(name)
             } else {
                 None

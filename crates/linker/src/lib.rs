@@ -36,6 +36,7 @@ pub fn link(
     let mut raw_pub_modules: Vec<PublicEventModule> = Vec::new();
     let mut all_struct_types: Vec<(String, archetype_hooks::callgraph::StructTypeFact)> =
         Vec::new();
+    let mut all_type_aliases: Vec<(String, String, String)> = Vec::new();
     let mut all_fn_calls: Vec<(String, archetype_hooks::callgraph::FnCallFact)> = Vec::new();
 
     for f in facts {
@@ -47,6 +48,9 @@ pub fn link(
         }
         for st in f.struct_types {
             all_struct_types.push((f.crate_name.clone(), st));
+        }
+        for (alias, target) in f.type_aliases {
+            all_type_aliases.push((f.crate_name.clone(), alias, target));
         }
         for fc in f.fn_calls {
             all_fn_calls.push((f.crate_name.clone(), fc));
@@ -173,25 +177,55 @@ pub fn link(
         }
     }
 
-    // Merge public event modules
-    let mut variants_by_enum: BTreeMap<String, Vec<archetype_ir::EventVariantModel>> =
+    // Merge public event modules (preserve source crate + sourcemap entry)
+    let mut variants_by_enum: BTreeMap<String, (String, Vec<archetype_ir::EventVariantModel>)> =
         BTreeMap::new();
     for m in &raw_pub_modules {
         if !m.variants.is_empty() {
-            variants_by_enum.insert(m.event_enum.clone(), m.variants.clone());
+            variants_by_enum.insert(
+                m.event_enum.clone(),
+                (m.module_tag.clone(), m.variants.clone()),
+            );
         }
     }
+    let mut matched_enums: BTreeSet<String> = BTreeSet::new();
     for m in raw_pub_modules {
         if m.variants.is_empty() {
-            let variants = variants_by_enum
+            let (src_crate, variants) = variants_by_enum
                 .get(&m.event_enum)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| (m.module_tag.clone(), Vec::new()));
+            matched_enums.insert(m.event_enum.clone());
+            let enum_sm_key = format!("public_event_enum:{src_crate}::{}", m.event_enum);
+            if let Some(entry) = sourcemap.entries.get(&enum_sm_key).cloned() {
+                sourcemap
+                    .entries
+                    .insert(format!("public_event_module:{}", m.module_tag), entry);
+            }
             atlas.public_events.insert(
                 m.module_tag.clone(),
                 PublicEventModule {
                     module_tag: m.module_tag,
                     event_enum: m.event_enum,
+                    variants,
+                },
+            );
+        }
+    }
+    // Also retain standalone public event enums not listed in a unified OutboxEvent enum
+    for (ev_enum, (src_crate, variants)) in variants_by_enum {
+        if !matched_enums.contains(&ev_enum) {
+            let enum_sm_key = format!("public_event_enum:{src_crate}::{ev_enum}");
+            if let Some(entry) = sourcemap.entries.get(&enum_sm_key).cloned() {
+                sourcemap
+                    .entries
+                    .insert(format!("public_event_module:{ev_enum}"), entry);
+            }
+            atlas.public_events.insert(
+                ev_enum.clone(),
+                PublicEventModule {
+                    module_tag: src_crate,
+                    event_enum: ev_enum,
                     variants,
                 },
             );
@@ -299,7 +333,13 @@ pub fn link(
     }
 
     // Build end-to-end typed call graph across entry points, services, entities, configs & ledger
-    callgraph::build_call_graph(&mut atlas, &mut sourcemap, all_struct_types, all_fn_calls);
+    callgraph::build_call_graph(
+        &mut atlas,
+        &mut sourcemap,
+        all_struct_types,
+        all_type_aliases,
+        all_fn_calls,
+    );
 
     // Prune empty non-domain crates so output stays crisp
     atlas.crates.retain(|_, cm| !cm.is_empty());

@@ -130,23 +130,55 @@ fn extract_publisher_impl(file: &ParsedFile<'_>, imp: &syn::ItemImpl, out: &mut 
             continue;
         }
 
+        // Detect `use SomeEvent::*;` wildcard imports and local helper closures inside the fn body
+        let mut glob_event_enum: Option<String> = None;
+        let mut closure_targets: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for stmt in &func.block.stmts {
+            match stmt {
+                syn::Stmt::Item(syn::Item::Use(u)) => {
+                    if let Some(ev) = extract_glob_event_enum(&u.tree) {
+                        glob_event_enum = Some(ev);
+                    }
+                }
+                syn::Stmt::Local(loc) => {
+                    if let syn::Pat::Ident(pi) = &loc.pat
+                        && let Some(init) = &loc.init
+                    {
+                        let targets = extract_target_event_variants(&init.expr, &closure_targets);
+                        if !targets.is_empty() {
+                            closure_targets.insert(pi.ident.to_string(), targets);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         struct PubMatchVisitor<'a> {
             mappings: &'a mut Vec<EventProjection>,
             target_enum: &'a mut Option<String>,
+            glob_event_enum: Option<&'a str>,
+            closure_targets: &'a std::collections::BTreeMap<String, Vec<(String, String)>>,
         }
         impl<'ast> Visit<'ast> for PubMatchVisitor<'_> {
             fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-                if let Some((src_ev, guard)) = extract_source_pat(&arm.pat, arm.guard.as_ref()) {
-                    let targets = extract_target_event_variants(&arm.body);
+                if let Some((src_ev, guard)) =
+                    extract_source_pat(&arm.pat, arm.guard.as_ref(), self.glob_event_enum)
+                {
+                    let targets = extract_target_event_variants(&arm.body, self.closure_targets);
                     for (t_enum, t_var) in targets {
                         if self.target_enum.is_none() {
                             *self.target_enum = Some(t_enum.clone());
                         }
-                        self.mappings.push(EventProjection {
+                        let proj = EventProjection {
                             source_event: src_ev.clone(),
                             guard: guard.clone(),
                             target_event: format!("{t_enum}::{t_var}"),
-                        });
+                        };
+                        if !self.mappings.contains(&proj) {
+                            self.mappings.push(proj);
+                        }
                     }
                 }
                 syn::visit::visit_arm(self, arm);
@@ -155,6 +187,8 @@ fn extract_publisher_impl(file: &ParsedFile<'_>, imp: &syn::ItemImpl, out: &mut 
         PubMatchVisitor {
             mappings: &mut mappings,
             target_enum: &mut target_enum,
+            glob_event_enum: glob_event_enum.as_deref(),
+            closure_targets: &closure_targets,
         }
         .visit_block(&func.block);
     }
@@ -173,19 +207,44 @@ fn extract_publisher_impl(file: &ParsedFile<'_>, imp: &syn::ItemImpl, out: &mut 
     }
 }
 
+fn extract_glob_event_enum(tree: &syn::UseTree) -> Option<String> {
+    match tree {
+        syn::UseTree::Path(p) => {
+            if matches!(*p.tree, syn::UseTree::Glob(_)) {
+                let name = p.ident.to_string();
+                if name.ends_with("Event") {
+                    return Some(name);
+                }
+            }
+            extract_glob_event_enum(&p.tree)
+        }
+        syn::UseTree::Group(g) => g.items.iter().find_map(extract_glob_event_enum),
+        _ => None,
+    }
+}
+
 fn extract_source_pat(
     pat: &syn::Pat,
     guard: Option<&(syn::Token![if], Box<syn::Expr>)>,
+    glob_event_enum: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    let mut pat_guard = guard.map(|(_, g)| truncate(&compact_tokens(g), 80));
+    let mut pat_guard = guard.map(|(_, g)| truncate(&compact_tokens(g), 240));
     match pat {
-        syn::Pat::Struct(s) if s.path.segments.len() >= 2 => {
+        syn::Pat::Struct(s) => {
             let n = s.path.segments.len();
-            let src = format!(
-                "{}::{}",
-                s.path.segments[n - 2].ident,
-                s.path.segments[n - 1].ident
-            );
+            let src = if n >= 2 {
+                format!(
+                    "{}::{}",
+                    s.path.segments[n - 2].ident,
+                    s.path.segments[n - 1].ident
+                )
+            } else if n == 1
+                && let Some(ev) = glob_event_enum
+            {
+                format!("{ev}::{}", s.path.segments[0].ident)
+            } else {
+                return None;
+            };
             let field_filters: Vec<String> = s
                 .fields
                 .iter()
@@ -208,50 +267,93 @@ fn extract_source_pat(
             }
             Some((src, pat_guard))
         }
-        syn::Pat::TupleStruct(ts) if ts.path.segments.len() >= 2 => {
+        syn::Pat::TupleStruct(ts) => {
             let n = ts.path.segments.len();
-            Some((
+            let src = if n >= 2 {
                 format!(
                     "{}::{}",
                     ts.path.segments[n - 2].ident,
                     ts.path.segments[n - 1].ident
-                ),
-                pat_guard,
-            ))
+                )
+            } else if n == 1
+                && let Some(ev) = glob_event_enum
+            {
+                format!("{ev}::{}", ts.path.segments[0].ident)
+            } else {
+                return None;
+            };
+            Some((src, pat_guard))
         }
-        syn::Pat::Path(p) if p.path.segments.len() >= 2 => {
+        syn::Pat::Path(p) => {
             let n = p.path.segments.len();
-            Some((
+            let src = if n >= 2 {
                 format!(
                     "{}::{}",
                     p.path.segments[n - 2].ident,
                     p.path.segments[n - 1].ident
-                ),
-                pat_guard,
-            ))
+                )
+            } else if n == 1
+                && let Some(ev) = glob_event_enum
+            {
+                format!("{ev}::{}", p.path.segments[0].ident)
+            } else {
+                return None;
+            };
+            Some((src, pat_guard))
+        }
+        syn::Pat::Ident(pi)
+            if pi
+                .ident
+                .to_string()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase()) =>
+        {
+            let ev = glob_event_enum?;
+            Some((format!("{ev}::{}", pi.ident), pat_guard))
         }
         _ => None,
     }
 }
 
-fn extract_target_event_variants(expr: &syn::Expr) -> Vec<(String, String)> {
+fn extract_target_event_variants(
+    expr: &syn::Expr,
+    closure_targets: &std::collections::BTreeMap<String, Vec<(String, String)>>,
+) -> Vec<(String, String)> {
     let mut res = Vec::new();
-    struct TargetVisitor<'a>(&'a mut Vec<(String, String)>);
+    struct TargetVisitor<'a> {
+        res: &'a mut Vec<(String, String)>,
+        closure_targets: &'a std::collections::BTreeMap<String, Vec<(String, String)>>,
+    }
     impl<'ast> Visit<'ast> for TargetVisitor<'_> {
         fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-            if let syn::Expr::Path(p) = &*node.func
-                && p.path.segments.len() >= 2
-            {
+            if let syn::Expr::Path(p) = &*node.func {
                 let n = p.path.segments.len();
-                let en = p.path.segments[n - 2].ident.to_string();
-                let vr = p.path.segments[n - 1].ident.to_string();
-                if en.ends_with("Event") && !self.0.iter().any(|(e, v)| e == &en && v == &vr) {
-                    self.0.push((en, vr));
+                if n >= 2 {
+                    let en = p.path.segments[n - 2].ident.to_string();
+                    let vr = p.path.segments[n - 1].ident.to_string();
+                    if en.ends_with("Event") && !self.res.iter().any(|(e, v)| e == &en && v == &vr)
+                    {
+                        self.res.push((en, vr));
+                    }
+                } else if n == 1 {
+                    let fn_ident = p.path.segments[0].ident.to_string();
+                    if let Some(targets) = self.closure_targets.get(&fn_ident) {
+                        for (en, vr) in targets {
+                            if !self.res.iter().any(|(e, v)| e == en && v == vr) {
+                                self.res.push((en.clone(), vr.clone()));
+                            }
+                        }
+                    }
                 }
             }
             syn::visit::visit_expr_call(self, node);
         }
     }
-    TargetVisitor(&mut res).visit_expr(expr);
+    TargetVisitor {
+        res: &mut res,
+        closure_targets,
+    }
+    .visit_expr(expr);
     res
 }

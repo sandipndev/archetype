@@ -543,7 +543,7 @@ pub fn extract_creusot_attrs(fn_name: &str, attrs: &[syn::Attribute]) -> Vec<Cre
             contracts.push(CreusotContract {
                 fn_name: fn_name.to_string(),
                 kind: kind.to_string(),
-                expr: truncate(&txt, 140),
+                expr: truncate(&txt, 400),
             });
         }
     }
@@ -575,7 +575,7 @@ impl<'a> BodyInspector<'a> {
         if self.condition_stack.is_empty() {
             None
         } else {
-            Some(truncate(&self.condition_stack.join(" && "), 120))
+            Some(truncate(&self.condition_stack.join(" && "), 400))
         }
     }
 
@@ -607,7 +607,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
                 let pat = txt[idx + "already_applied:".len()..].trim();
                 let cleaned = pat.split(',').next().unwrap_or(pat).trim().to_string();
                 if !cleaned.is_empty() {
-                    self.idempotent_if.push(truncate(&cleaned, 140));
+                    self.idempotent_if.push(truncate(&cleaned, 400));
                 }
             }
         }
@@ -615,7 +615,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        let cond = truncate(&compact_tokens(&node.cond), 100);
+        let cond = truncate(&compact_tokens(&node.cond), 400);
         if let Some(rej) = block_immediate_err(&node.then_branch) {
             self.guards.push(GuardRule {
                 condition: cond.clone(),
@@ -640,8 +640,8 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
             if let Some((_, diverge)) = &init.diverge {
                 let pat_cond = format!(
                     "!(let {} = {})",
-                    truncate(&compact_tokens(&node.pat), 40),
-                    truncate(&compact_tokens(&init.expr), 60)
+                    truncate(&compact_tokens(&node.pat), 120),
+                    truncate(&compact_tokens(&init.expr), 280)
                 );
                 if let Some(rej) = is_err_return_expr(diverge) {
                     self.guards.push(GuardRule {
@@ -657,13 +657,13 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
     }
 
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        let scrutinee = truncate(&compact_tokens(&node.expr), 60);
+        let scrutinee = truncate(&compact_tokens(&node.expr), 160);
         for arm in &node.arms {
-            let pat = truncate(&compact_tokens(&arm.pat), 60);
+            let pat = truncate(&compact_tokens(&arm.pat), 160);
             let arm_cond = match &arm.guard {
                 Some((_, g)) => format!(
                     "{scrutinee} matches {pat} if {}",
-                    truncate(&compact_tokens(g), 60)
+                    truncate(&compact_tokens(g), 240)
                 ),
                 None => format!("{scrutinee} matches {pat}"),
             };

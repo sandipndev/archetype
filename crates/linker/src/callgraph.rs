@@ -9,6 +9,7 @@ pub fn build_call_graph(
     atlas: &mut DomainAtlas,
     sourcemap: &mut SourceMap,
     struct_types: Vec<(String, StructTypeFact)>,
+    type_aliases: Vec<(String, String, String)>,
     fn_calls: Vec<(String, FnCallFact)>,
 ) {
     // 1. Build global resolution tables
@@ -20,7 +21,14 @@ pub fn build_call_graph(
 
     let mut struct_fields: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
     let mut deref_targets: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut alias_targets: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut type_to_crates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (cname, alias, target) in type_aliases {
+        if alias != target {
+            alias_targets.insert((cname, alias), target);
+        }
+    }
 
     for (cname, st) in struct_types {
         type_to_crates
@@ -258,6 +266,7 @@ pub fn build_call_graph(
         crate_deps: &crate_deps,
         struct_fields: &struct_fields,
         deref_targets: &deref_targets,
+        alias_targets: &alias_targets,
         type_to_crates: &type_to_crates,
         repo_to_entity: &repo_to_entity,
         config_struct_to_nodes: &config_struct_to_nodes,
@@ -540,6 +549,7 @@ struct ResolveCtx<'a> {
     crate_deps: &'a BTreeMap<String, BTreeSet<String>>,
     struct_fields: &'a BTreeMap<(String, String), BTreeMap<String, String>>,
     deref_targets: &'a BTreeMap<(String, String), String>,
+    alias_targets: &'a BTreeMap<(String, String), String>,
     type_to_crates: &'a BTreeMap<String, BTreeSet<String>>,
     repo_to_entity: &'a BTreeMap<(String, String), String>,
     config_struct_to_nodes: &'a BTreeMap<String, Vec<(String, String)>>,
@@ -556,37 +566,72 @@ impl ResolveCtx<'_> {
         type_name: &str,
         imports: &BTreeMap<String, (String, String)>,
     ) -> Option<(String, String)> {
+        // 0. Resolve crate-local type alias (e.g. `lana-app`: `pub type Fx = core_fx::CoreFx<...>`)
+        let mut effective_name = self
+            .alias_targets
+            .get(&(caller_crate.to_string(), type_name.to_string()))
+            .map(String::as_str)
+            .unwrap_or(type_name);
+
+        // 0b. Explicit crate-qualified type path (e.g. `core_credit::CurrencyPolicyService` -> `core-credit::CurrencyPolicyService`)
+        if let Some((q_crate, q_ty)) = effective_name.split_once("::") {
+            let unaliased = self
+                .alias_targets
+                .get(&(q_crate.to_string(), q_ty.to_string()))
+                .map(String::as_str)
+                .unwrap_or(q_ty);
+            if let Some(cands) = self.type_to_crates.get(unaliased) {
+                if cands.contains(q_crate) {
+                    return Some((q_crate.to_string(), unaliased.to_string()));
+                }
+                if let Some(q_deps) = self.crate_deps.get(q_crate) {
+                    let matched: Vec<&String> =
+                        cands.iter().filter(|c| q_deps.contains(*c)).collect();
+                    if matched.len() == 1 {
+                        return Some((matched[0].clone(), unaliased.to_string()));
+                    }
+                }
+            }
+            // Fall through linearly using unqualified name (e.g. local module prefix `currency_policy::Foo`)
+            effective_name = unaliased;
+        }
+
         // 1. Explicit import in this file (handles `use core_accounting::...::CurrencyPolicyService as AccountingCurrencyPolicyService;`)
-        if let Some((imp_crate, orig_name)) = imports.get(type_name) {
-            if let Some(cands) = self.type_to_crates.get(orig_name) {
+        if let Some((imp_crate, orig_name)) = imports.get(effective_name) {
+            let unaliased = self
+                .alias_targets
+                .get(&(imp_crate.clone(), orig_name.clone()))
+                .map(String::as_str)
+                .unwrap_or(orig_name.as_str());
+            if let Some(cands) = self.type_to_crates.get(unaliased) {
                 if cands.contains(imp_crate) {
-                    return Some((imp_crate.clone(), orig_name.clone()));
+                    return Some((imp_crate.clone(), unaliased.to_string()));
                 }
                 if let Some(imp_deps) = self.crate_deps.get(imp_crate) {
                     let matched: Vec<&String> =
                         cands.iter().filter(|c| imp_deps.contains(*c)).collect();
                     if matched.len() == 1 {
-                        return Some((matched[0].clone(), orig_name.clone()));
+                        return Some((matched[0].clone(), unaliased.to_string()));
                     }
                 }
             }
         }
 
         // 2. Same crate
-        if let Some(cands) = self.type_to_crates.get(type_name) {
+        if let Some(cands) = self.type_to_crates.get(effective_name) {
             if cands.contains(caller_crate) {
-                return Some((caller_crate.to_string(), type_name.to_string()));
+                return Some((caller_crate.to_string(), effective_name.to_string()));
             }
             // 3. Direct Cargo.toml dependency
             if let Some(deps) = self.crate_deps.get(caller_crate) {
                 let matched: Vec<&String> = cands.iter().filter(|c| deps.contains(*c)).collect();
                 if matched.len() == 1 {
-                    return Some((matched[0].clone(), type_name.to_string()));
+                    return Some((matched[0].clone(), effective_name.to_string()));
                 }
             }
             // 4. Unique type in workspace
             if cands.len() == 1 {
-                return Some((cands.iter().next()?.clone(), type_name.to_string()));
+                return Some((cands.iter().next()?.clone(), effective_name.to_string()));
             }
         }
         None
@@ -763,6 +808,9 @@ impl ResolveCtx<'_> {
                             | "iter"
                             | "iter_mut"
                             | "into_iter"
+                            | "collect"
+                            | "copied"
+                            | "cloned"
                             | "values"
                             | "values_mut"
                             | "last"
@@ -800,7 +848,26 @@ fn pick_by_crate(
     caller_crate: &str,
     crate_deps: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<String> {
-    let entries = table.get(key)?;
+    let (explicit_crate, bare_key) = match key.split_once("::") {
+        Some((c, k)) => (Some(c), k),
+        None => (None, key),
+    };
+    let entries = table.get(bare_key)?;
+    if let Some(ec) = explicit_crate {
+        if let Some((_, id)) = entries.iter().find(|(c, _)| c == ec) {
+            return Some(id.clone());
+        }
+        if let Some(deps) = crate_deps.get(ec) {
+            let matched: Vec<&String> = entries
+                .iter()
+                .filter(|(c, _)| deps.contains(c))
+                .map(|(_, id)| id)
+                .collect();
+            if matched.len() == 1 {
+                return Some(matched[0].clone());
+            }
+        }
+    }
     if let Some((_, id)) = entries.iter().find(|(c, _)| c == caller_crate) {
         return Some(id.clone());
     }

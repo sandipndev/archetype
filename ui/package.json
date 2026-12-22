@@ -9,7 +9,6 @@
     "tsc": "tsc --noEmit"
   },
   "dependencies": {
-    "@dagrejs/dagre": "^1.1.5",
     "lucide-solid": "^0.511.0",
     "solid-js": "^1.9.5"
   },

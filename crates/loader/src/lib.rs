@@ -76,7 +76,13 @@ impl LoadedRepo {
             SourceTree::Worktree => ("WORKTREE".to_string(), read_worktree(repo_root)?),
             SourceTree::GitRef(r) => {
                 let resolved = resolve_git_ref(repo_root, r)?;
-                (format!("{r} ({resolved})"), read_git_ref(repo_root, r)?)
+                let label = if r == &resolved || r.starts_with(&resolved) || resolved.starts_with(r)
+                {
+                    resolved
+                } else {
+                    format!("{r} ({resolved})")
+                };
+                (label, read_git_ref(repo_root, r)?)
             }
         };
 

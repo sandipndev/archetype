@@ -3,6 +3,9 @@ use archetype_ir::{
 };
 use serde::Serialize;
 
+mod spec_blocks;
+use spec_blocks::{SpecDiffBlock, build_atlas_spec_blocks, build_diff_spec_blocks};
+
 const UI_TEMPLATE_HTML: &str = include_str!("../../../ui/dist/index.html");
 const PAYLOAD_SCRIPT_TAG: &str =
     r#"<script id="archetype-data" type="application/json">__ARCHETYPE_PAYLOAD__</script>"#;
@@ -17,14 +20,14 @@ pub struct HtmlContext {
 #[derive(Serialize)]
 struct UiPayload<'a> {
     mode: &'static str,
+    repo_name: &'a str,
+    base_ref: Option<&'a str>,
+    head_ref: &'a str,
     repo_root: Option<&'a str>,
     github_url: Option<&'a str>,
     head_sha: Option<&'a str>,
-    atlas: &'a DomainAtlas,
-    base_atlas: Option<&'a DomainAtlas>,
-    diff: Option<&'a DomainDiff>,
-    sourcemap: &'a SourceMap,
-    diff_sourcemap: Option<&'a DiffSourceMap>,
+    raw_text: String,
+    blocks: Vec<SpecDiffBlock>,
 }
 
 pub fn render_atlas_html(
@@ -32,16 +35,19 @@ pub fn render_atlas_html(
     sourcemap: &SourceMap,
     ctx: &HtmlContext,
 ) -> Result<String, serde_json::Error> {
+    let mut sm_copy = sourcemap.clone();
+    let raw_text = render_atlas(atlas, &mut sm_copy);
+    let blocks = build_atlas_spec_blocks(atlas, &sm_copy);
     let payload = UiPayload {
         mode: "atlas",
+        repo_name: &atlas.repo_name,
+        base_ref: None,
+        head_ref: &atlas.git_ref,
         repo_root: ctx.repo_root.as_deref(),
         github_url: ctx.github_url.as_deref(),
         head_sha: ctx.head_sha.as_deref(),
-        atlas,
-        base_atlas: None,
-        diff: None,
-        sourcemap,
-        diff_sourcemap: None,
+        raw_text,
+        blocks,
     };
     inject_payload_into_html(&payload)
 }
@@ -50,20 +56,23 @@ pub fn render_diff_html(
     base_atlas: &DomainAtlas,
     head_atlas: &DomainAtlas,
     diff: &DomainDiff,
-    head_sourcemap: &SourceMap,
+    _head_sourcemap: &SourceMap,
     diff_sourcemap: &DiffSourceMap,
     ctx: &HtmlContext,
 ) -> Result<String, serde_json::Error> {
+    let mut dmap_copy = diff_sourcemap.clone();
+    let raw_text = render_diff(diff, &mut dmap_copy);
+    let blocks = build_diff_spec_blocks(base_atlas, head_atlas, diff, &dmap_copy);
     let payload = UiPayload {
         mode: "diff",
+        repo_name: &diff.repo_name,
+        base_ref: Some(&diff.base_ref),
+        head_ref: &diff.head_ref,
         repo_root: ctx.repo_root.as_deref(),
         github_url: ctx.github_url.as_deref(),
         head_sha: ctx.head_sha.as_deref(),
-        atlas: head_atlas,
-        base_atlas: Some(base_atlas),
-        diff: Some(diff),
-        sourcemap: head_sourcemap,
-        diff_sourcemap: Some(diff_sourcemap),
+        raw_text,
+        blocks,
     };
     inject_payload_into_html(&payload)
 }
@@ -802,7 +811,8 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
     if !diff.reroutes.is_empty() {
         w.writeln("rerouted_call_paths:");
         for r in &diff.reroutes {
-            let ln = w.writeln(&format!("  ~ [{}] {}", r.crate_name, r.display));
+            let loc = fmt_diff_loc(dmap, &r.node_id);
+            let ln = w.writeln(&format!("  ~ [{}] {}{loc}", r.crate_name, r.display));
             if let Some(entry) = dmap.entries.get_mut(&r.node_id) {
                 entry.output_line = Some(ln);
             }
@@ -834,6 +844,9 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
             if let Some(entry) = dmap.entries.get_mut(&uc.entry_id) {
                 entry.output_line = Some(ln);
             }
+            if !uc.reached_via.is_empty() {
+                w.writeln(&format!("      via: {}", uc.reached_via.join(", ")));
+            }
             for path in &uc.witness_paths {
                 w.writeln(&format!("      path: {}", path.join(" -> ")));
             }
@@ -847,7 +860,8 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
     if !diff.internal_changes.is_empty() {
         w.writeln("internal_logic_changes (verify in Rust):");
         for ic in &diff.internal_changes {
-            let ln = w.writeln(&format!("  ~ [{}] {}", ic.crate_name, ic.display));
+            let loc = fmt_diff_loc(dmap, &ic.node_id);
+            let ln = w.writeln(&format!("  ~ [{}] {}{loc}", ic.crate_name, ic.display));
             if let Some(entry) = dmap.entries.get_mut(&ic.node_id) {
                 entry.output_line = Some(ln);
             }
@@ -897,8 +911,9 @@ fn render_diff_bucket(w: &mut Writer, dmap: &mut DiffSourceMap, title: &str, ite
     }
     w.writeln(&format!("{title}:"));
     for item in items {
+        let loc = fmt_diff_loc(dmap, &item.node_id);
         let ln = w.writeln(&format!(
-            "  {} [{}] {}",
+            "  {} [{}] {}{loc}",
             item.kind.prefix(),
             item.crate_name,
             item.summary
@@ -911,4 +926,12 @@ fn render_diff_bucket(w: &mut Writer, dmap: &mut DiffSourceMap, title: &str, ite
         }
     }
     w.blank();
+}
+
+fn fmt_diff_loc(dmap: &DiffSourceMap, node_id: &str) -> String {
+    dmap.entries
+        .get(node_id)
+        .and_then(|e| e.head.as_ref().or(e.base.as_ref()))
+        .map(|l| format!(" @ {}:{}-{}", l.file, l.start_line, l.end_line))
+        .unwrap_or_default()
 }

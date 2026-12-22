@@ -72,6 +72,7 @@ pub struct FileFacts {
     pub escape_hatches: Vec<EscapeHatch>,
     pub causal_edges: Vec<CausalEdge>,
     pub struct_types: Vec<callgraph::StructTypeFact>,
+    pub type_aliases: Vec<(String, String)>,
     pub fn_calls: Vec<callgraph::FnCallFact>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,

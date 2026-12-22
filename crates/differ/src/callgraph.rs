@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use archetype_ir::{
-    CallEdge, CallEdgeKind, CallGraph, CallNode, CallNodeKind, CallPathDiffGraph, CallPathReroute,
-    ChangeKind, CrateDepChange, DiffGraphEdge, DiffGraphNode, DiffSourceMap, DiffSourceMapEntry,
-    DomainAtlas, DomainDiff, InternalLogicChange, SourceLoc, SourceMap, UseCaseImpact,
-    UseCaseImpactKind,
+    CallEdge, CallEdgeKind, CallGraph, CallNode, CallNodeKind, CallPathReroute, ChangeKind,
+    CrateDepChange, DiffSourceMap, DiffSourceMapEntry, DomainAtlas, DomainDiff,
+    InternalLogicChange, SourceLoc, SourceMap, UseCaseImpact, UseCaseImpactKind,
 };
 
 pub fn compose_call_path_diff(
@@ -196,8 +195,9 @@ pub fn compose_call_path_diff(
         entry_kind: String,
         crate_name: String,
         display: String,
+        reached_via: BTreeSet<String>,
         tags: BTreeSet<String>,
-        witness_paths: Vec<Vec<String>>,
+        witness_paths: Vec<Vec<(String, String)>>,
         touched_configs: BTreeSet<String>,
         touched_entities: BTreeSet<String>,
     }
@@ -207,7 +207,7 @@ pub fn compose_call_path_diff(
     // Helper: record an entry point + witness path
     let mut record_entry = |entry_node: &CallNode,
                             impact: UseCaseImpactKind,
-                            witness: Vec<String>,
+                            witness: Vec<(String, String)>,
                             tags: &[String],
                             configs: &[String],
                             entities: &[String]| {
@@ -218,6 +218,7 @@ pub fn compose_call_path_diff(
                 entry_kind: entry_node.kind.as_str().to_string(),
                 crate_name: entry_node.crate_name.clone(),
                 display: entry_node.display.clone(),
+                reached_via: BTreeSet::new(),
                 tags: BTreeSet::new(),
                 witness_paths: Vec::new(),
                 touched_configs: BTreeSet::new(),
@@ -250,7 +251,7 @@ pub fn compose_call_path_diff(
             }
             let (configs, entities) =
                 collect_downstream_artifacts(nid, &head_fwd, &head.call_graph);
-            let witness = build_forward_summary_path(nid, &head_fwd, &head.call_graph);
+            let witness = build_forward_summary_path_ids(nid, &head_fwd, &head.call_graph);
             record_entry(
                 hnode,
                 UseCaseImpactKind::Added,
@@ -271,7 +272,7 @@ pub fn compose_call_path_diff(
             record_entry(
                 bnode,
                 UseCaseImpactKind::Removed,
-                vec![bnode.display.clone()],
+                vec![(bnode.id.clone(), bnode.display.clone())],
                 &["removed entry point".to_string()],
                 &configs,
                 &entities,
@@ -307,13 +308,11 @@ pub fn compose_call_path_diff(
         }
         if let Some((_, added_edges)) = rerouted_nodes.get(seed) {
             for e in added_edges {
-                if let Some(tn) = head.call_graph.nodes.get(&e.to) {
-                    if tn.kind == CallNodeKind::Config {
-                        configs.push(tn.display.clone());
-                        tags.push(format!("+ {}", tn.display));
-                    } else if tn.crate_name != seed_node.crate_name {
-                        tags.push(format!("rerouted -> {}", tn.crate_name));
-                    }
+                if let Some(tn) = head.call_graph.nodes.get(&e.to)
+                    && tn.kind == CallNodeKind::Config
+                {
+                    configs.push(tn.display.clone());
+                    tags.push(format!("+ {}", tn.display));
                 }
             }
         }
@@ -332,28 +331,32 @@ pub fn compose_call_path_diff(
                     .or_default()
                     .insert(format!(
                         "[{}] {}",
-                        entry_node.crate_name, entry_node.display
+                        entry_node.crate_name,
+                        concise_entry_label(&entry_node.display)
                     ));
             }
             // Format witness path from entry -> ... -> seed (+ up to 2 hops forward to config if rerouted!)
-            let mut display_path: Vec<String> = Vec::new();
+            let mut display_path: Vec<(String, String)> = Vec::new();
             let mut prev_crate = String::new();
             for id in path_ids.drain(..) {
                 if let Some(n) = head.call_graph.nodes.get(&id) {
-                    display_path.push(format_path_step_with_crate(n, &prev_crate));
+                    display_path.push((id, format_path_step_with_crate(n, &prev_crate)));
                     prev_crate = n.crate_name.clone();
                 }
             }
 
-            // If seed was rerouted, append the first added edge target (+ follow up to 2 hops to a Config!)
+            // If seed was rerouted, append the first added edge target (+ follow up to 3 hops to a Config!)
             if let Some((_, added_edges)) = rerouted_nodes.get(seed)
                 && let Some(first_add) = added_edges.first()
                 && let Some(tn) = head.call_graph.nodes.get(&first_add.to)
             {
-                display_path.push(format!(
-                    "[+NEW {}] {}",
-                    first_add.kind.verb(),
-                    format_path_step_with_crate(tn, &prev_crate)
+                display_path.push((
+                    tn.id.clone(),
+                    format!(
+                        "[+NEW {}] {}",
+                        first_add.kind.verb(),
+                        format_path_step_with_crate(tn, &prev_crate)
+                    ),
                 ));
                 if let Some((cfg_path, cfg_disp)) =
                     find_nearest_config(&tn.id, &head_fwd, &head.call_graph, 3)
@@ -361,7 +364,7 @@ pub fn compose_call_path_diff(
                     let mut cprev = tn.crate_name.clone();
                     for step_id in cfg_path {
                         if let Some(sn) = head.call_graph.nodes.get(&step_id) {
-                            display_path.push(format_path_step_with_crate(sn, &cprev));
+                            display_path.push((step_id, format_path_step_with_crate(sn, &cprev)));
                             cprev = sn.crate_name.clone();
                         }
                     }
@@ -397,7 +400,13 @@ pub fn compose_call_path_diff(
         };
         let reached: Vec<String> = reached_by_internal
             .get(nid)
-            .map(|s| s.iter().take(6).cloned().collect())
+            .map(|s| {
+                let mut v: Vec<String> = s.iter().take(4).cloned().collect();
+                if s.len() > 4 {
+                    v.push(format!("(+{} more)", s.len() - 4));
+                }
+                v
+            })
             .unwrap_or_default();
         out.internal_changes.push(InternalLogicChange {
             node_id: nid.clone(),
@@ -408,34 +417,104 @@ pub fn compose_call_path_diff(
         record_diff_loc(nid, base_map, head_map, dmap);
     }
 
-    // Finalize composed UseCaseImpact list (prune strict prefix paths so output is crisp)
+    // 7. Fold pure pass-through outer wrappers (Route / Trigger) onto the inner Effect they invoke!
+    let listed_effects: BTreeSet<String> = entries
+        .iter()
+        .filter(|(_, acc)| acc.entry_kind == "effect")
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    let mut to_remove: Vec<String> = Vec::new();
+    let mut folds: Vec<(String, String)> = Vec::new();
+
+    for (outer_id, acc) in &entries {
+        if !matches!(acc.entry_kind.as_str(), "route" | "trigger") {
+            continue;
+        }
+        if !matches!(
+            acc.impact,
+            UseCaseImpactKind::Rerouted | UseCaseImpactKind::Transitive
+        ) || acc.witness_paths.is_empty()
+        {
+            continue;
+        }
+        // Check if EVERY witness path passes through an already-listed Effect with no [+NEW before it
+        let mut target_effects: BTreeSet<String> = BTreeSet::new();
+        let mut all_delegate_cleanly = true;
+        for path in &acc.witness_paths {
+            let mut found = None;
+            for (idx, (nid, step_str)) in path.iter().enumerate().skip(1) {
+                if step_str.starts_with("[+NEW ") {
+                    break;
+                }
+                if listed_effects.contains(nid) {
+                    found = Some((idx, nid.clone()));
+                    break;
+                }
+            }
+            if let Some((_, eff_id)) = found {
+                target_effects.insert(eff_id);
+            } else {
+                all_delegate_cleanly = false;
+                break;
+            }
+        }
+        if all_delegate_cleanly && !target_effects.is_empty() {
+            let label = format!("[{}] {}", acc.crate_name, concise_entry_label(&acc.display));
+            for eff_id in target_effects {
+                folds.push((eff_id, label.clone()));
+            }
+            to_remove.push(outer_id.clone());
+        }
+    }
+
+    for (eff_id, via_label) in folds {
+        if let Some(acc) = entries.get_mut(&eff_id) {
+            acc.reached_via.insert(via_label);
+        }
+    }
+    for rid in to_remove {
+        entries.remove(&rid);
+    }
+
+    // Finalize composed UseCaseImpact list:
+    // - For remaining Route/Trigger entries whose path enters a listed Effect, truncate right at that Effect
+    // - Prune strict prefix paths (merging [+NEW ...] tags onto the longest kept path!)
     for (entry_id, acc) in entries {
-        let pruned_paths = prune_witness_paths(acc.witness_paths);
+        let raw_paths: Vec<Vec<String>> = acc
+            .witness_paths
+            .into_iter()
+            .map(|p| {
+                if matches!(acc.entry_kind.as_str(), "route" | "trigger")
+                    && let Some(pos) = p
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, (nid, _))| listed_effects.contains(nid))
+                        .map(|(i, _)| i)
+                    && pos + 1 < p.len()
+                {
+                    let mut cut: Vec<String> = p[..=pos].iter().map(|(_, s)| s.clone()).collect();
+                    cut.push("(see effect)".to_string());
+                    return cut;
+                }
+                p.into_iter().map(|(_, s)| s).collect()
+            })
+            .collect();
+        let pruned_paths = prune_witness_paths(raw_paths);
         out.use_cases.push(UseCaseImpact {
             impact: acc.impact,
             entry_id,
             entry_kind: acc.entry_kind,
             crate_name: acc.crate_name,
             display: acc.display,
-            summary_tags: acc.tags.into_iter().take(5).collect(),
+            reached_via: acc.reached_via.into_iter().collect(),
+            summary_tags: acc.tags.into_iter().take(4).collect(),
             witness_paths: pruned_paths,
             touched_configs: acc.touched_configs.into_iter().collect(),
             touched_entities: acc.touched_entities.into_iter().collect(),
         });
     }
-
-    // 7. Build the focused PR-scoped CallPathDiffGraph for the interactive UI
-    out.call_path_graph = build_call_path_diff_graph(
-        base,
-        head,
-        &base_fwd,
-        &head_fwd,
-        &head_rev,
-        &rerouted_nodes,
-        &structural_changed_cg,
-        &body_changed_only,
-        &out.crate_deps,
-    );
 
     out.crate_deps.sort();
     out.crate_deps.dedup();
@@ -444,308 +523,54 @@ pub fn compose_call_path_diff(
     out.internal_changes.sort();
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_call_path_diff_graph(
-    base: &DomainAtlas,
-    head: &DomainAtlas,
-    base_fwd: &BTreeMap<&str, Vec<&CallEdge>>,
-    head_fwd: &BTreeMap<&str, Vec<&CallEdge>>,
-    head_rev: &BTreeMap<&str, Vec<&CallEdge>>,
-    rerouted_nodes: &BTreeMap<String, (Vec<CallEdge>, Vec<CallEdge>)>,
-    structural_changed_cg: &BTreeMap<String, Vec<String>>,
-    body_changed_only: &BTreeSet<String>,
-    crate_deps: &[CrateDepChange],
-) -> CallPathDiffGraph {
-    let new_crate_deps: BTreeSet<(&str, &str)> = crate_deps
-        .iter()
-        .filter(|d| d.kind == ChangeKind::Added)
-        .map(|d| (d.from_crate.as_str(), d.to_crate.as_str()))
-        .collect();
-
-    let mut nodes: BTreeMap<String, DiffGraphNode> = BTreeMap::new();
-    let mut edges: BTreeSet<DiffGraphEdge> = BTreeSet::new();
-
-    let add_node =
-        |nodes: &mut BTreeMap<String, DiffGraphNode>, cg: &CallGraph, id: &str, state: &str| {
-            if let Some(n) = cg.nodes.get(id) {
-                let component = component_for_node(n);
-                nodes
-                    .entry(id.to_string())
-                    .and_modify(|existing| {
-                        if state_priority(state) < state_priority(&existing.state) {
-                            existing.state = state.to_string();
-                        }
-                    })
-                    .or_insert_with(|| DiffGraphNode {
-                        id: n.id.clone(),
-                        label: n.display.clone(),
-                        component,
-                        crate_name: n.crate_name.clone(),
-                        kind: n.kind,
-                        state: state.to_string(),
-                    });
-            }
-        };
-
-    // 1. Add all rerouted nodes + their added/removed edges + forward path to configs/ledger
-    for (nid, (removed, added)) in rerouted_nodes {
-        add_node(&mut nodes, &head.call_graph, nid, "rerouted");
-        let from_crate = head
-            .call_graph
-            .nodes
-            .get(nid)
-            .map(|n| n.crate_name.as_str())
-            .unwrap_or("");
-
-        for e in removed {
-            let to_state = if !head.call_graph.nodes.contains_key(&e.to) {
-                "removed"
-            } else {
-                "unchanged"
-            };
-            add_node(&mut nodes, &base.call_graph, &e.to, to_state);
-            edges.insert(DiffGraphEdge {
-                from: e.from.clone(),
-                to: e.to.clone(),
-                label: e.kind.verb().to_string(),
-                state: "removed".to_string(),
-                is_new_crate_dep: false,
-            });
-            // Follow 1 hop forward in base to any Config/LedgerTemplate
-            if let Some(next_es) = base_fwd.get(e.to.as_str()) {
-                for ne in next_es {
-                    if matches!(
-                        ne.kind,
-                        CallEdgeKind::ConfigRead
-                            | CallEdgeKind::ConfigWrite
-                            | CallEdgeKind::LedgerPost
-                    ) {
-                        add_node(&mut nodes, &base.call_graph, &ne.to, "unchanged");
-                        edges.insert(DiffGraphEdge {
-                            from: ne.from.clone(),
-                            to: ne.to.clone(),
-                            label: ne.kind.verb().to_string(),
-                            state: "unchanged".to_string(),
-                            is_new_crate_dep: false,
-                        });
-                    }
-                }
-            }
-        }
-
-        for e in added {
-            let to_state = if !base.call_graph.nodes.contains_key(&e.to) {
-                "added"
-            } else {
-                "unchanged"
-            };
-            add_node(&mut nodes, &head.call_graph, &e.to, to_state);
-            let to_crate = head
-                .call_graph
-                .nodes
-                .get(&e.to)
-                .map(|n| n.crate_name.as_str())
-                .unwrap_or("");
-            let is_new_dep = new_crate_deps.contains(&(from_crate, to_crate));
-            edges.insert(DiffGraphEdge {
-                from: e.from.clone(),
-                to: e.to.clone(),
-                label: e.kind.verb().to_string(),
-                state: "added".to_string(),
-                is_new_crate_dep: is_new_dep,
-            });
-            // Follow up to 3 hops forward to nearest Config / LedgerTemplate
-            if let Some((cfg_path, _)) = find_nearest_config(&e.to, head_fwd, &head.call_graph, 3) {
-                let mut prev = e.to.clone();
-                for step_id in cfg_path {
-                    add_node(&mut nodes, &head.call_graph, &step_id, "unchanged");
-                    let lbl = head_fwd
-                        .get(prev.as_str())
-                        .and_then(|es| es.iter().find(|x| x.to == step_id))
-                        .map(|x| x.kind.verb())
-                        .unwrap_or("calls");
-                    edges.insert(DiffGraphEdge {
-                        from: prev,
-                        to: step_id.clone(),
-                        label: lbl.to_string(),
-                        state: "unchanged".to_string(),
-                        is_new_crate_dep: false,
-                    });
-                    prev = step_id;
-                }
-            }
-        }
-
-        // Also include kept Config/Ledger edges of this rerouted node for full context
-        if let Some(h_es) = head_fwd.get(nid.as_str()) {
-            for e in h_es {
-                if matches!(
-                    e.kind,
-                    CallEdgeKind::ConfigRead | CallEdgeKind::ConfigWrite | CallEdgeKind::LedgerPost
-                ) && !added.contains(e)
-                {
-                    add_node(&mut nodes, &head.call_graph, &e.to, "unchanged");
-                    edges.insert(DiffGraphEdge {
-                        from: e.from.clone(),
-                        to: e.to.clone(),
-                        label: e.kind.verb().to_string(),
-                        state: "unchanged".to_string(),
-                        is_new_crate_dep: false,
-                    });
-                }
-            }
+fn concise_entry_label(display: &str) -> String {
+    // `effect "worker.credit.correct-interest" (CorrectInterest)` -> `effect CorrectInterest`
+    // `trigger "outbox.credit-interest-work" (InterestWorkTrigger)` -> `trigger InterestWorkTrigger`
+    for prefix in ["effect ", "trigger "] {
+        if let Some(rest) = display.strip_prefix(prefix)
+            && let Some(open) = rest.rfind('(')
+            && let Some(close) = rest.rfind(')')
+            && close > open + 1
+        {
+            return format!("{prefix}{}", &rest[open + 1..close]);
         }
     }
-
-    // 2. Include structurally changed configs, added/removed entry points, and body-only seeds (if graph is still small)
-    let mut seed_ids: Vec<String> = rerouted_nodes.keys().cloned().collect();
-    for nid in structural_changed_cg.keys() {
-        if let Some(hn) = head.call_graph.nodes.get(nid) {
-            if hn.is_entry_point || hn.kind == CallNodeKind::Config {
-                let st = if !base.call_graph.nodes.contains_key(nid) {
-                    "added"
-                } else {
-                    "modified"
-                };
-                add_node(&mut nodes, &head.call_graph, nid, st);
-                seed_ids.push(nid.clone());
-                // Include direct outgoing edges of newly added entry points
-                if st == "added"
-                    && let Some(es) = head_fwd.get(nid.as_str())
-                {
-                    for e in es.iter().take(6) {
-                        add_node(&mut nodes, &head.call_graph, &e.to, "added");
-                        edges.insert(DiffGraphEdge {
-                            from: e.from.clone(),
-                            to: e.to.clone(),
-                            label: e.kind.verb().to_string(),
-                            state: "added".to_string(),
-                            is_new_crate_dep: false,
-                        });
-                    }
-                }
-            }
-        } else if base.call_graph.nodes.contains_key(nid) {
-            add_node(&mut nodes, &base.call_graph, nid, "removed");
-        }
-    }
-
-    if seed_ids.is_empty() || nodes.len() < 12 {
-        for nid in body_changed_only {
-            add_node(&mut nodes, &head.call_graph, nid, "modified");
-            seed_ids.push(nid.clone());
-        }
-    }
-
-    // 3. Walk up to 2 hops UPWARD from seeds to capture direct callers & reaching entry points (capped so graph stays crisp!)
-    let mut visited_up: BTreeSet<String> = seed_ids.iter().cloned().collect();
-    let mut q: VecDeque<(String, usize)> = seed_ids.into_iter().map(|s| (s, 0)).collect();
-    let max_nodes = 140usize;
-
-    while let Some((cur, depth)) = q.pop_front() {
-        if depth >= 3 || nodes.len() >= max_nodes {
-            continue;
-        }
-        let Some(incoming) = head_rev.get(cur.as_str()) else {
-            continue;
-        };
-        for e in incoming.iter().take(12) {
-            if nodes.len() >= max_nodes {
-                break;
-            }
-            let caller_state = if !base.call_graph.nodes.contains_key(&e.from) {
-                "added"
-            } else if rerouted_nodes.contains_key(&e.from) {
-                "rerouted"
-            } else if structural_changed_cg.contains_key(&e.from)
-                || body_changed_only.contains(&e.from)
-            {
-                "modified"
-            } else {
-                "transitive"
-            };
-            add_node(&mut nodes, &head.call_graph, &e.from, caller_state);
-            let from_crate = head
-                .call_graph
-                .nodes
-                .get(&e.from)
-                .map(|n| n.crate_name.as_str())
-                .unwrap_or("");
-            let to_crate = head
-                .call_graph
-                .nodes
-                .get(&e.to)
-                .map(|n| n.crate_name.as_str())
-                .unwrap_or("");
-            edges.insert(DiffGraphEdge {
-                from: e.from.clone(),
-                to: e.to.clone(),
-                label: e.kind.verb().to_string(),
-                state: if base.call_graph.edges.binary_search(e).is_ok() {
-                    "unchanged".to_string()
-                } else {
-                    "added".to_string()
-                },
-                is_new_crate_dep: new_crate_deps.contains(&(from_crate, to_crate)),
-            });
-            if visited_up.insert(e.from.clone()) {
-                q.push_back((e.from.clone(), depth + 1));
-            }
-        }
-    }
-
-    CallPathDiffGraph {
-        nodes: nodes.into_values().collect(),
-        edges: edges.into_iter().collect(),
-    }
-}
-
-fn component_for_node(n: &CallNode) -> String {
-    match n.kind {
-        CallNodeKind::Config | CallNodeKind::LedgerTemplate => n.display.clone(),
-        CallNodeKind::Route | CallNodeKind::Effect | CallNodeKind::Trigger => {
-            format!("[{}] {}", n.crate_name, n.display)
-        }
-        _ => {
-            let ty = n.display.split("::").next().unwrap_or(&n.display);
-            format!("[{}] {ty}", n.crate_name)
-        }
-    }
-}
-
-fn state_priority(s: &str) -> u8 {
-    match s {
-        "added" => 0,
-        "removed" => 1,
-        "rerouted" => 2,
-        "modified" => 3,
-        "transitive" => 4,
-        _ => 5,
-    }
+    display.to_string()
 }
 
 fn prune_witness_paths(mut paths: Vec<Vec<String>>) -> Vec<Vec<String>> {
-    // Prefer longer paths and paths containing `[+NEW` annotations, then drop strict prefixes
+    // Sort LONGEST paths first so strict prefix paths are subsumed into longer paths,
+    // while preserving any `[+NEW ...]` tag from subsumed prefixes onto the longer path!
     paths.sort_by(|a, b| {
-        let a_new = a.iter().any(|s| s.contains("[+NEW"));
-        let b_new = b.iter().any(|s| s.contains("[+NEW"));
-        b_new
-            .cmp(&a_new)
-            .then_with(|| b.len().cmp(&a.len()))
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| {
+                let a_new = a.iter().any(|s| s.contains("[+NEW"));
+                let b_new = b.iter().any(|s| s.contains("[+NEW"));
+                b_new.cmp(&a_new)
+            })
             .then_with(|| a.cmp(b))
     });
     let mut kept: Vec<Vec<String>> = Vec::new();
+    let mut kept_norm: Vec<Vec<String>> = Vec::new();
     for p in paths {
         let norm_p: Vec<String> = p.iter().map(|s| normalize_path_step(s)).collect();
-        let is_prefix_of_kept = kept.iter().any(|k| {
-            let norm_k: Vec<String> = k.iter().map(|s| normalize_path_step(s)).collect();
-            norm_p.len() <= norm_k.len() && norm_k[..norm_p.len()] == norm_p[..]
-        });
-        if !is_prefix_of_kept {
-            kept.push(p);
-            if kept.len() >= 3 {
-                break;
+        if let Some(match_idx) = kept_norm
+            .iter()
+            .position(|nk| norm_p.len() <= nk.len() && nk[..norm_p.len()] == norm_p[..])
+        {
+            // Merge any `[+NEW ...]` tags from `p` onto the matching step of `kept[match_idx]`
+            for (i, step) in p.iter().enumerate() {
+                if step.starts_with("[+NEW ") && !kept[match_idx][i].starts_with("[+NEW ") {
+                    kept[match_idx][i] = step.clone();
+                }
             }
+            continue;
+        }
+        kept.push(p);
+        kept_norm.push(norm_p);
+        if kept.len() >= 3 {
+            break;
         }
     }
     kept
@@ -809,17 +634,6 @@ fn format_edge_target(e: &CallEdge, cg: &CallGraph, from_crate: &str) -> String 
         }
     } else {
         format!("{} {}", e.kind.verb(), e.to)
-    }
-}
-
-fn format_path_step(n: &CallNode) -> String {
-    match n.kind {
-        CallNodeKind::Config
-        | CallNodeKind::LedgerTemplate
-        | CallNodeKind::Effect
-        | CallNodeKind::Trigger => n.display.clone(),
-        CallNodeKind::Route => format!("[{}] {}", n.crate_name, n.display),
-        _ => n.display.clone(),
     }
 }
 
@@ -937,8 +751,10 @@ fn reverse_bfs_to_entries(
             let mut forward = path_rev.clone();
             forward.reverse();
             results.push((cur.clone(), forward));
-            // Keep exploring upward if e.g. a Trigger calls an Effect, or Route calls an Effect
-            if node.kind == CallNodeKind::Route || results.len() >= 25 {
+            // Stop walking backwards at async OBIX Trigger or GraphQL Route boundaries!
+            if matches!(node.kind, CallNodeKind::Route | CallNodeKind::Trigger)
+                || results.len() >= 25
+            {
                 continue;
             }
         }
@@ -999,14 +815,15 @@ fn collect_downstream_artifacts(
     )
 }
 
-fn build_forward_summary_path(
+fn build_forward_summary_path_ids(
     start: &str,
     fwd: &BTreeMap<&str, Vec<&CallEdge>>,
     cg: &CallGraph,
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let mut path = Vec::new();
     let mut cur = start.to_string();
     let mut visited = BTreeSet::new();
+    let mut prev_crate = String::new();
     for _ in 0..5 {
         if !visited.insert(cur.clone()) {
             break;
@@ -1014,7 +831,8 @@ fn build_forward_summary_path(
         let Some(n) = cg.nodes.get(&cur) else {
             break;
         };
-        path.push(format_path_step(n));
+        path.push((cur.clone(), format_path_step_with_crate(n, &prev_crate)));
+        prev_crate = n.crate_name.clone();
         let Some(next) = fwd.get(cur.as_str()).and_then(|es| es.first()) else {
             break;
         };

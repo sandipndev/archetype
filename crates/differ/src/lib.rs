@@ -21,7 +21,6 @@ pub fn diff(
         reroutes: Vec::new(),
         use_cases: Vec::new(),
         internal_changes: Vec::new(),
-        call_path_graph: archetype_ir::CallPathDiffGraph::default(),
         invariants: Vec::new(),
         ledger: Vec::new(),
         events_and_effects: Vec::new(),
@@ -47,6 +46,91 @@ pub fn diff(
         let b = base.crates.get(crate_name);
         let h = head.crates.get(crate_name);
         diff_crate(crate_name, b, h, &mut out, &mut touched_public_events);
+    }
+
+    // Diff public event enums (OBIX contract changes)
+    for mod_tag in base
+        .public_events
+        .keys()
+        .chain(head.public_events.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let id = format!("public_event_module:{mod_tag}");
+        match (
+            base.public_events.get(&mod_tag),
+            head.public_events.get(&mod_tag),
+        ) {
+            (None, Some(pm)) => {
+                for v in &pm.variants {
+                    touched_public_events.insert(format!("{}::{}", pm.event_enum, v.name));
+                }
+                out.events_and_effects.push(DiffItem {
+                    kind: ChangeKind::Added,
+                    node_id: id,
+                    crate_name: mod_tag.clone(),
+                    summary: format!(
+                        "public_events {} ({} variants)",
+                        pm.event_enum,
+                        pm.variants.len()
+                    ),
+                    details: pm
+                        .variants
+                        .iter()
+                        .map(|v| format!("+ {}", format_variant_sig(v)))
+                        .collect(),
+                });
+            }
+            (Some(pm), None) => {
+                for v in &pm.variants {
+                    touched_public_events.insert(format!("{}::{}", pm.event_enum, v.name));
+                }
+                out.events_and_effects.push(DiffItem {
+                    kind: ChangeKind::Removed,
+                    node_id: id,
+                    crate_name: mod_tag.clone(),
+                    summary: format!("public_events {}", pm.event_enum),
+                    details: Vec::new(),
+                });
+            }
+            (Some(bp), Some(hp)) if bp != hp => {
+                let b_vars: BTreeMap<_, _> = bp.variants.iter().map(|v| (&v.name, v)).collect();
+                let h_vars: BTreeMap<_, _> = hp.variants.iter().map(|v| (&v.name, v)).collect();
+                let mut details = Vec::new();
+                for vn in b_vars
+                    .keys()
+                    .chain(h_vars.keys())
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                {
+                    match (b_vars.get(vn), h_vars.get(vn)) {
+                        (None, Some(v)) => {
+                            touched_public_events.insert(format!("{}::{vn}", hp.event_enum));
+                            details.push(format!("+ {}", format_variant_sig(v)));
+                        }
+                        (Some(v), None) => {
+                            touched_public_events.insert(format!("{}::{vn}", bp.event_enum));
+                            details.push(format!("- {}", format_variant_sig(v)));
+                        }
+                        (Some(bv), Some(hv)) if bv != hv => {
+                            touched_public_events.insert(format!("{}::{vn}", hp.event_enum));
+                            details.push(format_variant_field_diff(vn, bv, hv));
+                        }
+                        _ => {}
+                    }
+                }
+                if !details.is_empty() {
+                    out.events_and_effects.push(DiffItem {
+                        kind: ChangeKind::Modified,
+                        node_id: id,
+                        crate_name: mod_tag.clone(),
+                        summary: format!("public_events {}", hp.event_enum),
+                        details,
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     // Diff ingress routes
@@ -413,10 +497,12 @@ fn diff_crate(
                     .collect::<BTreeSet<_>>()
                 {
                     match (b_vars.get(vn), h_vars.get(vn)) {
-                        (None, Some(_)) => details.push(format!("+ variant {vn}")),
+                        (None, Some(v)) => {
+                            details.push(format!("+ variant {}", format_variant_sig(v)))
+                        }
                         (Some(_), None) => details.push(format!("- variant {vn}")),
                         (Some(bv), Some(hv)) if bv != hv => {
-                            details.push(format!("~ variant {vn} payload changed"))
+                            details.push(format_variant_field_diff(vn, bv, hv));
                         }
                         _ => {}
                     }
@@ -644,13 +730,23 @@ fn diff_crate(
                 for m in &bp.mappings {
                     if !hp.mappings.contains(m) {
                         touched_public_events.insert(m.target_event.clone());
-                        details.push(format!("- {} => {}", m.source_event, m.target_event));
+                        let g = m
+                            .guard
+                            .as_deref()
+                            .map(|g| format!(" [if {g}]"))
+                            .unwrap_or_default();
+                        details.push(format!("- {}{} => {}", m.source_event, g, m.target_event));
                     }
                 }
                 for m in &hp.mappings {
                     if !bp.mappings.contains(m) {
                         touched_public_events.insert(m.target_event.clone());
-                        details.push(format!("+ {} => {}", m.source_event, m.target_event));
+                        let g = m
+                            .guard
+                            .as_deref()
+                            .map(|g| format!(" [if {g}]"))
+                            .unwrap_or_default();
+                        details.push(format!("+ {}{} => {}", m.source_event, g, m.target_event));
                     }
                 }
                 out.events_and_effects.push(DiffItem {
@@ -1148,6 +1244,21 @@ fn diff_entity_methods(
     head: &BTreeMap<String, EntityMethodModel>,
     out: &mut DomainDiff,
 ) {
+    // Index guards added in any method of this entity to detect guard moves (refactors)
+    let mut added_guards: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for (mname, hm) in head {
+        let bm = base.get(mname);
+        for g in &hm.guards {
+            let was_in_base = bm.is_some_and(|b| b.guards.contains(g));
+            if !was_in_base {
+                added_guards
+                    .entry((g.rejection.as_str(), g.condition.as_str()))
+                    .or_default()
+                    .push(mname.as_str());
+            }
+        }
+    }
+
     for name in base
         .keys()
         .chain(head.keys())
@@ -1213,7 +1324,25 @@ fn diff_entity_methods(
                 if bm.guards != hm.guards {
                     for g in &bm.guards {
                         if !hm.guards.contains(g) {
-                            details.push(format!("- reject {} when {}", g.rejection, g.condition));
+                            let moved_note = added_guards
+                                .get(&(g.rejection.as_str(), g.condition.as_str()))
+                                .map(|targets| {
+                                    let others: Vec<&str> = targets
+                                        .iter()
+                                        .copied()
+                                        .filter(|t| *t != name.as_str())
+                                        .collect();
+                                    if others.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" [moved -> {}]", others.join(", "))
+                                    }
+                                })
+                                .unwrap_or_default();
+                            details.push(format!(
+                                "- reject {} when {}{moved_note}",
+                                g.rejection, g.condition
+                            ));
                         }
                     }
                     for g in &hm.guards {
@@ -1316,5 +1445,58 @@ fn diff_plan_list(
             }
             _ => {}
         }
+    }
+}
+
+fn format_variant_sig(v: &archetype_ir::EventVariantModel) -> String {
+    if v.fields.is_empty() {
+        return v.name.clone();
+    }
+    let fs: Vec<String> = v
+        .fields
+        .iter()
+        .map(|f| {
+            if f.name.starts_with('_') {
+                f.ty.clone()
+            } else {
+                format!("{}: {}", f.name, f.ty)
+            }
+        })
+        .collect();
+    if v.fields.iter().all(|f| f.name.starts_with('_')) {
+        format!("{}({})", v.name, fs.join(", "))
+    } else {
+        format!("{} {{ {} }}", v.name, fs.join(", "))
+    }
+}
+
+fn format_variant_field_diff(
+    vn: &str,
+    bv: &archetype_ir::EventVariantModel,
+    hv: &archetype_ir::EventVariantModel,
+) -> String {
+    let bf: BTreeMap<&str, &str> = bv
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.ty.as_str()))
+        .collect();
+    let hf: BTreeMap<&str, &str> = hv
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.ty.as_str()))
+        .collect();
+    let mut parts = Vec::new();
+    for k in bf.keys().chain(hf.keys()).copied().collect::<BTreeSet<_>>() {
+        match (bf.get(k), hf.get(k)) {
+            (None, Some(ty)) => parts.push(format!("+ {k}: {ty}")),
+            (Some(ty), None) => parts.push(format!("- {k}: {ty}")),
+            (Some(bt), Some(ht)) if bt != ht => parts.push(format!("~ {k}: {bt} -> {ht}")),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        format!("~ variant {vn} payload changed")
+    } else {
+        format!("~ variant {vn}: {}", parts.join(", "))
     }
 }

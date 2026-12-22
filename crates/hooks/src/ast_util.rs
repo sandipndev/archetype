@@ -165,14 +165,25 @@ pub fn extract_const_or_str(expr: &syn::Expr) -> Option<String> {
         return Some(s);
     }
     match expr {
-        syn::Expr::Path(p) => Some(format!(
-            "$const:{}",
-            p.path
-                .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default()
-        )),
+        syn::Expr::Path(p) => {
+            if p.path.segments.len() >= 2
+                && p.path
+                    .segments
+                    .first()
+                    .and_then(|s| s.ident.to_string().chars().next())
+                    .is_some_and(|c| c.is_ascii_uppercase())
+            {
+                return Some(compact_tokens(&p.path));
+            }
+            Some(format!(
+                "$const:{}",
+                p.path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default()
+            ))
+        }
         syn::Expr::Paren(p) => extract_const_or_str(&p.expr),
         syn::Expr::Group(g) => extract_const_or_str(&g.expr),
         _ => None,

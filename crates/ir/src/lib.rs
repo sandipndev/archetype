@@ -4,9 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod diff;
 pub use diff::{
-    BlastRadiusItem, CallPathDiffGraph, CallPathReroute, ChangeKind, CrateDepChange, DiffGraphEdge,
-    DiffGraphNode, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainDiff, InternalLogicChange,
-    UseCaseImpact, UseCaseImpactKind,
+    BlastRadiusItem, CallPathReroute, ChangeKind, CrateDepChange, DiffItem, DiffSourceMap,
+    DiffSourceMapEntry, DomainDiff, InternalLogicChange, UseCaseImpact, UseCaseImpactKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
