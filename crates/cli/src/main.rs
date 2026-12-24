@@ -31,6 +31,10 @@ struct Cli {
     #[arg(long)]
     html: bool,
 
+    /// Override GitHub repository URL for HTML source links (defaults to `origin` remote)
+    #[arg(long)]
+    github_url: Option<String>,
+
     /// Generate a companion .sourcemap file (or specify an explicit sourcemap path)
     #[arg(long)]
     sourcemap: Option<Option<PathBuf>>,
@@ -55,6 +59,10 @@ enum Commands {
         #[arg(long)]
         html: bool,
 
+        /// Override GitHub repository URL for HTML source links (defaults to `origin` remote)
+        #[arg(long)]
+        github_url: Option<String>,
+
         /// Generate a companion .sourcemap file (or specify an explicit sourcemap path)
         #[arg(long)]
         sourcemap: Option<Option<PathBuf>>,
@@ -69,13 +77,22 @@ fn main() -> Result<()> {
             path,
             out,
             html,
+            github_url,
             sourcemap,
-        }) => run_diff(&path, &range, out.as_deref(), html, sourcemap),
+        }) => run_diff(
+            &path,
+            &range,
+            out.as_deref(),
+            html,
+            github_url.as_deref(),
+            sourcemap,
+        ),
         None => run_atlas(
             &cli.path,
             cli.git_ref.as_deref(),
             cli.out.as_deref(),
             cli.html,
+            cli.github_url.as_deref(),
             cli.sourcemap,
         ),
     }
@@ -84,10 +101,19 @@ fn main() -> Result<()> {
 fn build_atlas(
     repo_root: &Path,
     tree: &SourceTree,
-) -> Result<(archetype_ir::DomainAtlas, archetype_ir::SourceMap)> {
+) -> Result<(LoadedRepo, archetype_ir::DomainAtlas, archetype_ir::SourceMap)> {
     let loaded = LoadedRepo::load(repo_root, tree)?;
     let facts = archetype_hooks::run_all_hooks(&loaded);
-    Ok(archetype_linker::link(&loaded, facts))
+    let (atlas, sm) = archetype_linker::link(&loaded, facts);
+    Ok((loaded, atlas, sm))
+}
+
+fn loaded_files_map(loaded: &LoadedRepo) -> std::collections::BTreeMap<String, String> {
+    loaded
+        .files
+        .iter()
+        .map(|f| (f.rel_path.clone(), f.source.clone()))
+        .collect()
 }
 
 fn wants_html(html_flag: bool, out_path: Option<&Path>) -> bool {
@@ -101,14 +127,40 @@ fn wants_html(html_flag: bool, out_path: Option<&Path>) -> bool {
         .unwrap_or(false)
 }
 
-fn detect_html_context(repo_root: &Path, head_tree: &SourceTree) -> HtmlContext {
-    let abs_root = std::fs::canonicalize(repo_root)
-        .unwrap_or_else(|_| repo_root.to_path_buf())
-        .to_string_lossy()
-        .to_string();
+fn detect_html_context(
+    repo_root: &Path,
+    base_tree: Option<&SourceTree>,
+    head_tree: &SourceTree,
+    github_url_override: Option<&str>,
+    base_loaded: Option<&LoadedRepo>,
+    head_loaded: &LoadedRepo,
+) -> HtmlContext {
+    // Only embed machine-local `repo_root` when inspecting the live working tree;
+    // `--ref <git-ref>` exports omit `repo_root` so HTML is byte-for-byte deterministic across machines.
+    let repo_root_opt = match head_tree {
+        SourceTree::Worktree => Some(
+            std::fs::canonicalize(repo_root)
+                .unwrap_or_else(|_| repo_root.to_path_buf())
+                .to_string_lossy()
+                .to_string(),
+        ),
+        SourceTree::GitRef(_) => None,
+    };
 
-    let github_url = git_stdout(repo_root, &["remote", "get-url", "origin"])
-        .and_then(|raw| normalize_github_url(&raw));
+    let github_url = github_url_override
+        .and_then(normalize_github_url)
+        .or_else(|| {
+            git_stdout(repo_root, &["remote", "get-url", "origin"])
+                .and_then(|raw| normalize_github_url(&raw))
+        });
+
+    let base_sha = base_tree.and_then(|bt| {
+        let r = match bt {
+            SourceTree::GitRef(s) => s.as_str(),
+            SourceTree::Worktree => "HEAD",
+        };
+        git_stdout(repo_root, &["rev-parse", r])
+    });
 
     let ref_to_resolve = match head_tree {
         SourceTree::GitRef(r) => r.as_str(),
@@ -117,9 +169,12 @@ fn detect_html_context(repo_root: &Path, head_tree: &SourceTree) -> HtmlContext 
     let head_sha = git_stdout(repo_root, &["rev-parse", ref_to_resolve]);
 
     HtmlContext {
-        repo_root: Some(abs_root),
+        repo_root: repo_root_opt,
         github_url,
+        base_sha,
         head_sha,
+        head_files: loaded_files_map(head_loaded),
+        base_files: base_loaded.map(loaded_files_map).unwrap_or_default(),
     }
 }
 
@@ -138,7 +193,7 @@ fn git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn normalize_github_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches(".git");
+    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
     if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
         return Some(format!("https://github.com/{rest}"));
     }
@@ -156,16 +211,17 @@ fn run_atlas(
     git_ref: Option<&str>,
     out_path: Option<&Path>,
     html_flag: bool,
+    github_url_override: Option<&str>,
     sourcemap_opt: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let tree = match git_ref {
         Some(r) => SourceTree::GitRef(r.to_string()),
         None => SourceTree::Worktree,
     };
-    let (atlas, mut sm) = build_atlas(repo_root, &tree)?;
+    let (loaded, atlas, mut sm) = build_atlas(repo_root, &tree)?;
 
     let rendered = if wants_html(html_flag, out_path) {
-        let ctx = detect_html_context(repo_root, &tree);
+        let ctx = detect_html_context(repo_root, None, &tree, github_url_override, None, &loaded);
         archetype_render::render_atlas_html(&atlas, &sm, &ctx)
             .context("failed to serialize HTML atlas payload")?
     } else {
@@ -189,6 +245,7 @@ fn run_diff(
     range: &str,
     out_path: Option<&Path>,
     html_flag: bool,
+    github_url_override: Option<&str>,
     sourcemap_opt: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let (base_tree, head_tree) = parse_range(range);
@@ -214,11 +271,19 @@ fn run_diff(
     let (diff, mut diff_sm) = archetype_differ::diff(&base_atlas, &base_sm, &head_atlas, &head_sm);
 
     let rendered = if wants_html(html_flag, out_path) {
-        let ctx = detect_html_context(repo_root, &head_tree);
+        let ctx = detect_html_context(
+            repo_root,
+            Some(&base_tree),
+            &head_tree,
+            github_url_override,
+            Some(&base_loaded),
+            &head_loaded,
+        );
         archetype_render::render_diff_html(
             &base_atlas,
             &head_atlas,
             &diff,
+            &base_sm,
             &head_sm,
             &diff_sm,
             &ctx,

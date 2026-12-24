@@ -671,10 +671,14 @@ impl Obligation {
     let diff_sm_txt = std::fs::read_to_string(tmp.join("diff.archetype.sourcemap")).unwrap();
     assert!(diff_sm_txt.contains("cmd:core-credit::Obligation::allocate_payment"));
 
-    // 3. Test self-contained HTML output (Atlas + Diff)
+    // 3. Test self-contained HTML output (Atlas + Diff) and deterministic GitHub sourcemap export
+    run_git(&tmp, &["remote", "add", "origin", "git@github.com:acme/lana-test.git"]);
+
     let atlas_html_out = tmp.join("atlas.html");
     let atlas_html_status = Command::new(bin)
         .arg(&tmp)
+        .arg("--ref")
+        .arg("HEAD")
         .arg("-o")
         .arg(&atlas_html_out)
         .status()
@@ -684,6 +688,27 @@ impl Obligation {
     assert!(atlas_html.contains("<!doctype html>") || atlas_html.contains("<!DOCTYPE html>"));
     assert!(atlas_html.contains(r#""mode":"atlas""#));
     assert!(atlas_html.contains("WrittenOff"));
+    assert!(atlas_html.contains(r#""github_url":"https://github.com/acme/lana-test""#));
+    assert!(atlas_html.contains(r#""repo_root":null"#));
+    assert!(atlas_html.contains(r#""atlas":{"#));
+    assert!(atlas_html.contains(r#""sourcemap":{"#));
+    assert!(atlas_html.contains(r#""entity:core-credit::Obligation""#));
+    assert!(atlas_html.contains(r#""cmd:core-credit::Obligation::allocate_payment""#));
+    assert!(atlas_html.contains(r#""query:core-credit::Obligation::is_due_for_liquidation""#));
+
+    // Re-running on the same ref must be byte-for-byte deterministic
+    let atlas_html_out2 = tmp.join("atlas2.html");
+    let atlas_html_status2 = Command::new(bin)
+        .arg(&tmp)
+        .arg("--ref")
+        .arg("HEAD")
+        .arg("-o")
+        .arg(&atlas_html_out2)
+        .status()
+        .expect("run archetype atlas html second time");
+    assert!(atlas_html_status2.success());
+    let atlas_html2 = std::fs::read_to_string(&atlas_html_out2).unwrap();
+    assert_eq!(atlas_html, atlas_html2, "HTML atlas export must be byte-for-byte deterministic");
 
     let diff_html_out = tmp.join("diff.html");
     let diff_html_status = Command::new(bin)
@@ -698,6 +723,11 @@ impl Obligation {
     let diff_html = std::fs::read_to_string(&diff_html_out).unwrap();
     assert!(diff_html.contains(r#""mode":"diff""#));
     assert!(diff_html.contains("AlreadyWrittenOff"));
+    assert!(diff_html.contains(r#""github_url":"https://github.com/acme/lana-test""#));
+    assert!(diff_html.contains(r#""base_sha":"#));
+    assert!(diff_html.contains(r#""base_atlas":{"#));
+    assert!(diff_html.contains(r#""diff":{"#));
+    assert!(diff_html.contains(r#""base_sourcemap":{"#));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

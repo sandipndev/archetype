@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
+
 use archetype_ir::{
     DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EmittedEvent, EntityMethodModel,
-    FieldChange, IdempotencyRule, SourceMap, ValueMethodModel, ValueObjectModel,
+    FieldChange, IdempotencyRule, SourceLoc, SourceMap, ValueMethodModel, ValueObjectModel,
 };
 use serde::Serialize;
 
 pub mod spec_blocks;
-use spec_blocks::{SpecDiffBlock, build_atlas_spec_blocks, build_diff_spec_blocks};
+use spec_blocks::SpecDiffBlock;
 
 const UI_TEMPLATE_HTML: &str = include_str!("../../../ui/dist/index.html");
 const PAYLOAD_SCRIPT_TAG: &str =
@@ -15,7 +17,12 @@ const PAYLOAD_SCRIPT_TAG: &str =
 pub struct HtmlContext {
     pub repo_root: Option<String>,
     pub github_url: Option<String>,
+    pub base_sha: Option<String>,
     pub head_sha: Option<String>,
+    /// Deterministic map of relative file path -> file contents (used to slice exact source snippets by SourceMap line ranges)
+    pub head_files: BTreeMap<String, String>,
+    /// Deterministic map of relative file path -> base file contents (for diff mode source diffs)
+    pub base_files: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -26,9 +33,185 @@ struct UiPayload<'a> {
     head_ref: &'a str,
     repo_root: Option<&'a str>,
     github_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_sha: Option<&'a str>,
     head_sha: Option<&'a str>,
     raw_text: String,
     blocks: Vec<SpecDiffBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    atlas: Option<&'a DomainAtlas>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_atlas: Option<DomainAtlas>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<&'a DomainDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sourcemap: Option<BTreeMap<String, SourceLoc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_sourcemap: Option<BTreeMap<String, SourceLoc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_sources: Option<BTreeMap<String, String>>,
+}
+
+fn slice_source(files: &BTreeMap<String, String>, loc: &SourceLoc) -> Option<String> {
+    let content = files.get(&loc.file)?;
+    let lines: Vec<&str> = content.lines().collect();
+    if loc.start_line == 0 || loc.start_line > lines.len() {
+        return None;
+    }
+    let start = loc.start_line - 1;
+    let end = loc.end_line.min(lines.len()).max(loc.start_line);
+    Some(lines[start..end].join("\n"))
+}
+
+fn should_embed_source_key(key: &str) -> bool {
+    key.starts_with("cmd:")
+        || key.starts_with("guard:")
+        || key.starts_with("factory:")
+        || key.starts_with("query:")
+        || key.starts_with("create:")
+        || key.starts_with("repo_fn:")
+        || key.starts_with("ord:")
+        || key.starts_with("vcreate:")
+        || key.starts_with("vcmd:")
+        || key.starts_with("vassert:")
+        || key.starts_with("vfn:")
+        || key.starts_with("vord:")
+        || key.starts_with("entity:")
+        || key.starts_with("value:")
+}
+
+fn extract_source_snippets(
+    sm: &BTreeMap<String, SourceLoc>,
+    files: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if files.is_empty() {
+        return out;
+    }
+    for (k, loc) in sm {
+        if should_embed_source_key(k)
+            && let Some(snippet) = slice_source(files, loc)
+        {
+            out.insert(k.clone(), snippet);
+        }
+    }
+    out
+}
+
+fn sourcemap_locs(sm: &SourceMap) -> BTreeMap<String, SourceLoc> {
+    sm.entries
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                SourceLoc {
+                    file: v.file.clone(),
+                    start_line: v.start_line,
+                    end_line: v.end_line,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Prune `target` to only entities, values, and migration items that differ
+/// from `other` (used for both `base_atlas` and `head_atlas` in Diff HTML so
+/// the PR diff page stays focused and compact).
+fn prune_atlas_against(target: &DomainAtlas, other: &DomainAtlas) -> DomainAtlas {
+    let mut out = DomainAtlas::new(target.repo_name.clone(), target.git_ref.clone());
+    for (cname, t_crate) in &target.crates {
+        let o_crate = other.crates.get(cname);
+        let mut pruned_crate =
+            archetype_ir::CrateModel::new(t_crate.name.clone(), t_crate.path.clone(), t_crate.layer);
+        for (ename, t_ent) in &t_crate.entities {
+            let o_ent = o_crate.and_then(|c| c.entities.get(ename));
+            if o_ent != Some(t_ent) {
+                pruned_crate.entities.insert(ename.clone(), t_ent.clone());
+            }
+        }
+        for (vname, t_val) in &t_crate.values {
+            let o_val = o_crate.and_then(|c| c.values.get(vname));
+            if o_val != Some(t_val) {
+                pruned_crate.values.insert(vname.clone(), t_val.clone());
+            }
+        }
+        if !pruned_crate.is_empty() {
+            out.crates.insert(cname.clone(), pruned_crate);
+        }
+    }
+    for (tname, t_tbl) in &target.migrations.tables {
+        if other.migrations.tables.get(tname) != Some(t_tbl) {
+            out.migrations.tables.insert(tname.clone(), t_tbl.clone());
+        }
+    }
+    for (ename, t_en) in &target.migrations.enums {
+        if other.migrations.enums.get(ename) != Some(t_en) {
+            out.migrations.enums.insert(ename.clone(), t_en.clone());
+        }
+    }
+    for (oname, t_obj) in &target.migrations.objects {
+        if other.migrations.objects.get(oname) != Some(t_obj) {
+            out.migrations.objects.insert(oname.clone(), t_obj.clone());
+        }
+    }
+    out
+}
+
+fn collect_pruned_sourcemap(
+    pruned: &DomainAtlas,
+    full_sm: &SourceMap,
+    dmap: &DiffSourceMap,
+    is_base: bool,
+) -> BTreeMap<String, SourceLoc> {
+    let mut out = BTreeMap::new();
+    for (k, entry) in &dmap.entries {
+        let loc = if is_base { &entry.base } else { &entry.head };
+        if let Some(l) = loc {
+            out.insert(k.clone(), l.clone());
+        }
+    }
+    for (cname, cm) in &pruned.crates {
+        for ename in cm.entities.keys() {
+            let needle = format!(":{cname}::{ename}");
+            for (k, v) in &full_sm.entries {
+                if k.contains(&needle) {
+                    out.entry(k.clone()).or_insert_with(|| SourceLoc {
+                        file: v.file.clone(),
+                        start_line: v.start_line,
+                        end_line: v.end_line,
+                    });
+                }
+            }
+        }
+        for vname in cm.values.keys() {
+            let needle = format!(":{cname}::{vname}");
+            for (k, v) in &full_sm.entries {
+                if k.contains(&needle) {
+                    out.entry(k.clone()).or_insert_with(|| SourceLoc {
+                        file: v.file.clone(),
+                        start_line: v.start_line,
+                        end_line: v.end_line,
+                    });
+                }
+            }
+        }
+    }
+    for tname in pruned.migrations.tables.keys() {
+        let exact = format!("table::{tname}");
+        let idx_pref = format!("index:{tname}::");
+        for (k, v) in &full_sm.entries {
+            if k == &exact || k.starts_with(&idx_pref) {
+                out.entry(k.clone()).or_insert_with(|| SourceLoc {
+                    file: v.file.clone(),
+                    start_line: v.start_line,
+                    end_line: v.end_line,
+                });
+            }
+        }
+    }
+    out
 }
 
 pub fn render_atlas_html(
@@ -38,7 +221,8 @@ pub fn render_atlas_html(
 ) -> Result<String, serde_json::Error> {
     let mut sm_copy = sourcemap.clone();
     let raw_text = render_atlas(atlas, &mut sm_copy);
-    let blocks = build_atlas_spec_blocks(atlas, &sm_copy);
+    let sm_locs = sourcemap_locs(&sm_copy);
+    let sources = extract_source_snippets(&sm_locs, &ctx.head_files);
     let payload = UiPayload {
         mode: "atlas",
         repo_name: &atlas.repo_name,
@@ -46,9 +230,17 @@ pub fn render_atlas_html(
         head_ref: &atlas.git_ref,
         repo_root: ctx.repo_root.as_deref(),
         github_url: ctx.github_url.as_deref(),
+        base_sha: None,
         head_sha: ctx.head_sha.as_deref(),
         raw_text,
-        blocks,
+        blocks: Vec::new(),
+        atlas: Some(atlas),
+        base_atlas: None,
+        diff: None,
+        sourcemap: Some(sm_locs),
+        base_sourcemap: None,
+        sources: if sources.is_empty() { None } else { Some(sources) },
+        base_sources: None,
     };
     inject_payload_into_html(&payload)
 }
@@ -57,13 +249,20 @@ pub fn render_diff_html(
     base_atlas: &DomainAtlas,
     head_atlas: &DomainAtlas,
     diff: &DomainDiff,
-    _head_sourcemap: &SourceMap,
+    base_sourcemap: &SourceMap,
+    head_sourcemap: &SourceMap,
     diff_sourcemap: &DiffSourceMap,
     ctx: &HtmlContext,
 ) -> Result<String, serde_json::Error> {
     let mut dmap_copy = diff_sourcemap.clone();
     let raw_text = render_diff(diff, &mut dmap_copy);
-    let blocks = build_diff_spec_blocks(base_atlas, head_atlas, &dmap_copy);
+    let pruned_base = prune_atlas_against(base_atlas, head_atlas);
+    let pruned_head = prune_atlas_against(head_atlas, base_atlas);
+
+    let base_sm_locs = collect_pruned_sourcemap(&pruned_base, base_sourcemap, &dmap_copy, true);
+    let head_sm_locs = collect_pruned_sourcemap(&pruned_head, head_sourcemap, &dmap_copy, false);
+    let head_sources = extract_source_snippets(&head_sm_locs, &ctx.head_files);
+    let base_sources = extract_source_snippets(&base_sm_locs, &ctx.base_files);
     let payload = UiPayload {
         mode: "diff",
         repo_name: &diff.repo_name,
@@ -71,9 +270,17 @@ pub fn render_diff_html(
         head_ref: &diff.head_ref,
         repo_root: ctx.repo_root.as_deref(),
         github_url: ctx.github_url.as_deref(),
+        base_sha: ctx.base_sha.as_deref(),
         head_sha: ctx.head_sha.as_deref(),
         raw_text,
-        blocks,
+        blocks: Vec::new(),
+        atlas: Some(&pruned_head),
+        base_atlas: Some(pruned_base),
+        diff: Some(diff),
+        sourcemap: Some(head_sm_locs),
+        base_sourcemap: Some(base_sm_locs),
+        sources: if head_sources.is_empty() { None } else { Some(head_sources) },
+        base_sources: if base_sources.is_empty() { None } else { Some(base_sources) },
     };
     inject_payload_into_html(&payload)
 }

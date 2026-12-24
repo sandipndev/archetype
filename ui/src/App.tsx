@@ -23,6 +23,8 @@ import {
   UnfoldVertical,
 } from "lucide-solid";
 import type { SourceLoc, SpecDiffBlock, UiPayload } from "./types";
+import { AtlasIde } from "./AtlasIde";
+import { DiffIde } from "./DiffIde";
 import {
   type DiffOp,
   type DisplaySplitRow,
@@ -655,6 +657,30 @@ export function App() {
       <div class="min-h-screen flex items-center justify-center p-6 font-mono text-sm text-[var(--muted-foreground)]">
         No archetype payload embedded in this document.
       </div>
+    );
+  }
+
+  if (payload.mode === "atlas" && payload.atlas) {
+    return (
+      <AtlasIde
+        payload={payload}
+        atlas={payload.atlas}
+        dark={dark}
+        onToggleDark={() => setDark((d) => !d)}
+      />
+    );
+  }
+
+  if (payload.mode === "diff" && payload.atlas && payload.base_atlas && payload.diff) {
+    return (
+      <DiffIde
+        payload={payload}
+        baseAtlas={payload.base_atlas}
+        headAtlas={payload.atlas}
+        diff={payload.diff}
+        dark={dark}
+        onToggleDark={() => setDark((d) => !d)}
+      />
     );
   }
 

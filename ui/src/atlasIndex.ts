@@ -1,0 +1,448 @@
+import type {
+  CrateModel,
+  DomainAtlas,
+  EmittedEvent,
+  EntityCaller,
+  EntityMethodModel,
+  EntityModel,
+  EntityPublicEvent,
+  EventVariantModel,
+  FieldChange,
+  SqlTableModel,
+  ValueObjectModel,
+} from "./types";
+
+export interface EventMeta {
+  ev: EventVariantModel;
+  emittedBy: Array<
+    | { kind: "create"; name: string; emit: EmittedEvent }
+    | { kind: "fn"; name: string; emit: EmittedEvent; fn: EntityMethodModel }
+  >;
+  apply: FieldChange[];
+  publishes: EntityPublicEvent[];
+}
+
+export interface IndexedEntity {
+  crateName: string;
+  key: string;
+  model: EntityModel;
+  cmds: EntityMethodModel[];
+  asserts: EntityMethodModel[];
+  factories: EntityMethodModel[];
+  otherFns: EntityMethodModel[];
+  eventMeta: Map<string, EventMeta>;
+  matchedTables: string[];
+}
+
+export interface IndexedValue {
+  crateName: string;
+  key: string;
+  model: ValueObjectModel;
+  hasRules: boolean;
+  guardCount: number;
+  methodCount: number;
+}
+
+export interface CrateEdge {
+  from: string;
+  to: string;
+  reasons: string[];
+}
+
+export interface ExternalCallerInvocation {
+  entity: IndexedEntity;
+  caller: EntityCaller;
+}
+
+export type Route =
+  | { view: "landscape" }
+  | { view: "crate"; crate: string }
+  | { view: "entity"; crate: string; name: string; focusEvent?: string; focusFn?: string }
+  | { view: "value"; crate: string; name: string }
+  | { view: "table"; name: string }
+  | { view: "caller"; crate: string }
+  | { view: "entities" }
+  | { view: "values" }
+  | { view: "events" }
+  | { view: "commands" }
+  | { view: "schema" }
+  | { view: "warnings" }
+  | { view: "raw" };
+
+export interface SearchEntry {
+  kind: "crate" | "entity" | "value" | "event" | "cmd" | "query" | "fn" | "table" | "caller";
+  name: string;
+  sub: string;
+  route: Route;
+  search: string;
+}
+
+export interface AtlasIndex {
+  crates: CrateModel[];
+  crateByName: Map<string, CrateModel>;
+  entities: IndexedEntity[];
+  entityByKey: Map<string, IndexedEntity>;
+  entitiesByShort: Map<string, IndexedEntity[]>;
+  values: IndexedValue[];
+  valueByKey: Map<string, IndexedValue>;
+  valuesByShort: Map<string, IndexedValue[]>;
+  tables: SqlTableModel[];
+  tableByName: Map<string, SqlTableModel>;
+  tableEntities: Map<string, IndexedEntity[]>;
+  crateEdges: CrateEdge[];
+  crateEdgeMap: Map<string, CrateEdge>;
+  externalCallers: Map<string, ExternalCallerInvocation[]>;
+  allEvents: Array<{ entity: IndexedEntity; meta: EventMeta }>;
+  allCommands: Array<{ entity: IndexedEntity; cmd: EntityMethodModel; callers: EntityCaller[] }>;
+  searchCorpus: SearchEntry[];
+  summary: {
+    crates: number;
+    entities: number;
+    values: number;
+    events: number;
+    commands: number;
+    columns: number;
+    tables: number;
+    warnings: number;
+  };
+}
+
+function toSnake(name: string): string {
+  return name.replace(/(?<!^)(?=[A-Z])/g, "_").toLowerCase();
+}
+
+function returnsUnitResult(ret: string): boolean {
+  return (
+    ret.startsWith("Result<()") ||
+    ret.includes("::Result<()") ||
+    ret.startsWith("Result<Idempotent<()>") ||
+    ret.includes("::Result<Idempotent<()>")
+  );
+}
+
+export function formatFieldChanges(changes: FieldChange[]): string {
+  return changes
+    .map((ch) => {
+      if (["=", "+=", "-=", "*=", "/=", "%="].includes(ch.op)) {
+        return `${ch.field} ${ch.op} ${ch.value}`;
+      }
+      return ch.value ? `${ch.field}.${ch.op}(${ch.value})` : `${ch.field}.${ch.op}()`;
+    })
+    .join(", ");
+}
+
+export function formatEmittedFields(ev: EmittedEvent): string {
+  if (!ev.fields.length) return "";
+  const allTuple = ev.fields.every((f) => f.name.startsWith("_"));
+  const parts = ev.fields.map((f) => {
+    if (f.name.startsWith("_")) return f.value;
+    if (f.name === f.value) return f.name;
+    return `${f.name} = ${f.value}`;
+  });
+  return allTuple ? `(${parts.join(", ")})` : ` { ${parts.join(", ")} }`;
+}
+
+export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
+  const crates = Object.values(atlas.crates).sort((a, b) => a.name.localeCompare(b.name));
+  const crateByName = new Map<string, CrateModel>();
+  const entities: IndexedEntity[] = [];
+  const entityByKey = new Map<string, IndexedEntity>();
+  const entitiesByShort = new Map<string, IndexedEntity[]>();
+  const values: IndexedValue[] = [];
+  const valueByKey = new Map<string, IndexedValue>();
+  const valuesByShort = new Map<string, IndexedValue[]>();
+
+  const tables = Object.values(atlas.migrations?.tables ?? {}).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  const tableByName = new Map<string, SqlTableModel>();
+  for (const t of tables) tableByName.set(t.name, t);
+
+  const tableEntities = new Map<string, IndexedEntity[]>();
+  const allEvents: Array<{ entity: IndexedEntity; meta: EventMeta }> = [];
+  const allCommands: Array<{
+    entity: IndexedEntity;
+    cmd: EntityMethodModel;
+    callers: EntityCaller[];
+  }> = [];
+
+  for (const c of crates) {
+    crateByName.set(c.name, c);
+
+    const entList = Object.values(c.entities).sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entList) {
+      const key = `${c.name}::${e.name}`;
+      const cmds = Object.values(e.commands);
+      const factories = Object.values(e.factories);
+      const guardsAll = Object.values(e.guards);
+      const asserts = guardsAll.filter((g) => returnsUnitResult(g.return_type));
+      const otherFns = guardsAll.filter((g) => !returnsUnitResult(g.return_type));
+
+      const eventMeta = new Map<string, EventMeta>();
+      for (const ev of e.events) {
+        eventMeta.set(ev.name, { ev, emittedBy: [], apply: [], publishes: [] });
+      }
+      if (e.created_by) {
+        for (const em of e.created_by.initial_events) {
+          eventMeta
+            .get(em.variant)
+            ?.emittedBy.push({ kind: "create", name: e.created_by.builder_struct, emit: em });
+        }
+      }
+      for (const f of [...cmds, ...guardsAll, ...factories]) {
+        for (const em of f.emitted_events) {
+          eventMeta.get(em.variant)?.emittedBy.push({ kind: "fn", name: f.name, emit: em, fn: f });
+        }
+      }
+      for (const [evName, changes] of Object.entries(e.hydration)) {
+        const m = eventMeta.get(evName);
+        if (m) m.apply.push(...changes);
+      }
+      for (const pub of e.public_events) {
+        eventMeta.get(pub.source_event)?.publishes.push(pub);
+      }
+
+      // Match SQL tables deterministically
+      const matchedTables: string[] = [];
+      if (e.persistence) {
+        const p = e.persistence;
+        const snake = toSnake(e.name);
+        const base = p.tbl_prefix ? `${p.tbl_prefix}_${snake}` : snake;
+        const cands: string[] = [];
+        if (p.tbl) cands.push(p.tbl);
+        cands.push(`${base}s`, `${base}es`);
+        if (base.endsWith("y")) cands.push(`${base.slice(0, -1)}ies`);
+        cands.push(base);
+        for (const cand of cands) {
+          if (tableByName.has(cand) && !matchedTables.includes(cand)) {
+            matchedTables.push(cand);
+            const evTbl =
+              p.events_tbl ??
+              (cand.endsWith("ies")
+                ? `${cand.slice(0, -3)}y_events`
+                : `${cand.replace(/s$/, "")}_events`);
+            const evTblAlt = `${base}_events`;
+            if (tableByName.has(evTbl) && !matchedTables.includes(evTbl)) matchedTables.push(evTbl);
+            else if (tableByName.has(evTblAlt) && !matchedTables.includes(evTblAlt))
+              matchedTables.push(evTblAlt);
+            const fpTbl = `${cand}_forgettable_payloads`;
+            if (tableByName.has(fpTbl) && !matchedTables.includes(fpTbl)) matchedTables.push(fpTbl);
+          }
+        }
+      }
+
+      const ie: IndexedEntity = {
+        crateName: c.name,
+        key,
+        model: e,
+        cmds,
+        asserts,
+        factories,
+        otherFns,
+        eventMeta,
+        matchedTables,
+      };
+      entities.push(ie);
+      entityByKey.set(key, ie);
+      const shortArr = entitiesByShort.get(e.name) ?? [];
+      shortArr.push(ie);
+      entitiesByShort.set(e.name, shortArr);
+
+      for (const tn of matchedTables) {
+        const arr = tableEntities.get(tn) ?? [];
+        arr.push(ie);
+        tableEntities.set(tn, arr);
+      }
+      for (const ev of e.events) {
+        const m = eventMeta.get(ev.name)!;
+        allEvents.push({ entity: ie, meta: m });
+      }
+      for (const cmd of cmds) {
+        const callers = e.used_by.filter((u) => u.method === cmd.name);
+        allCommands.push({ entity: ie, cmd, callers });
+      }
+    }
+
+    const valList = Object.values(c.values ?? {}).sort((a, b) => a.name.localeCompare(b.name));
+    for (const v of valList) {
+      const key = `${c.name}::${v.name}`;
+      const allVMethods = [
+        ...Object.values(v.constructors ?? {}),
+        ...Object.values(v.commands ?? {}),
+        ...Object.values(v.assertions ?? {}),
+        ...Object.values(v.functions ?? {}),
+      ];
+      const guardCount = allVMethods.reduce((s, m) => s + (m.guards?.length ?? 0), 0);
+      const hasRules = allVMethods.some(
+        (m) => (m.guards?.length ?? 0) > 0 || (m.idempotent_if?.length ?? 0) > 0,
+      );
+      const iv: IndexedValue = {
+        crateName: c.name,
+        key,
+        model: v,
+        hasRules,
+        guardCount,
+        methodCount: allVMethods.length,
+      };
+      values.push(iv);
+      valueByKey.set(key, iv);
+      const shortArr = valuesByShort.get(v.name) ?? [];
+      shortArr.push(iv);
+      valuesByShort.set(v.name, shortArr);
+    }
+  }
+
+  // Cross-crate edges & external callers
+  const crateEdgeMap = new Map<string, CrateEdge>();
+  const externalCallers = new Map<string, ExternalCallerInvocation[]>();
+
+  const addEdge = (from: string, to: string, reason: string) => {
+    if (from === to) return;
+    const k = `${from}->${to}`;
+    let edge = crateEdgeMap.get(k);
+    if (!edge) {
+      edge = { from, to, reasons: [] };
+      crateEdgeMap.set(k, edge);
+    }
+    if (edge.reasons.length < 40 && !edge.reasons.includes(reason)) {
+      edge.reasons.push(reason);
+    }
+  };
+
+  for (const ie of entities) {
+    for (const u of ie.model.used_by) {
+      addEdge(u.caller_crate, ie.crateName, `${u.caller_name} -> ${ie.model.name}::${u.method}()`);
+      if (!crateByName.has(u.caller_crate)) {
+        const arr = externalCallers.get(u.caller_crate) ?? [];
+        arr.push({ entity: ie, caller: u });
+        externalCallers.set(u.caller_crate, arr);
+      }
+    }
+  }
+  for (const iv of values) {
+    for (const ref of iv.model.used_by ?? []) {
+      const uc = ref.split("::")[0];
+      if (uc) addEdge(uc, iv.crateName, `${ref} uses ${iv.model.name}`);
+    }
+  }
+  const crateEdges = Array.from(crateEdgeMap.values()).sort((a, b) =>
+    `${a.from}->${a.to}`.localeCompare(`${b.from}->${b.to}`),
+  );
+
+  // Search corpus
+  const searchCorpus: SearchEntry[] = [];
+  for (const c of crates) {
+    searchCorpus.push({
+      kind: "crate",
+      name: c.name,
+      sub: c.path,
+      route: { view: "crate", crate: c.name },
+      search: `${c.name} ${c.path} ${c.layer}`.toLowerCase(),
+    });
+  }
+  for (const ie of entities) {
+    const e = ie.model;
+    searchCorpus.push({
+      kind: "entity",
+      name: e.name,
+      sub: ie.crateName,
+      route: { view: "entity", crate: ie.crateName, name: e.name },
+      search: `${e.name} ${ie.crateName} ${e.id_type ?? ""} ${e.event_enum ?? ""}`.toLowerCase(),
+    });
+    for (const ev of e.events) {
+      searchCorpus.push({
+        kind: "event",
+        name: `${e.name}::${ev.name}`,
+        sub: ie.crateName,
+        route: { view: "entity", crate: ie.crateName, name: e.name, focusEvent: ev.name },
+        search: `${ev.name} ${e.name} ${ie.crateName}`.toLowerCase(),
+      });
+    }
+    for (const cmd of ie.cmds) {
+      searchCorpus.push({
+        kind: "cmd",
+        name: `${e.name}::${cmd.name}`,
+        sub: ie.crateName,
+        route: { view: "entity", crate: ie.crateName, name: e.name, focusFn: cmd.name },
+        search: `${cmd.name} ${e.name} ${ie.crateName} ${cmd.guards.map((g) => g.rejection).join(" ")}`.toLowerCase(),
+      });
+    }
+    for (const q of Object.values(e.queries)) {
+      searchCorpus.push({
+        kind: "query",
+        name: `${e.name}::${q.name}`,
+        sub: ie.crateName,
+        route: { view: "entity", crate: ie.crateName, name: e.name, focusFn: q.name },
+        search: `${q.name} ${e.name} ${ie.crateName}`.toLowerCase(),
+      });
+    }
+    for (const fn of [...ie.asserts, ...ie.factories, ...ie.otherFns]) {
+      searchCorpus.push({
+        kind: "fn",
+        name: `${e.name}::${fn.name}`,
+        sub: ie.crateName,
+        route: { view: "entity", crate: ie.crateName, name: e.name, focusFn: fn.name },
+        search: `${fn.name} ${e.name} ${ie.crateName} ${fn.guards.map((g) => g.rejection).join(" ")}`.toLowerCase(),
+      });
+    }
+  }
+  for (const iv of values) {
+    searchCorpus.push({
+      kind: "value",
+      name: iv.model.name,
+      sub: iv.crateName,
+      route: { view: "value", crate: iv.crateName, name: iv.model.name },
+      search: `${iv.model.name} ${iv.crateName}`.toLowerCase(),
+    });
+  }
+  for (const t of tables) {
+    searchCorpus.push({
+      kind: "table",
+      name: t.name,
+      sub: t.file,
+      route: { view: "table", name: t.name },
+      search: `${t.name} ${t.file}`.toLowerCase(),
+    });
+  }
+  for (const extName of Array.from(externalCallers.keys()).sort()) {
+    searchCorpus.push({
+      kind: "caller",
+      name: extName,
+      sub: "external",
+      route: { view: "caller", crate: extName },
+      search: `${extName} external`.toLowerCase(),
+    });
+  }
+
+  const totalColumns = entities.reduce((s, ie) => s + (ie.model.persistence?.columns.length ?? 0), 0);
+
+  return {
+    crates,
+    crateByName,
+    entities,
+    entityByKey,
+    entitiesByShort,
+    values,
+    valueByKey,
+    valuesByShort,
+    tables,
+    tableByName,
+    tableEntities,
+    crateEdges,
+    crateEdgeMap,
+    externalCallers,
+    allEvents,
+    allCommands,
+    searchCorpus,
+    summary: {
+      crates: crates.length,
+      entities: entities.length,
+      values: values.length,
+      events: allEvents.length,
+      commands: allCommands.length,
+      columns: totalColumns,
+      tables: tables.length,
+      warnings: atlas.warnings.length,
+    },
+  };
+}
