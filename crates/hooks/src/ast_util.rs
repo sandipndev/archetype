@@ -31,6 +31,60 @@ pub fn compact_tokens(tokens: &impl ToTokens) -> String {
     normalize_spaces(&raw)
 }
 
+pub fn compact_token_trees(trees: &[proc_macro2::TokenTree]) -> String {
+    let ts: proc_macro2::TokenStream = trees.iter().cloned().collect();
+    normalize_spaces(&ts.to_string())
+}
+
+pub fn split_top_level_commas(ts: proc_macro2::TokenStream) -> Vec<Vec<proc_macro2::TokenTree>> {
+    let mut parts = Vec::new();
+    let mut cur = Vec::new();
+    for tt in ts {
+        if let proc_macro2::TokenTree::Punct(ref p) = tt
+            && p.as_char() == ','
+        {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(tt);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+pub fn is_option_type(ty_str: &str) -> bool {
+    ty_str.starts_with("Option<") || ty_str.contains("::Option<")
+}
+
+pub fn result_err_type(ret: &str) -> Option<&str> {
+    let start = ret.find("Result<")?;
+    let inner = &ret[start + "Result<".len()..];
+    let inner = inner.strip_suffix('>')?;
+    let mut depth = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return Some(inner[i + 1..].trim()),
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn is_fault_return_type(ret: &str) -> bool {
+    let Some(err) = result_err_type(ret) else {
+        return false;
+    };
+    let last = err.rsplit("::").next().unwrap_or(err).trim();
+    let base = last.split('<').next().unwrap_or(last).trim();
+    base == "Fatal" || base.ends_with("Fault")
+}
+
 pub fn normalize_spaces(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
@@ -75,6 +129,20 @@ pub fn normalize_spaces(s: &str) -> String {
         .replace("||", " || ")
         .replace("  || ", " || ")
         .replace(" ||  ", " || ")
+        .replace("if * ", "if *")
+        .replace("(* ", "(*")
+        .replace("= * ", "= *")
+}
+
+pub fn strip_simple_deref(expr: &str) -> String {
+    let trimmed = expr.trim();
+    if let Some(rest) = trimmed.strip_prefix('*') {
+        let rest = rest.trim();
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -94,7 +162,7 @@ pub fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
         }
         if a.path().is_ident("cfg") {
             let t = compact_tokens(&a.meta);
-            return t.contains("test");
+            return !t.contains("not(test)") && t.contains("test");
         }
         false
     })
@@ -300,6 +368,13 @@ pub fn extract_rejection_leaf_name(expr: &syn::Expr) -> String {
         }
         syn::Expr::Paren(p) => extract_rejection_leaf_name(&p.expr),
         syn::Expr::Group(g) => extract_rejection_leaf_name(&g.expr),
-        _ => truncate(&compact_tokens(expr), 60),
+        syn::Expr::Block(b) => {
+            if let Some(syn::Stmt::Expr(e, _)) = b.block.stmts.last() {
+                extract_rejection_leaf_name(e)
+            } else {
+                compact_tokens(expr)
+            }
+        }
+        _ => compact_tokens(expr),
     }
 }

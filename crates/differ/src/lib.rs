@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use archetype_ir::{
-    BlastRadiusItem, ChangeKind, CrateModel, DiffItem, DiffSourceMap, DiffSourceMapEntry,
-    DomainAtlas, DomainDiff, EntityMethodModel, SourceMap,
+    ChangeKind, CreationModel, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainAtlas,
+    DomainDiff, EmittedEvent, EntityMethodModel, EntityModel, EntityPersistenceModel,
+    EntityQueryModel, EventVariantModel, FieldChange, GuardRule, IdempotencyRule,
+    MigrationSchema, RepoCustomFnModel, RepoSqlQuery, SourceLoc, SourceMap, SqlIndexModel,
+    SqlTableModel, ValueMethodModel, ValueObjectModel,
 };
-
-mod callgraph;
 
 pub fn diff(
     base: &DomainAtlas,
@@ -17,18 +18,9 @@ pub fn diff(
         repo_name: head.repo_name.clone(),
         base_ref: base.git_ref.clone(),
         head_ref: head.git_ref.clone(),
-        crate_deps: Vec::new(),
-        reroutes: Vec::new(),
-        use_cases: Vec::new(),
-        internal_changes: Vec::new(),
-        invariants: Vec::new(),
-        ledger: Vec::new(),
-        events_and_effects: Vec::new(),
-        boundaries_and_authz: Vec::new(),
-        escape_hatches: Vec::new(),
-        plans: Vec::new(),
-        blast_radius: Vec::new(),
-        verify_in_rust: Vec::new(),
+        entities: Vec::new(),
+        values: Vec::new(),
+        migrations: Vec::new(),
         warnings: Vec::new(),
     };
     let mut dmap = DiffSourceMap {
@@ -38,1218 +30,694 @@ pub fn diff(
         entries: BTreeMap::new(),
     };
 
-    let mut touched_public_events: BTreeSet<String> = BTreeSet::new();
-    let mut touched_eod_phases: BTreeSet<String> = BTreeSet::new();
-
     let all_crates: BTreeSet<&String> = base.crates.keys().chain(head.crates.keys()).collect();
     for crate_name in all_crates {
-        let b = base.crates.get(crate_name);
-        let h = head.crates.get(crate_name);
-        diff_crate(crate_name, b, h, &mut out, &mut touched_public_events);
-    }
+        let empty = BTreeMap::new();
+        let b_ents = base
+            .crates
+            .get(crate_name)
+            .map(|c| &c.entities)
+            .unwrap_or(&empty);
+        let h_ents = head
+            .crates
+            .get(crate_name)
+            .map(|c| &c.entities)
+            .unwrap_or(&empty);
 
-    // Diff public event enums (OBIX contract changes)
-    for mod_tag in base
-        .public_events
-        .keys()
-        .chain(head.public_events.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("public_event_module:{mod_tag}");
-        match (
-            base.public_events.get(&mod_tag),
-            head.public_events.get(&mod_tag),
-        ) {
-            (None, Some(pm)) => {
-                for v in &pm.variants {
-                    touched_public_events.insert(format!("{}::{}", pm.event_enum, v.name));
-                }
-                out.events_and_effects.push(DiffItem {
-                    kind: ChangeKind::Added,
-                    node_id: id,
-                    crate_name: mod_tag.clone(),
-                    summary: format!(
-                        "public_events {} ({} variants)",
-                        pm.event_enum,
-                        pm.variants.len()
-                    ),
-                    details: pm
-                        .variants
-                        .iter()
-                        .map(|v| format!("+ {}", format_variant_sig(v)))
-                        .collect(),
-                });
-            }
-            (Some(pm), None) => {
-                for v in &pm.variants {
-                    touched_public_events.insert(format!("{}::{}", pm.event_enum, v.name));
-                }
-                out.events_and_effects.push(DiffItem {
-                    kind: ChangeKind::Removed,
-                    node_id: id,
-                    crate_name: mod_tag.clone(),
-                    summary: format!("public_events {}", pm.event_enum),
-                    details: Vec::new(),
-                });
-            }
-            (Some(bp), Some(hp)) if bp != hp => {
-                let b_vars: BTreeMap<_, _> = bp.variants.iter().map(|v| (&v.name, v)).collect();
-                let h_vars: BTreeMap<_, _> = hp.variants.iter().map(|v| (&v.name, v)).collect();
-                let mut details = Vec::new();
-                for vn in b_vars
-                    .keys()
-                    .chain(h_vars.keys())
-                    .cloned()
-                    .collect::<BTreeSet<_>>()
-                {
-                    match (b_vars.get(vn), h_vars.get(vn)) {
-                        (None, Some(v)) => {
-                            touched_public_events.insert(format!("{}::{vn}", hp.event_enum));
-                            details.push(format!("+ {}", format_variant_sig(v)));
-                        }
-                        (Some(v), None) => {
-                            touched_public_events.insert(format!("{}::{vn}", bp.event_enum));
-                            details.push(format!("- {}", format_variant_sig(v)));
-                        }
-                        (Some(bv), Some(hv)) if bv != hv => {
-                            touched_public_events.insert(format!("{}::{vn}", hp.event_enum));
-                            details.push(format_variant_field_diff(vn, bv, hv));
-                        }
-                        _ => {}
-                    }
-                }
-                if !details.is_empty() {
-                    out.events_and_effects.push(DiffItem {
-                        kind: ChangeKind::Modified,
-                        node_id: id,
-                        crate_name: mod_tag.clone(),
-                        summary: format!("public_events {}", hp.event_enum),
-                        details,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Diff ingress routes
-    let base_routes: BTreeMap<String, &archetype_ir::IngressRoute> = base
-        .routes
-        .iter()
-        .map(|r| {
-            (
-                format!("route:{}::{}::{}", r.server_crate, r.op_kind, r.op_name),
-                r,
-            )
-        })
-        .collect();
-    let head_routes: BTreeMap<String, &archetype_ir::IngressRoute> = head
-        .routes
-        .iter()
-        .map(|r| {
-            (
-                format!("route:{}::{}::{}", r.server_crate, r.op_kind, r.op_name),
-                r,
-            )
-        })
-        .collect();
-    for id in base_routes
-        .keys()
-        .chain(head_routes.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        match (base_routes.get(&id), head_routes.get(&id)) {
-            (None, Some(r)) => out.boundaries_and_authz.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: r.server_crate.clone(),
-                summary: format!(
-                    "route {} {} -> [{}]",
-                    r.op_kind,
-                    r.op_name,
-                    r.target_calls.join(", ")
-                ),
-                details: r
-                    .rejection_family
-                    .iter()
-                    .map(|f| format!("rejects_family: {f}"))
-                    .collect(),
-            }),
-            (Some(r), None) => out.boundaries_and_authz.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: r.server_crate.clone(),
-                summary: format!("route {} {}", r.op_kind, r.op_name),
-                details: Vec::new(),
-            }),
-            (Some(br), Some(hr)) if br != hr => {
-                let mut details = Vec::new();
-                if br.target_calls != hr.target_calls {
-                    details.push(format!(
-                        "targets: [{}] -> [{}]",
-                        br.target_calls.join(", "),
-                        hr.target_calls.join(", ")
-                    ));
-                }
-                if br.rejection_family != hr.rejection_family {
-                    details.push(format!(
-                        "rejects_family: {} -> {}",
-                        br.rejection_family.as_deref().unwrap_or("none"),
-                        hr.rejection_family.as_deref().unwrap_or("none")
-                    ));
-                }
-                out.boundaries_and_authz.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: hr.server_crate.clone(),
-                    summary: format!("route {} {}", hr.op_kind, hr.op_name),
-                    details,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    // Diff plans (EOD & PII)
-    diff_plan_list(
-        "eod",
-        &base.plans.eod_phases,
-        &head.plans.eod_phases,
-        &mut out.plans,
-        Some(&mut touched_eod_phases),
-    );
-    diff_plan_list(
-        "pii",
-        &base.plans.pii_erasure_phases,
-        &head.plans.pii_erasure_phases,
-        &mut out.plans,
-        None,
-    );
-
-    // Compute 1-hop blast radius for touched public events & EOD phases
-    for edge in &head.causal_edges {
-        if let Some(ev) = edge.from.strip_prefix("public_event:")
-            && (touched_public_events.contains(ev)
-                || touched_public_events
-                    .iter()
-                    .any(|t| ev.ends_with(&format!("::{t}")) || t.ends_with(&format!("::{ev}"))))
+        for name in b_ents
+            .keys()
+            .chain(h_ents.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
         {
-            out.blast_radius.push(BlastRadiusItem {
-                touched_node: edge.from.clone(),
-                relation: edge.relation.clone(),
-                impacted_node: edge.to.clone(),
-                note: edge
-                    .condition
-                    .clone()
-                    .unwrap_or_else(|| "downstream subscriber".to_string()),
-            });
+            diff_entity(
+                crate_name,
+                &name,
+                b_ents.get(&name),
+                h_ents.get(&name),
+                &mut out,
+            );
         }
-    }
-    for phase in &head.plans.eod_phases {
-        for dep in &phase.after {
-            if touched_eod_phases.contains(dep) {
-                out.blast_radius.push(BlastRadiusItem {
-                    touched_node: format!("plan:eod::{dep}"),
-                    relation: "precedes".to_string(),
-                    impacted_node: format!("plan:eod::{}", phase.name),
-                    note: "downstream EOD phase".to_string(),
-                });
-            }
-        }
-    }
 
-    // Attach DiffSourceMap entries for all diff items
-    for item in out
-        .invariants
-        .iter()
-        .chain(out.ledger.iter())
-        .chain(out.events_and_effects.iter())
-        .chain(out.boundaries_and_authz.iter())
-        .chain(out.escape_hatches.iter())
-        .chain(out.plans.iter())
-    {
-        let b_loc = base_map
-            .entries
-            .get(&item.node_id)
-            .map(|e| archetype_ir::SourceLoc {
-                file: e.file.clone(),
-                start_line: e.start_line,
-                end_line: e.end_line,
-            });
-        let h_loc = head_map
-            .entries
-            .get(&item.node_id)
-            .map(|e| archetype_ir::SourceLoc {
-                file: e.file.clone(),
-                start_line: e.start_line,
-                end_line: e.end_line,
-            });
-        if let Some(l) = &h_loc {
-            dmap.changed_files.insert(l.file.clone());
-        } else if let Some(l) = &b_loc {
-            dmap.changed_files.insert(l.file.clone());
-        }
-        if b_loc.is_some() || h_loc.is_some() {
-            dmap.entries.insert(
-                item.node_id.clone(),
-                DiffSourceMapEntry {
-                    output_line: None,
-                    base: b_loc,
-                    head: h_loc,
-                },
+        let empty_vals = BTreeMap::new();
+        let b_vals = base
+            .crates
+            .get(crate_name)
+            .map(|c| &c.values)
+            .unwrap_or(&empty_vals);
+        let h_vals = head
+            .crates
+            .get(crate_name)
+            .map(|c| &c.values)
+            .unwrap_or(&empty_vals);
+
+        for name in b_vals
+            .keys()
+            .chain(h_vals.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            diff_value_object(
+                crate_name,
+                &name,
+                b_vals.get(&name),
+                h_vals.get(&name),
+                &mut out,
             );
         }
     }
 
-    for w in &head.warnings {
-        out.warnings
-            .push(format!("[{}] {}: {}", w.hook, w.crate_name, w.message));
+    diff_migrations(&base.migrations, &head.migrations, &mut out);
+
+    for item in out
+        .entities
+        .iter()
+        .chain(out.values.iter())
+        .chain(out.migrations.iter())
+    {
+        let mut ids_to_map = vec![item.node_id.clone()];
+        // Also ensure parent `entity:{crate}::{name}` or `value:{crate}::{name}` is mapped for HTML SpecDiffBlock!
+        if let Some((prefix, rest)) = item.node_id.split_once(':')
+            && !matches!(prefix, "entity" | "value" | "table" | "sql_enum" | "sql_obj")
+        {
+            let parts: Vec<&str> = rest.split("::").collect();
+            if parts.len() >= 2 {
+                let parent_kind = if prefix.starts_with('v') {
+                    "value"
+                } else {
+                    "entity"
+                };
+                ids_to_map.push(format!("{parent_kind}:{}::{}", parts[0], parts[1]));
+            }
+        }
+        for map_id in ids_to_map {
+            if dmap.entries.contains_key(&map_id) {
+                continue;
+            }
+            let b_loc = base_map.entries.get(&map_id).map(|e| SourceLoc {
+                file: e.file.clone(),
+                start_line: e.start_line,
+                end_line: e.end_line,
+            });
+            let h_loc = head_map.entries.get(&map_id).map(|e| SourceLoc {
+                file: e.file.clone(),
+                start_line: e.start_line,
+                end_line: e.end_line,
+            });
+            if let Some(l) = &h_loc {
+                dmap.changed_files.insert(l.file.clone());
+            } else if let Some(l) = &b_loc {
+                dmap.changed_files.insert(l.file.clone());
+            }
+            if b_loc.is_some() || h_loc.is_some() {
+                dmap.entries.insert(
+                    map_id,
+                    DiffSourceMapEntry {
+                        output_line: None,
+                        base: b_loc,
+                        head: h_loc,
+                    },
+                );
+            }
+        }
     }
 
-    // Compose call-path reroutes, crate dependency shifts, affected use cases & internal logic changes
-    callgraph::compose_call_path_diff(base, base_map, head, head_map, &mut out, &mut dmap);
+    // Only surface warnings relevant to entities/files actually touched by this diff.
+    let changed_entity_keys: BTreeSet<(String, String)> = out
+        .entities
+        .iter()
+        .filter_map(|item| {
+            let (_, rest) = item.node_id.split_once(':')?;
+            let mut parts = rest.split("::");
+            let c = parts.next()?;
+            let e = parts.next()?;
+            Some((c.to_string(), e.to_string()))
+        })
+        .collect();
+    for w in &head.warnings {
+        let relevant_file = w
+            .file
+            .as_ref()
+            .is_some_and(|f| dmap.changed_files.contains(f));
+        let relevant_entity = changed_entity_keys
+            .iter()
+            .any(|(c, e)| c == &w.crate_name && w.message.contains(e.as_str()));
+        if relevant_file || relevant_entity {
+            out.warnings
+                .push(format!("[{}] {}: {}", w.hook, w.crate_name, w.message));
+        }
+    }
 
-    out.invariants.sort();
-    out.ledger.sort();
-    out.events_and_effects.sort();
-    out.boundaries_and_authz.sort();
-    out.escape_hatches.sort();
-    out.plans.sort();
-    out.blast_radius.sort();
-    out.blast_radius.dedup();
+    out.entities.sort();
+    out.values.sort();
     out.warnings.sort();
     out.warnings.dedup();
 
     (out, dmap)
 }
 
-fn diff_crate(
+fn diff_entity(
     crate_name: &str,
-    base: Option<&CrateModel>,
-    head: Option<&CrateModel>,
+    name: &str,
+    base: Option<&EntityModel>,
+    head: Option<&EntityModel>,
     out: &mut DomainDiff,
-    touched_public_events: &mut BTreeSet<String>,
 ) {
-    // 1. Entities & entity commands/factories/guards/queries
-    let empty_entities = BTreeMap::new();
-    let b_ents = base.map(|c| &c.entities).unwrap_or(&empty_entities);
-    let h_ents = head.map(|c| &c.entities).unwrap_or(&empty_entities);
-    for name in b_ents
-        .keys()
-        .chain(h_ents.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("entity:{crate_name}::{name}");
-        match (b_ents.get(&name), h_ents.get(&name)) {
-            (None, Some(e)) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!(
-                    "entity {name} ({} cmds, {} factories, {} guards)",
-                    e.commands.len(),
-                    e.factories.len(),
-                    e.guards.len()
-                ),
-                details: Vec::new(),
-            }),
-            (Some(_), None) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("entity {name}"),
-                details: Vec::new(),
-            }),
-            (Some(be), Some(he)) if be != he => {
-                if be.vis != he.vis {
-                    out.boundaries_and_authz.push(DiffItem {
-                        kind: ChangeKind::Modified,
-                        node_id: id.clone(),
-                        crate_name: crate_name.to_string(),
-                        summary: format!(
-                            "visibility entity {name}: {} -> {}",
-                            be.vis.as_str(),
-                            he.vis.as_str()
-                        ),
-                        details: Vec::new(),
-                    });
-                }
-                if be.fields != he.fields || be.nested != he.nested || be.hydration != he.hydration
-                {
-                    let mut details = Vec::new();
-                    if be.fields != he.fields {
-                        let bf: BTreeMap<_, _> = be.fields.iter().map(|f| (&f.name, f)).collect();
-                        let hf: BTreeMap<_, _> = he.fields.iter().map(|f| (&f.name, f)).collect();
-                        for fname in bf.keys().chain(hf.keys()).cloned().collect::<BTreeSet<_>>() {
-                            match (bf.get(fname), hf.get(fname)) {
-                                (None, Some(f)) => details.push(format!(
-                                    "+ field {} {}: {}",
-                                    f.vis.as_str(),
-                                    f.name,
-                                    f.ty
-                                )),
-                                (Some(f), None) => details.push(format!(
-                                    "- field {} {}: {}",
-                                    f.vis.as_str(),
-                                    f.name,
-                                    f.ty
-                                )),
-                                (Some(o), Some(n)) if o != n => details
-                                    .push(format!("~ field {}: {} -> {}", n.name, o.ty, n.ty)),
-                                _ => {}
-                            }
-                        }
-                    }
-                    if be.nested != he.nested {
-                        details.push("nested child entities changed".to_string());
-                    }
-                    if be.hydration != he.hydration {
-                        for ev in be
-                            .hydration
-                            .keys()
-                            .chain(he.hydration.keys())
-                            .cloned()
-                            .collect::<BTreeSet<_>>()
-                        {
-                            match (be.hydration.get(&ev), he.hydration.get(&ev)) {
-                                (None, Some(fs)) => details.push(format!(
-                                    "+ hydrate {ev} -> {}",
-                                    fs.iter().cloned().collect::<Vec<_>>().join(", ")
-                                )),
-                                (Some(fs), None) => details.push(format!(
-                                    "- hydrate {ev} -> {}",
-                                    fs.iter().cloned().collect::<Vec<_>>().join(", ")
-                                )),
-                                (Some(o), Some(n)) if o != n => details.push(format!(
-                                    "~ hydrate {ev}: {} -> {}",
-                                    o.iter().cloned().collect::<Vec<_>>().join(", "),
-                                    n.iter().cloned().collect::<Vec<_>>().join(", ")
-                                )),
-                                _ => {}
-                            }
-                        }
-                    }
-                    out.invariants.push(DiffItem {
-                        kind: ChangeKind::Modified,
-                        node_id: id,
-                        crate_name: crate_name.to_string(),
-                        summary: format!("entity {name} structure/hydration"),
-                        details,
-                    });
-                }
-                diff_entity_methods(crate_name, &name, "cmd", &be.commands, &he.commands, out);
-                diff_entity_methods(
-                    crate_name,
-                    &name,
-                    "factory",
-                    &be.factories,
-                    &he.factories,
-                    out,
-                );
-                diff_entity_methods(crate_name, &name, "guard", &be.guards, &he.guards, out);
-                diff_entity_methods(crate_name, &name, "query", &be.queries, &he.queries, out);
-            }
-            _ => {}
-        }
-    }
+    let id = format!("entity:{crate_name}::{name}");
+    match (base, head) {
+        (None, Some(e)) => out.entities.push(DiffItem {
+            kind: ChangeKind::Added,
+            node_id: id,
+            crate_name: crate_name.to_string(),
+            summary: format!(
+                "entity {name} ({} fields, {} events, {} cmds)",
+                e.fields.len(),
+                e.events.len(),
+                e.commands.len()
+            ),
+            details: Vec::new(),
+        }),
+        (Some(_), None) => out.entities.push(DiffItem {
+            kind: ChangeKind::Removed,
+            node_id: id,
+            crate_name: crate_name.to_string(),
+            summary: format!("entity {name}"),
+            details: Vec::new(),
+        }),
+        (Some(be), Some(he)) if be != he => {
+            let mut details = Vec::new();
 
-    // 2. Event enums
-    let empty_events = BTreeMap::new();
-    let b_evs = base.map(|c| &c.events).unwrap_or(&empty_events);
-    let h_evs = head.map(|c| &c.events).unwrap_or(&empty_events);
-    for name in b_evs
-        .keys()
-        .chain(h_evs.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("event_enum:{crate_name}::{name}");
-        match (b_evs.get(&name), h_evs.get(&name)) {
-            (None, Some(ev)) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("event_enum {name} ({} variants)", ev.variants.len()),
-                details: ev
-                    .variants
-                    .iter()
-                    .map(|v| format!("+ {}", v.name))
-                    .collect(),
-            }),
-            (Some(_), None) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("event_enum {name}"),
-                details: Vec::new(),
-            }),
-            (Some(bev), Some(hev)) if bev != hev => {
-                let b_vars: BTreeMap<_, _> = bev.variants.iter().map(|v| (&v.name, v)).collect();
-                let h_vars: BTreeMap<_, _> = hev.variants.iter().map(|v| (&v.name, v)).collect();
-                let mut details = Vec::new();
-                for vn in b_vars
-                    .keys()
-                    .chain(h_vars.keys())
-                    .cloned()
-                    .collect::<BTreeSet<_>>()
-                {
-                    match (b_vars.get(vn), h_vars.get(vn)) {
-                        (None, Some(v)) => {
-                            details.push(format!("+ variant {}", format_variant_sig(v)))
+            if be.vis != he.vis {
+                details.push(format!(
+                    "visibility: {} -> {}",
+                    be.vis.as_str(),
+                    he.vis.as_str()
+                ));
+            }
+            if be.id_type != he.id_type {
+                details.push(format!(
+                    "id_type: {} -> {}",
+                    be.id_type.as_deref().unwrap_or("none"),
+                    he.id_type.as_deref().unwrap_or("none")
+                ));
+            }
+            if be.event_enum != he.event_enum {
+                details.push(format!(
+                    "event_enum: {} -> {}",
+                    be.event_enum.as_deref().unwrap_or("none"),
+                    he.event_enum.as_deref().unwrap_or("none")
+                ));
+            }
+            if be.snapshot_type != he.snapshot_type {
+                details.push(format!(
+                    "snapshot_type: {} -> {}",
+                    be.snapshot_type.as_deref().unwrap_or("none"),
+                    he.snapshot_type.as_deref().unwrap_or("none")
+                ));
+            }
+            if be.event_order_incomplete != he.event_order_incomplete {
+                details.push(format!(
+                    "event_order_incomplete: {} -> {}",
+                    be.event_order_incomplete, he.event_order_incomplete
+                ));
+            }
+            if be.contracts != he.contracts {
+                for c in &be.contracts {
+                    if !he.contracts.contains(c) {
+                        details.push(format!("- contract {}: {}", c.kind, c.expr));
+                    }
+                }
+                for c in &he.contracts {
+                    if !be.contracts.contains(c) {
+                        details.push(format!("+ contract {}: {}", c.kind, c.expr));
+                    }
+                }
+            }
+
+            // 1. Fields & Nested
+            if be.fields != he.fields {
+                let bf: BTreeMap<_, _> = be.fields.iter().map(|f| (&f.name, f)).collect();
+                let hf: BTreeMap<_, _> = he.fields.iter().map(|f| (&f.name, f)).collect();
+                for fname in bf.keys().chain(hf.keys()).cloned().collect::<BTreeSet<_>>() {
+                    match (bf.get(fname), hf.get(fname)) {
+                        (None, Some(f)) => {
+                            details.push(format!("+ field {}", format_field_model(f)));
                         }
-                        (Some(_), None) => details.push(format!("- variant {vn}")),
-                        (Some(bv), Some(hv)) if bv != hv => {
-                            details.push(format_variant_field_diff(vn, bv, hv));
+                        (Some(f), None) => {
+                            details.push(format!("- field {}", format_field_model(f)));
+                        }
+                        (Some(o), Some(n)) if o != n => {
+                            details.push(format!(
+                                "~ field {}: {} -> {}",
+                                n.name,
+                                format_field_model(o),
+                                format_field_model(n)
+                            ));
                         }
                         _ => {}
                     }
                 }
-                out.invariants.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("event_enum {name}"),
-                    details,
-                });
             }
-            _ => {}
-        }
-    }
-
-    // 3. Repos
-    let empty_repos = BTreeMap::new();
-    let b_repos = base.map(|c| &c.repos).unwrap_or(&empty_repos);
-    let h_repos = head.map(|c| &c.repos).unwrap_or(&empty_repos);
-    for name in b_repos
-        .keys()
-        .chain(h_repos.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("repo:{crate_name}::{name}");
-        match (b_repos.get(&name), h_repos.get(&name)) {
-            (None, Some(r)) => out.boundaries_and_authz.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("repo {name} for {}", r.entity),
-                details: Vec::new(),
-            }),
-            (Some(_), None) => out.boundaries_and_authz.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("repo {name}"),
-                details: Vec::new(),
-            }),
-            (Some(br), Some(hr)) if br != hr => {
-                let mut details = Vec::new();
-                if br.post_persist_hook != hr.post_persist_hook {
-                    details.push(format!(
-                        "post_persist_hook: {} -> {}",
-                        br.post_persist_hook.as_deref().unwrap_or("none"),
-                        hr.post_persist_hook.as_deref().unwrap_or("none")
-                    ));
+            if be.nested != he.nested {
+                for n in &be.nested {
+                    if !he.nested.contains(n) {
+                        let sd = if n.soft_delete { " [soft_delete]" } else { "" };
+                        details.push(format!("- nested {}: {}{sd}", n.field, n.child_type));
+                    }
                 }
-                if br.columns != hr.columns {
-                    details.push("columns/scopes changed".to_string());
+                for n in &he.nested {
+                    if !be.nested.contains(n) {
+                        let sd = if n.soft_delete { " [soft_delete]" } else { "" };
+                        details.push(format!("+ nested {}: {}{sd}", n.field, n.child_type));
+                    }
                 }
-                if br.in_op_only != hr.in_op_only {
-                    details.push(format!(
-                        "in_op_only: {} -> {}",
-                        br.in_op_only, hr.in_op_only
-                    ));
-                }
-                out.boundaries_and_authz.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("repo {name}"),
-                    details,
-                });
             }
-            _ => {}
-        }
-    }
 
-    // 4. Ledger purposes & templates
-    let empty_lp = BTreeMap::new();
-    let b_lp = base.map(|c| &c.ledger_purposes).unwrap_or(&empty_lp);
-    let h_lp = head.map(|c| &c.ledger_purposes).unwrap_or(&empty_lp);
-    for name in b_lp
-        .keys()
-        .chain(h_lp.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("ledger_purpose:{crate_name}::{name}");
-        match (b_lp.get(&name), h_lp.get(&name)) {
-            (None, Some(p)) => out.ledger.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!(
-                    "purpose {name}: {}, {}, entity={}",
-                    p.normal_balance, p.balance_sheet_side, p.entity_account
-                ),
-                details: Vec::new(),
-            }),
-            (Some(_), None) => out.ledger.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("purpose {name}"),
-                details: Vec::new(),
-            }),
-            (Some(bp), Some(hp)) if bp != hp => out.ledger.push(DiffItem {
-                kind: ChangeKind::Modified,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("purpose {name}"),
-                details: vec![format!(
-                    "{}/{}/entity={} -> {}/{}/entity={}",
-                    bp.normal_balance,
-                    bp.balance_sheet_side,
-                    bp.entity_account,
-                    hp.normal_balance,
-                    hp.balance_sheet_side,
-                    hp.entity_account
-                )],
-            }),
-            _ => {}
-        }
-    }
+            // 2. Events
+            if be.events != he.events {
+                diff_events("event", &be.events, &he.events, &mut details);
+            }
 
-    let empty_lt = BTreeMap::new();
-    let b_lt = base.map(|c| &c.ledger_templates).unwrap_or(&empty_lt);
-    let h_lt = head.map(|c| &c.ledger_templates).unwrap_or(&empty_lt);
-    for code in b_lt
-        .keys()
-        .chain(h_lt.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("ledger_template:{crate_name}::{code}");
-        match (b_lt.get(&code), h_lt.get(&code)) {
-            (None, Some(t)) => out.ledger.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("template {code} ({}, {} legs)", t.kind, t.legs.len()),
-                details: t
-                    .legs
-                    .iter()
-                    .map(|l| format!("{} {} [{}]", l.direction, l.account, l.layer))
-                    .collect(),
-            }),
-            (Some(_), None) => out.ledger.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("template {code}"),
-                details: Vec::new(),
-            }),
-            (Some(bt), Some(ht)) if bt != ht => {
-                let mut details = Vec::new();
-                for leg in &bt.legs {
-                    if !ht.legs.contains(leg) {
+            // 3. Creation
+            if be.created_by != he.created_by {
+                diff_creation(be.created_by.as_ref(), he.created_by.as_ref(), &mut details);
+            }
+
+            // 6. Order of events
+            if be.event_order != he.event_order {
+                for tr in &be.event_order {
+                    if !he.event_order.contains(tr) {
+                        let cond = tr
+                            .condition
+                            .as_deref()
+                            .map(|c| format!(" [{c}]"))
+                            .unwrap_or_default();
                         details.push(format!(
-                            "- leg {} {} [{}]",
-                            leg.direction, leg.account, leg.layer
+                            "- order {} -> {} (via {}){cond}",
+                            tr.from, tr.to, tr.via
                         ));
                     }
                 }
-                for leg in &ht.legs {
-                    if !bt.legs.contains(leg) {
+                for tr in &he.event_order {
+                    if !be.event_order.contains(tr) {
+                        let cond = tr
+                            .condition
+                            .as_deref()
+                            .map(|c| format!(" [{c}]"))
+                            .unwrap_or_default();
                         details.push(format!(
-                            "+ leg {} {} [{}]",
-                            leg.direction, leg.account, leg.layer
+                            "+ order {} -> {} (via {}){cond}",
+                            tr.from, tr.to, tr.via
                         ));
                     }
                 }
-                if details.is_empty() {
-                    details.push(format!("legs: {} -> {}", bt.legs.len(), ht.legs.len()));
-                }
-                out.ledger.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("template {code}"),
-                    details,
-                });
             }
-            _ => {}
-        }
-    }
 
-    // 5. Publishers, Effects, Triggers
-    let empty_pubs = BTreeMap::new();
-    let b_pubs = base.map(|c| &c.publishers).unwrap_or(&empty_pubs);
-    let h_pubs = head.map(|c| &c.publishers).unwrap_or(&empty_pubs);
-    for name in b_pubs
-        .keys()
-        .chain(h_pubs.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("publisher:{crate_name}::{name}");
-        match (b_pubs.get(&name), h_pubs.get(&name)) {
-            (None, Some(p)) => {
-                for m in &p.mappings {
-                    touched_public_events.insert(m.target_event.clone());
-                }
-                out.events_and_effects.push(DiffItem {
-                    kind: ChangeKind::Added,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("publisher {name} [{}]", p.channel),
-                    details: p
-                        .mappings
-                        .iter()
-                        .map(|m| format!("{} => {}", m.source_event, m.target_event))
-                        .collect(),
-                });
-            }
-            (Some(p), None) => {
-                for m in &p.mappings {
-                    touched_public_events.insert(m.target_event.clone());
-                }
-                out.events_and_effects.push(DiffItem {
-                    kind: ChangeKind::Removed,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("publisher {name}"),
-                    details: Vec::new(),
-                });
-            }
-            (Some(bp), Some(hp)) if bp != hp => {
-                let mut details = Vec::new();
-                for m in &bp.mappings {
-                    if !hp.mappings.contains(m) {
-                        touched_public_events.insert(m.target_event.clone());
-                        let g = m
-                            .guard
-                            .as_deref()
-                            .map(|g| format!(" [if {g}]"))
-                            .unwrap_or_default();
-                        details.push(format!("- {}{} => {}", m.source_event, g, m.target_event));
-                    }
-                }
-                for m in &hp.mappings {
-                    if !bp.mappings.contains(m) {
-                        touched_public_events.insert(m.target_event.clone());
-                        let g = m
-                            .guard
-                            .as_deref()
-                            .map(|g| format!(" [if {g}]"))
-                            .unwrap_or_default();
-                        details.push(format!("+ {}{} => {}", m.source_event, g, m.target_event));
-                    }
-                }
-                out.events_and_effects.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("publisher {name}"),
-                    details,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    let empty_effs = BTreeMap::new();
-    let b_effs = base.map(|c| &c.effects).unwrap_or(&empty_effs);
-    let h_effs = head.map(|c| &c.effects).unwrap_or(&empty_effs);
-    for name in b_effs
-        .keys()
-        .chain(h_effs.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("effect:{crate_name}::{name}");
-        match (b_effs.get(&name), h_effs.get(&name)) {
-            (None, Some(e)) => out.events_and_effects.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!(
-                    "effect \"{}\" ({name}) [{}, {}, {}]",
-                    e.name, e.io_cap, e.pause_cap, e.authority_cap
-                ),
-                details: Vec::new(),
-            }),
-            (Some(e), None) => out.events_and_effects.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("effect \"{}\" ({name})", e.name),
-                details: Vec::new(),
-            }),
-            (Some(be), Some(he)) if be != he => {
-                let mut details = Vec::new();
-                if be.io_cap != he.io_cap
-                    || be.pause_cap != he.pause_cap
-                    || be.authority_cap != he.authority_cap
+            // 7. Hydration (what each event changes)
+            if be.hydration != he.hydration {
+                for ev in be
+                    .hydration
+                    .keys()
+                    .chain(he.hydration.keys())
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
                 {
-                    details.push(format!(
-                        "caps: ({}, {}, {}) -> ({}, {}, {})",
-                        be.io_cap,
-                        be.pause_cap,
-                        be.authority_cap,
-                        he.io_cap,
-                        he.pause_cap,
-                        he.authority_cap
-                    ));
-                }
-                if be.hosts != he.hosts {
-                    for h in be.hosts.difference(&he.hosts) {
-                        details.push(format!("- host {h}"));
-                    }
-                    for h in he.hosts.difference(&be.hosts) {
-                        details.push(format!("+ host {h}"));
-                    }
-                }
-                if be.args_type != he.args_type {
-                    details.push(format!("args: {} -> {}", be.args_type, he.args_type));
-                }
-                if be.done_type != he.done_type {
-                    details.push(format!("done: {} -> {}", be.done_type, he.done_type));
-                }
-                if be.error_type != he.error_type {
-                    details.push(format!("error: {} -> {}", be.error_type, he.error_type));
-                }
-                if be.phases != he.phases {
-                    details.push(format!(
-                        "phases: [{}] -> [{}]",
-                        be.phases.join(" -> "),
-                        he.phases.join(" -> ")
-                    ));
-                }
-                if be.authz_mints != he.authz_mints {
-                    details.push("authz mints changed".to_string());
-                }
-                if be.spawned_effects != he.spawned_effects {
-                    for s in be.spawned_effects.difference(&he.spawned_effects) {
-                        details.push(format!("- spawn {s}"));
-                    }
-                    for s in he.spawned_effects.difference(&be.spawned_effects) {
-                        details.push(format!("+ spawn {s}"));
-                    }
-                }
-                if be.called_services != he.called_services {
-                    for s in be.called_services.difference(&he.called_services) {
-                        details.push(format!("- calls {s}"));
-                    }
-                    for s in he.called_services.difference(&be.called_services) {
-                        details.push(format!("+ calls {s}"));
-                    }
-                }
-                if be.inline_calls != he.inline_calls {
-                    for s in be.inline_calls.difference(&he.inline_calls) {
-                        details.push(format!("- inline {s}"));
-                    }
-                    for s in he.inline_calls.difference(&be.inline_calls) {
-                        details.push(format!("+ inline {s}"));
-                    }
-                }
-                if be.queue_expr != he.queue_expr {
-                    details.push(format!(
-                        "queue: {} -> {}",
-                        be.queue_expr.as_deref().unwrap_or("none"),
-                        he.queue_expr.as_deref().unwrap_or("none")
-                    ));
-                }
-                if be.dedup_key_expr != he.dedup_key_expr {
-                    details.push(format!(
-                        "dedup: {} -> {}",
-                        be.dedup_key_expr.as_deref().unwrap_or("none"),
-                        he.dedup_key_expr.as_deref().unwrap_or("none")
-                    ));
-                }
-                if be.uses_io_permit != he.uses_io_permit {
-                    details.push(format!(
-                        "io_permit: {} -> {}",
-                        be.uses_io_permit, he.uses_io_permit
-                    ));
-                }
-                out.events_and_effects.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("effect \"{}\" ({name})", he.name),
-                    details,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    let empty_trigs = BTreeMap::new();
-    let b_trigs = base.map(|c| &c.triggers).unwrap_or(&empty_trigs);
-    let h_trigs = head.map(|c| &c.triggers).unwrap_or(&empty_trigs);
-    for name in b_trigs
-        .keys()
-        .chain(h_trigs.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("trigger:{crate_name}::{name}");
-        match (b_trigs.get(&name), h_trigs.get(&name)) {
-            (None, Some(t)) => out.events_and_effects.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!(
-                    "trigger \"{}\" ({name}) -> {}",
-                    t.subscriber,
-                    t.target_effect.as_deref().unwrap_or("unresolved")
-                ),
-                details: t
-                    .matched_events
-                    .iter()
-                    .map(|m| {
-                        let ev = match &m.event_enum {
-                            Some(e) => format!("{e}::{}", m.variant),
-                            None => m.variant.clone(),
-                        };
-                        format!("on {ev}")
-                    })
-                    .collect(),
-            }),
-            (Some(t), None) => out.events_and_effects.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("trigger \"{}\" ({name})", t.subscriber),
-                details: Vec::new(),
-            }),
-            (Some(bt), Some(ht)) if bt != ht => {
-                let mut details = Vec::new();
-                if bt.target_effect != ht.target_effect {
-                    details.push(format!(
-                        "target: {} -> {}",
-                        bt.target_effect.as_deref().unwrap_or("unresolved"),
-                        ht.target_effect.as_deref().unwrap_or("unresolved")
-                    ));
-                }
-                if bt.channel != ht.channel {
-                    details.push(format!("channel: {} -> {}", bt.channel, ht.channel));
-                }
-                if bt.matched_events != ht.matched_events {
-                    for m in &bt.matched_events {
-                        if !ht.matched_events.contains(m) {
-                            details.push(format!("- on {}", m.variant));
+                    match (be.hydration.get(&ev), he.hydration.get(&ev)) {
+                        (None, Some(chs)) => {
+                            details.push(format!("+ apply {ev}: {}", format_changes(chs)));
                         }
-                    }
-                    for m in &ht.matched_events {
-                        if !bt.matched_events.contains(m) {
-                            details.push(format!("+ on {}", m.variant));
+                        (Some(chs), None) => {
+                            details.push(format!("- apply {ev}: {}", format_changes(chs)));
                         }
+                        (Some(o), Some(n)) if o != n => {
+                            for ch in o {
+                                if !n.contains(ch) {
+                                    details.push(format!("- apply {ev}: {}", format_change(ch)));
+                                }
+                            }
+                            for ch in n {
+                                if !o.contains(ch) {
+                                    details.push(format!("+ apply {ev}: {}", format_change(ch)));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                out.events_and_effects.push(DiffItem {
+            }
+
+            // 8b. Entity ordering (`impl Ord`)
+            if be.ordering != he.ordering {
+                match (&be.ordering, &he.ordering) {
+                    (None, Some(h)) => details.push(format!("+ ord: {h}")),
+                    (Some(b), None) => details.push(format!("- ord: {b}")),
+                    (Some(b), Some(h)) => {
+                        details.push(format!("- ord: {b}"));
+                        details.push(format!("+ ord: {h}"));
+                    }
+                    (None, None) => {}
+                }
+            }
+
+            // 9. Who uses it
+            if be.used_by != he.used_by {
+                for c in &be.used_by {
+                    if !he.used_by.contains(c) {
+                        details.push(format!(
+                            "- used_by [{}] {} {} -> {}()",
+                            c.caller_crate, c.caller_kind, c.caller_name, c.method
+                        ));
+                    }
+                }
+                for c in &he.used_by {
+                    if !be.used_by.contains(c) {
+                        details.push(format!(
+                            "+ used_by [{}] {} {} -> {}()",
+                            c.caller_crate, c.caller_kind, c.caller_name, c.method
+                        ));
+                    }
+                }
+            }
+
+            // 10a. Public events
+            if be.public_events != he.public_events {
+                for pe in &be.public_events {
+                    if !he.public_events.contains(pe) {
+                        let g = pe
+                            .guard
+                            .as_deref()
+                            .map(|g| format!(" [if {g}]"))
+                            .unwrap_or_default();
+                        details.push(format!(
+                            "- publishes {}{g} => {} [{}]",
+                            pe.source_event, pe.target_event, pe.channel
+                        ));
+                    }
+                }
+                for pe in &he.public_events {
+                    if !be.public_events.contains(pe) {
+                        let g = pe
+                            .guard
+                            .as_deref()
+                            .map(|g| format!(" [if {g}]"))
+                            .unwrap_or_default();
+                        details.push(format!(
+                            "+ publishes {}{g} => {} [{}]",
+                            pe.source_event, pe.target_event, pe.channel
+                        ));
+                    }
+                }
+            }
+
+            // 10b. Database columns & persistence
+            if be.persistence != he.persistence {
+                diff_persistence(
+                    be.persistence.as_ref(),
+                    he.persistence.as_ref(),
+                    &mut details,
+                );
+            }
+
+            if !details.is_empty() {
+                out.entities.push(DiffItem {
                     kind: ChangeKind::Modified,
                     node_id: id,
                     crate_name: crate_name.to_string(),
-                    summary: format!("trigger \"{}\" ({name})", ht.subscriber),
+                    summary: format!("entity {name}"),
                     details,
                 });
+            }
+
+            let empty_rfns = BTreeMap::new();
+            let b_rfns = be
+                .persistence
+                .as_ref()
+                .map(|p| &p.custom_fns)
+                .unwrap_or(&empty_rfns);
+            let h_rfns = he
+                .persistence
+                .as_ref()
+                .map(|p| &p.custom_fns)
+                .unwrap_or(&empty_rfns);
+            if b_rfns != h_rfns {
+                diff_repo_custom_fns(crate_name, name, b_rfns, h_rfns, out);
+            }
+
+            // 4 & 5. All methods diffed uniformly as `fn` with `[likely ...]` tags
+            diff_entity_methods(
+                crate_name,
+                name,
+                "cmd",
+                Some("likely cmd"),
+                &be.commands,
+                &he.commands,
+                out,
+            );
+            diff_entity_methods(
+                crate_name,
+                name,
+                "factory",
+                Some("likely create"),
+                &be.factories,
+                &he.factories,
+                out,
+            );
+            diff_entity_methods(
+                crate_name,
+                name,
+                "guard",
+                Some("likely assert"),
+                &be.guards,
+                &he.guards,
+                out,
+            );
+
+            // 8. Pure domain queries (`fn ... [likely query]`)
+            diff_entity_queries(
+                crate_name,
+                name,
+                "query",
+                Some("likely query"),
+                &be.queries,
+                &he.queries,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn diff_events(
+    kind: &str,
+    base: &[EventVariantModel],
+    head: &[EventVariantModel],
+    details: &mut Vec<String>,
+) {
+    let bv: BTreeMap<_, _> = base.iter().map(|v| (&v.name, v)).collect();
+    let hv: BTreeMap<_, _> = head.iter().map(|v| (&v.name, v)).collect();
+    for vn in bv.keys().chain(hv.keys()).cloned().collect::<BTreeSet<_>>() {
+        match (bv.get(vn), hv.get(vn)) {
+            (None, Some(v)) => details.push(format!("+ {kind} {}", format_variant_sig(v))),
+            (Some(_), None) => details.push(format!("- {kind} {vn}")),
+            (Some(b), Some(h)) if b != h => {
+                details.push(format_variant_field_diff(kind, vn, b, h));
             }
             _ => {}
         }
     }
+}
 
-    // 6. Rejections & Decision Policies
-    let empty_rejs = BTreeMap::new();
-    let b_rejs = base.map(|c| &c.rejections).unwrap_or(&empty_rejs);
-    let h_rejs = head.map(|c| &c.rejections).unwrap_or(&empty_rejs);
-    for name in b_rejs
-        .keys()
-        .chain(h_rejs.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("rejection:{crate_name}::{name}");
-        match (b_rejs.get(&name), h_rejs.get(&name)) {
-            (None, Some(r)) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("rejection {name}"),
-                details: r.codes.iter().map(|c| format!("code {}", c.code)).collect(),
-            }),
-            (Some(_), None) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("rejection {name}"),
-                details: Vec::new(),
-            }),
-            (Some(br), Some(hr)) if br != hr => {
-                let mut details = Vec::new();
-                let bc: BTreeSet<&str> = br.codes.iter().map(|c| c.code.as_str()).collect();
-                let hc: BTreeSet<&str> = hr.codes.iter().map(|c| c.code.as_str()).collect();
-                for c in bc.difference(&hc) {
-                    details.push(format!("- code {c}"));
-                }
-                for c in hc.difference(&bc) {
-                    details.push(format!("+ code {c}"));
-                }
-                for d in br.delegates.difference(&hr.delegates) {
-                    details.push(format!("- delegate {d}"));
-                }
-                for d in hr.delegates.difference(&br.delegates) {
-                    details.push(format!("+ delegate {d}"));
-                }
-                for c in br.composes.difference(&hr.composes) {
-                    details.push(format!("- compose {c}"));
-                }
-                for c in hr.composes.difference(&br.composes) {
-                    details.push(format!("+ compose {c}"));
-                }
-                out.invariants.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("rejection {name}"),
-                    details,
-                });
+fn diff_creation(
+    base: Option<&CreationModel>,
+    head: Option<&CreationModel>,
+    details: &mut Vec<String>,
+) {
+    match (base, head) {
+        (None, Some(h)) => {
+            details.push(format!("+ create {}", h.builder_struct));
+            for f in &h.fields {
+                details.push(format!("+ create needs {}", format_creation_field(f)));
             }
-            _ => {}
+            for g in &h.guards {
+                details.push(format!("+ create {} {}", guard_verb(g), format_guard(g)));
+            }
+            for ev in &h.initial_events {
+                details.push(format!("+ create emit {}", format_emitted(ev)));
+            }
         }
-    }
-
-    let empty_pols = BTreeMap::new();
-    let b_pols = base.map(|c| &c.policies).unwrap_or(&empty_pols);
-    let h_pols = head.map(|c| &c.policies).unwrap_or(&empty_pols);
-    for name in b_pols
-        .keys()
-        .chain(h_pols.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("policy:{crate_name}::{name}");
-        match (b_pols.get(&name), h_pols.get(&name)) {
-            (None, Some(_)) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("decision_policy \"{name}\""),
-                details: Vec::new(),
-            }),
-            (Some(_), None) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("decision_policy \"{name}\""),
-                details: Vec::new(),
-            }),
-            (Some(bp), Some(hp)) if bp != hp => out.invariants.push(DiffItem {
-                kind: ChangeKind::Modified,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("decision_policy \"{name}\""),
-                details: Vec::new(),
-            }),
-            _ => {}
-        }
-    }
-
-    // 7. Services & Surfaces (authz / visibility / steps)
-    let empty_svcs = BTreeMap::new();
-    let b_svcs = base.map(|c| &c.services).unwrap_or(&empty_svcs);
-    let h_svcs = head.map(|c| &c.services).unwrap_or(&empty_svcs);
-    for name in b_svcs
-        .keys()
-        .chain(h_svcs.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        if let (Some(bs), Some(hs)) = (b_svcs.get(&name), h_svcs.get(&name)) {
-            for mname in bs
-                .methods
-                .keys()
-                .chain(hs.methods.keys())
-                .cloned()
-                .collect::<BTreeSet<_>>()
-            {
-                let id = format!("service_fn:{crate_name}::{name}::{mname}");
-                match (bs.methods.get(&mname), hs.methods.get(&mname)) {
-                    (None, Some(m)) => out.boundaries_and_authz.push(DiffItem {
-                        kind: ChangeKind::Added,
-                        node_id: id,
-                        crate_name: crate_name.to_string(),
-                        summary: format!("service {} {name}::{mname}", m.vis.as_str()),
-                        details: Vec::new(),
-                    }),
-                    (Some(_), None) => out.boundaries_and_authz.push(DiffItem {
-                        kind: ChangeKind::Removed,
-                        node_id: id,
-                        crate_name: crate_name.to_string(),
-                        summary: format!("service {name}::{mname}"),
-                        details: Vec::new(),
-                    }),
-                    (Some(bm), Some(hm)) if bm != hm => {
-                        let mut details = Vec::new();
-                        if bm.vis != hm.vis {
+        (Some(b), None) => details.push(format!("- create {}", b.builder_struct)),
+        (Some(b), Some(h)) => {
+            if b.builder_struct != h.builder_struct {
+                details.push(format!(
+                    "create builder: {} -> {}",
+                    b.builder_struct, h.builder_struct
+                ));
+            }
+            if b.fields != h.fields {
+                let bf: BTreeMap<_, _> = b.fields.iter().map(|f| (&f.name, f)).collect();
+                let hf: BTreeMap<_, _> = h.fields.iter().map(|f| (&f.name, f)).collect();
+                for fname in bf.keys().chain(hf.keys()).cloned().collect::<BTreeSet<_>>() {
+                    match (bf.get(fname), hf.get(fname)) {
+                        (None, Some(f)) => {
+                            details.push(format!("+ create needs {}", format_creation_field(f)))
+                        }
+                        (Some(f), None) => {
+                            details.push(format!("- create needs {}", format_creation_field(f)))
+                        }
+                        (Some(o), Some(n)) if o != n => {
                             details.push(format!(
-                                "vis: {} -> {}",
-                                bm.vis.as_str(),
-                                hm.vis.as_str()
-                            ));
+                                "~ create needs {}: {} -> {}",
+                                n.name,
+                                format_creation_field(o),
+                                format_creation_field(n)
+                            ))
                         }
-                        if bm.authz_checks != hm.authz_checks {
-                            details.push("authz checks changed".to_string());
-                        }
-                        if bm.scopes != hm.scopes {
-                            for s in bm.scopes.difference(&hm.scopes) {
-                                details.push(format!("- scope {s}"));
-                            }
-                            for s in hm.scopes.difference(&bm.scopes) {
-                                details.push(format!("+ scope {s}"));
-                            }
-                        }
-                        if bm.ledger_posts != hm.ledger_posts {
-                            for l in &bm.ledger_posts {
-                                if !hm.ledger_posts.contains(l) {
-                                    details.push(format!("- ledger_post {l}"));
-                                }
-                            }
-                            for l in &hm.ledger_posts {
-                                if !bm.ledger_posts.contains(l) {
-                                    details.push(format!("+ ledger_post {l}"));
-                                }
-                            }
-                        }
-                        if !details.is_empty() {
-                            out.boundaries_and_authz.push(DiffItem {
-                                kind: ChangeKind::Modified,
-                                node_id: id,
-                                crate_name: crate_name.to_string(),
-                                summary: format!("service {name}::{mname}"),
-                                details,
-                            });
-                        }
+                        _ => {}
                     }
+                }
+            }
+            for g in &b.guards {
+                if !h.guards.contains(g) {
+                    details.push(format!("- create {} {}", guard_verb(g), format_guard(g)));
+                }
+            }
+            for g in &h.guards {
+                if !b.guards.contains(g) {
+                    details.push(format!("+ create {} {}", guard_verb(g), format_guard(g)));
+                }
+            }
+            for ev in &b.initial_events {
+                if !h.initial_events.contains(ev) {
+                    details.push(format!("- create emit {}", format_emitted(ev)));
+                }
+            }
+            for ev in &h.initial_events {
+                if !b.initial_events.contains(ev) {
+                    details.push(format!("+ create emit {}", format_emitted(ev)));
+                }
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+fn diff_persistence(
+    base: Option<&EntityPersistenceModel>,
+    head: Option<&EntityPersistenceModel>,
+    details: &mut Vec<String>,
+) {
+    match (base, head) {
+        (None, Some(h)) => {
+            details.push(format!(
+                "+ repo {} ({} columns)",
+                h.repo_name,
+                h.columns.len()
+            ));
+        }
+        (Some(b), None) => details.push(format!("- repo {}", b.repo_name)),
+        (Some(b), Some(h)) => {
+            if b.repo_name != h.repo_name {
+                details.push(format!("repo: {} -> {}", b.repo_name, h.repo_name));
+            }
+            if b.tbl_prefix != h.tbl_prefix {
+                details.push(format!(
+                    "tbl_prefix: {} -> {}",
+                    b.tbl_prefix.as_deref().unwrap_or("none"),
+                    h.tbl_prefix.as_deref().unwrap_or("none")
+                ));
+            }
+            if b.tbl != h.tbl {
+                details.push(format!(
+                    "tbl: {} -> {}",
+                    b.tbl.as_deref().unwrap_or("none"),
+                    h.tbl.as_deref().unwrap_or("none")
+                ));
+            }
+            if b.events_tbl != h.events_tbl {
+                details.push(format!(
+                    "events_tbl: {} -> {}",
+                    b.events_tbl.as_deref().unwrap_or("none"),
+                    h.events_tbl.as_deref().unwrap_or("none")
+                ));
+            }
+            if b.post_persist_hook != h.post_persist_hook {
+                details.push(format!(
+                    "post_persist_hook: {} -> {}",
+                    b.post_persist_hook.as_deref().unwrap_or("none"),
+                    h.post_persist_hook.as_deref().unwrap_or("none")
+                ));
+            }
+            if b.in_op_only != h.in_op_only {
+                details.push(format!("in_op_only: {} -> {}", b.in_op_only, h.in_op_only));
+            }
+            if b.forgettable != h.forgettable {
+                details.push(format!(
+                    "forgettable: {} -> {}",
+                    b.forgettable, h.forgettable
+                ));
+            }
+            if b.soft_delete != h.soft_delete {
+                details.push(format!("soft_delete: {} -> {}", b.soft_delete, h.soft_delete));
+            }
+            if b.snapshot != h.snapshot {
+                details.push(format!("snapshot: {} -> {}", b.snapshot, h.snapshot));
+            }
+            let bc: BTreeMap<_, _> = b.columns.iter().map(|c| (&c.name, c)).collect();
+            let hc: BTreeMap<_, _> = h.columns.iter().map(|c| (&c.name, c)).collect();
+            for cname in bc.keys().chain(hc.keys()).cloned().collect::<BTreeSet<_>>() {
+                match (bc.get(cname), hc.get(cname)) {
+                    (None, Some(c)) => details.push(format!("+ col {}", format_repo_col(c))),
+                    (Some(c), None) => details.push(format!("- col {}", format_repo_col(c))),
+                    (Some(o), Some(n)) if o != n => details.push(format!(
+                        "~ col {}: {} -> {}",
+                        n.name,
+                        format_repo_col(o),
+                        format_repo_col(n)
+                    )),
                     _ => {}
                 }
             }
         }
+        (None, None) => {}
     }
+}
 
-    // 7b. Domain Configs (define_internal_config! / define_exposed_config!)
-    let empty_cfgs = BTreeMap::new();
-    let b_cfgs = base.map(|c| &c.configs).unwrap_or(&empty_cfgs);
-    let h_cfgs = head.map(|c| &c.configs).unwrap_or(&empty_cfgs);
-    for key in b_cfgs
-        .keys()
-        .chain(h_cfgs.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-    {
-        let id = format!("config:{crate_name}::{key}");
-        match (b_cfgs.get(&key), h_cfgs.get(&key)) {
-            (None, Some(c)) => out.boundaries_and_authz.push(DiffItem {
-                kind: ChangeKind::Added,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("config \"{key}\" [{}]: {}", c.visibility, c.ty),
-                details: c
-                    .fields
-                    .iter()
-                    .map(|f| format!("+ field {}: {}", f.name, f.ty))
-                    .collect(),
-            }),
-            (Some(c), None) => out.boundaries_and_authz.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("config \"{key}\" [{}]", c.visibility),
-                details: Vec::new(),
-            }),
-            (Some(bc), Some(hc)) if bc != hc => {
-                let mut details = Vec::new();
-                if bc.struct_name != hc.struct_name {
-                    details.push(format!(
-                        "struct: {} -> {}",
-                        bc.struct_name.as_deref().unwrap_or("?"),
-                        hc.struct_name.as_deref().unwrap_or("?")
-                    ));
-                }
-                let bf: BTreeMap<_, _> = bc.fields.iter().map(|f| (&f.name, f)).collect();
-                let hf: BTreeMap<_, _> = hc.fields.iter().map(|f| (&f.name, f)).collect();
-                for fname in bf.keys().chain(hf.keys()).cloned().collect::<BTreeSet<_>>() {
-                    match (bf.get(fname), hf.get(fname)) {
-                        (None, Some(f)) => details.push(format!("+ field {}: {}", f.name, f.ty)),
-                        (Some(f), None) => details.push(format!("- field {}: {}", f.name, f.ty)),
-                        (Some(o), Some(n)) if o.ty != n.ty => {
-                            details.push(format!("~ field {}: {} -> {}", n.name, o.ty, n.ty))
-                        }
-                        _ => {}
-                    }
-                }
-                out.boundaries_and_authz.push(DiffItem {
-                    kind: ChangeKind::Modified,
-                    node_id: id,
-                    crate_name: crate_name.to_string(),
-                    summary: format!("config \"{key}\" [{}]", hc.visibility),
-                    details,
-                });
-            }
-            _ => {}
-        }
-    }
+fn guard_verb(g: &GuardRule) -> &'static str {
+    if g.is_fault { "fault" } else { "reject" }
+}
 
-    // 8. Escape hatches
-    let empty_hatches = Vec::new();
-    let b_h: BTreeSet<_> = base
-        .map(|c| &c.escape_hatches)
-        .unwrap_or(&empty_hatches)
-        .iter()
-        .collect();
-    let h_h: BTreeSet<_> = head
-        .map(|c| &c.escape_hatches)
-        .unwrap_or(&empty_hatches)
-        .iter()
-        .collect();
-    for hatch in h_h.difference(&b_h) {
-        out.escape_hatches.push(DiffItem {
-            kind: ChangeKind::Added,
-            node_id: format!("hatch:{crate_name}::{}::{}", hatch.kind, hatch.symbol),
-            crate_name: crate_name.to_string(),
-            summary: format!("{} in {}: {}", hatch.kind, hatch.symbol, hatch.detail),
-            details: Vec::new(),
-        });
-    }
-    for hatch in b_h.difference(&h_h) {
-        out.escape_hatches.push(DiffItem {
-            kind: ChangeKind::Removed,
-            node_id: format!("hatch:{crate_name}::{}::{}", hatch.kind, hatch.symbol),
-            crate_name: crate_name.to_string(),
-            summary: format!("{} in {}: {}", hatch.kind, hatch.symbol, hatch.detail),
-            details: Vec::new(),
-        });
-    }
+fn returns_unit_result(ret: &str) -> bool {
+    ret.starts_with("Result<()")
+        || ret.contains("::Result<()")
+        || ret.starts_with("Result<Idempotent<()>")
+        || ret.contains("::Result<Idempotent<()>")
 }
 
 fn diff_entity_methods(
     crate_name: &str,
     entity_name: &str,
-    kind: &str,
+    node_kind: &str,
+    role_tag: Option<&str>,
     base: &BTreeMap<String, EntityMethodModel>,
     head: &BTreeMap<String, EntityMethodModel>,
     out: &mut DomainDiff,
 ) {
-    // Index guards added in any method of this entity to detect guard moves (refactors)
+    let resolved_tag = |ret: &str| -> String {
+        if node_kind == "guard" && !returns_unit_result(ret) {
+            String::new()
+        } else {
+            role_tag.map(|t| format!(" [{t}]")).unwrap_or_default()
+        }
+    };
     let mut added_guards: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     for (mname, hm) in head {
         let bm = base.get(mname);
         for g in &hm.guards {
-            let was_in_base = bm.is_some_and(|b| b.guards.contains(g));
+            let was_in_base = bm.is_some_and(|b| {
+                b.guards
+                    .iter()
+                    .any(|bg| bg.rejection == g.rejection && bg.condition == g.condition)
+            });
             if !was_in_base {
                 added_guards
                     .entry((g.rejection.as_str(), g.condition.as_str()))
@@ -1265,59 +733,86 @@ fn diff_entity_methods(
         .cloned()
         .collect::<BTreeSet<_>>()
     {
-        let id = format!("{kind}:{crate_name}::{entity_name}::{name}");
+        let id = format!("{node_kind}:{crate_name}::{entity_name}::{name}");
         match (base.get(&name), head.get(&name)) {
             (None, Some(m)) => {
                 let mut details = Vec::new();
+                for idem in &m.idempotent_if {
+                    details.push(format!("idempotent_if: {}", format_idem(idem)));
+                }
                 for g in &m.guards {
-                    details.push(format!("reject {} when {}", g.rejection, g.condition));
+                    details.push(format!("{} {}", guard_verb(g), format_guard(g)));
                 }
                 for e in &m.emitted_events {
-                    details.push(format!("emit {}", e.variant));
+                    details.push(format!("emit {}", format_emitted(e)));
                 }
-                out.invariants.push(DiffItem {
+                for ch in &m.mutated_fields {
+                    details.push(format!("mut {}", format_change(ch)));
+                }
+                for c in &m.contracts {
+                    details.push(format!("contract {}: {}", c.kind, c.expr));
+                }
+                let tag = resolved_tag(&m.return_type);
+                out.entities.push(DiffItem {
                     kind: ChangeKind::Added,
                     node_id: id,
                     crate_name: crate_name.to_string(),
                     summary: format!(
-                        "{kind} {} {entity_name}::{name} -> {}",
+                        "fn {} {entity_name}::{name}({}) -> {}{tag}",
                         m.vis.as_str(),
+                        format_params(&m.params),
                         m.return_type
                     ),
                     details,
                 });
             }
-            (Some(_), None) => out.invariants.push(DiffItem {
-                kind: ChangeKind::Removed,
-                node_id: id,
-                crate_name: crate_name.to_string(),
-                summary: format!("{kind} {entity_name}::{name}"),
-                details: Vec::new(),
-            }),
+            (Some(bm), None) => {
+                let tag = resolved_tag(&bm.return_type);
+                out.entities.push(DiffItem {
+                    kind: ChangeKind::Removed,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("fn {entity_name}::{name}{tag}"),
+                    details: Vec::new(),
+                });
+            }
             (Some(bm), Some(hm)) if bm != hm => {
-                if bm.vis != hm.vis {
-                    out.boundaries_and_authz.push(DiffItem {
-                        kind: ChangeKind::Modified,
-                        node_id: id.clone(),
-                        crate_name: crate_name.to_string(),
-                        summary: format!(
-                            "visibility {kind} {entity_name}::{name}: {} -> {}",
-                            bm.vis.as_str(),
-                            hm.vis.as_str()
-                        ),
-                        details: Vec::new(),
-                    });
-                }
                 let mut details = Vec::new();
+                if bm.vis != hm.vis {
+                    details.push(format!(
+                        "visibility: {} -> {}",
+                        bm.vis.as_str(),
+                        hm.vis.as_str()
+                    ));
+                }
+                if bm.params != hm.params {
+                    details.push(format!(
+                        "params: ({}) -> ({})",
+                        format_params(&bm.params),
+                        format_params(&hm.params)
+                    ));
+                }
+                if bm.contracts != hm.contracts {
+                    for c in &bm.contracts {
+                        if !hm.contracts.contains(c) {
+                            details.push(format!("- contract {}: {}", c.kind, c.expr));
+                        }
+                    }
+                    for c in &hm.contracts {
+                        if !bm.contracts.contains(c) {
+                            details.push(format!("+ contract {}: {}", c.kind, c.expr));
+                        }
+                    }
+                }
                 if bm.idempotent_if != hm.idempotent_if {
                     for old in &bm.idempotent_if {
                         if !hm.idempotent_if.contains(old) {
-                            details.push(format!("- idempotent_if: {old}"));
+                            details.push(format!("- idempotent_if: {}", format_idem(old)));
                         }
                     }
                     for new in &hm.idempotent_if {
                         if !bm.idempotent_if.contains(new) {
-                            details.push(format!("+ idempotent_if: {new}"));
+                            details.push(format!("+ idempotent_if: {}", format_idem(new)));
                         }
                     }
                 }
@@ -1340,36 +835,39 @@ fn diff_entity_methods(
                                 })
                                 .unwrap_or_default();
                             details.push(format!(
-                                "- reject {} when {}{moved_note}",
-                                g.rejection, g.condition
+                                "- {} {}{moved_note}",
+                                guard_verb(g),
+                                format_guard(g)
                             ));
                         }
                     }
                     for g in &hm.guards {
                         if !bm.guards.contains(g) {
-                            details.push(format!("+ reject {} when {}", g.rejection, g.condition));
+                            details.push(format!("+ {} {}", guard_verb(g), format_guard(g)));
                         }
                     }
                 }
                 if bm.emitted_events != hm.emitted_events {
-                    let b_ev: Vec<&str> = bm
-                        .emitted_events
-                        .iter()
-                        .map(|e| e.variant.as_str())
-                        .collect();
-                    let h_ev: Vec<&str> = hm
-                        .emitted_events
-                        .iter()
-                        .map(|e| e.variant.as_str())
-                        .collect();
-                    for v in &b_ev {
-                        if !h_ev.contains(v) {
-                            details.push(format!("- emit {v}"));
+                    for ev in &bm.emitted_events {
+                        if !hm.emitted_events.contains(ev) {
+                            details.push(format!("- emit {}", format_emitted(ev)));
                         }
                     }
-                    for v in &h_ev {
-                        if !b_ev.contains(v) {
-                            details.push(format!("+ emit {v}"));
+                    for ev in &hm.emitted_events {
+                        if !bm.emitted_events.contains(ev) {
+                            details.push(format!("+ emit {}", format_emitted(ev)));
+                        }
+                    }
+                }
+                if bm.mutated_fields != hm.mutated_fields {
+                    for ch in &bm.mutated_fields {
+                        if !hm.mutated_fields.contains(ch) {
+                            details.push(format!("- mut {}", format_change(ch)));
+                        }
+                    }
+                    for ch in &hm.mutated_fields {
+                        if !bm.mutated_fields.contains(ch) {
+                            details.push(format!("+ mut {}", format_change(ch)));
                         }
                     }
                 }
@@ -1377,11 +875,12 @@ fn diff_entity_methods(
                     details.push(format!("return: {} -> {}", bm.return_type, hm.return_type));
                 }
                 if !details.is_empty() {
-                    out.invariants.push(DiffItem {
+                    let tag = resolved_tag(&hm.return_type);
+                    out.entities.push(DiffItem {
                         kind: ChangeKind::Modified,
                         node_id: id,
                         crate_name: crate_name.to_string(),
-                        summary: format!("{kind} {entity_name}::{name}"),
+                        summary: format!("fn {entity_name}::{name}{tag}"),
                         details,
                     });
                 }
@@ -1391,56 +890,72 @@ fn diff_entity_methods(
     }
 }
 
-fn diff_plan_list(
-    plan_kind: &str,
-    base: &[archetype_ir::PlanPhase],
-    head: &[archetype_ir::PlanPhase],
-    out: &mut Vec<DiffItem>,
-    mut touched: Option<&mut BTreeSet<String>>,
+fn diff_entity_queries(
+    crate_name: &str,
+    entity_name: &str,
+    node_kind: &str,
+    role_tag: Option<&str>,
+    base: &BTreeMap<String, EntityQueryModel>,
+    head: &BTreeMap<String, EntityQueryModel>,
+    out: &mut DomainDiff,
 ) {
-    let bm: BTreeMap<_, _> = base.iter().map(|p| (&p.name, p)).collect();
-    let hm: BTreeMap<_, _> = head.iter().map(|p| (&p.name, p)).collect();
-    for name in bm.keys().chain(hm.keys()).cloned().collect::<BTreeSet<_>>() {
-        let id = format!("plan:{plan_kind}::{name}");
-        match (bm.get(name), hm.get(name)) {
-            (None, Some(p)) => {
-                if let Some(t) = touched.as_deref_mut() {
-                    t.insert(name.clone());
+    let tag = role_tag.map(|t| format!(" [{t}]")).unwrap_or_default();
+    for name in base
+        .keys()
+        .chain(head.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let id = format!("{node_kind}:{crate_name}::{entity_name}::{name}");
+        match (base.get(&name), head.get(&name)) {
+            (None, Some(q)) => out.entities.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id: id,
+                crate_name: crate_name.to_string(),
+                summary: format!(
+                    "fn {} {entity_name}::{name}({}) -> {}{tag}",
+                    q.vis.as_str(),
+                    format_params(&q.params),
+                    q.return_type
+                ),
+                details: vec![format!("body: {}", q.rule)],
+            }),
+            (Some(_), None) => out.entities.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: id,
+                crate_name: crate_name.to_string(),
+                summary: format!("fn {entity_name}::{name}{tag}"),
+                details: Vec::new(),
+            }),
+            (Some(bq), Some(hq)) if bq != hq => {
+                let mut details = Vec::new();
+                if bq.vis != hq.vis {
+                    details.push(format!(
+                        "visibility: {} -> {}",
+                        bq.vis.as_str(),
+                        hq.vis.as_str()
+                    ));
                 }
-                out.push(DiffItem {
-                    kind: ChangeKind::Added,
-                    node_id: id,
-                    crate_name: "plans".to_string(),
-                    summary: format!("{plan_kind} phase {name} after [{}]", p.after.join(", ")),
-                    details: Vec::new(),
-                });
-            }
-            (Some(_), None) => {
-                if let Some(t) = touched.as_deref_mut() {
-                    t.insert(name.clone());
+                if bq.params != hq.params {
+                    details.push(format!(
+                        "params: ({}) -> ({})",
+                        format_params(&bq.params),
+                        format_params(&hq.params)
+                    ));
                 }
-                out.push(DiffItem {
-                    kind: ChangeKind::Removed,
-                    node_id: id,
-                    crate_name: "plans".to_string(),
-                    summary: format!("{plan_kind} phase {name}"),
-                    details: Vec::new(),
-                });
-            }
-            (Some(bp), Some(hp)) if bp != hp => {
-                if let Some(t) = touched.as_deref_mut() {
-                    t.insert(name.clone());
+                if bq.return_type != hq.return_type {
+                    details.push(format!("return: {} -> {}", bq.return_type, hq.return_type));
                 }
-                out.push(DiffItem {
+                if bq.rule != hq.rule {
+                    details.push(format!("- body: {}", bq.rule));
+                    details.push(format!("+ body: {}", hq.rule));
+                }
+                out.entities.push(DiffItem {
                     kind: ChangeKind::Modified,
                     node_id: id,
-                    crate_name: "plans".to_string(),
-                    summary: format!("{plan_kind} phase {name}"),
-                    details: vec![format!(
-                        "after: [{}] -> [{}]",
-                        bp.after.join(", "),
-                        hp.after.join(", ")
-                    )],
+                    crate_name: crate_name.to_string(),
+                    summary: format!("fn {entity_name}::{name}{tag}"),
+                    details,
                 });
             }
             _ => {}
@@ -1448,7 +963,737 @@ fn diff_plan_list(
     }
 }
 
-fn format_variant_sig(v: &archetype_ir::EventVariantModel) -> String {
+fn diff_value_object(
+    crate_name: &str,
+    name: &str,
+    base: Option<&ValueObjectModel>,
+    head: Option<&ValueObjectModel>,
+    out: &mut DomainDiff,
+) {
+    let id = format!("value:{crate_name}::{name}");
+    match (base, head) {
+        (None, Some(v)) => out.values.push(DiffItem {
+            kind: ChangeKind::Added,
+            node_id: id,
+            crate_name: crate_name.to_string(),
+            summary: format!(
+                "value {name} ({} create, {} cmd, {} assert, {} fn)",
+                v.constructors.len(),
+                v.commands.len(),
+                v.assertions.len(),
+                v.functions.len()
+            ),
+            details: Vec::new(),
+        }),
+        (Some(_), None) => out.values.push(DiffItem {
+            kind: ChangeKind::Removed,
+            node_id: id,
+            crate_name: crate_name.to_string(),
+            summary: format!("value {name}"),
+            details: Vec::new(),
+        }),
+        (Some(bv), Some(hv)) if bv != hv => {
+            let mut details = Vec::new();
+            if bv.vis != hv.vis {
+                details.push(format!(
+                    "visibility: {} -> {}",
+                    bv.vis.as_str(),
+                    hv.vis.as_str()
+                ));
+            }
+            if bv.fields != hv.fields {
+                let bf: BTreeMap<_, _> = bv.fields.iter().map(|f| (&f.name, f)).collect();
+                let hf: BTreeMap<_, _> = hv.fields.iter().map(|f| (&f.name, f)).collect();
+                for fname in bf.keys().chain(hf.keys()).cloned().collect::<BTreeSet<_>>() {
+                    match (bf.get(fname), hf.get(fname)) {
+                        (None, Some(f)) => {
+                            details.push(format!("+ field {}", format_field_model(f)));
+                        }
+                        (Some(f), None) => {
+                            details.push(format!("- field {}", format_field_model(f)));
+                        }
+                        (Some(o), Some(n)) if o != n => {
+                            details.push(format!(
+                                "~ field {}: {} -> {}",
+                                n.name,
+                                format_field_model(o),
+                                format_field_model(n)
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if bv.variants != hv.variants {
+                diff_events("variant", &bv.variants, &hv.variants, &mut details);
+            }
+            if bv.ordering != hv.ordering {
+                match (&bv.ordering, &hv.ordering) {
+                    (None, Some(h)) => details.push(format!("+ ord: {h}")),
+                    (Some(b), None) => details.push(format!("- ord: {b}")),
+                    (Some(b), Some(h)) => {
+                        details.push(format!("- ord: {b}"));
+                        details.push(format!("+ ord: {h}"));
+                    }
+                    (None, None) => {}
+                }
+            }
+            if bv.used_by != hv.used_by {
+                for u in &bv.used_by {
+                    if !hv.used_by.contains(u) {
+                        details.push(format!("- used_by {u}"));
+                    }
+                }
+                for u in &hv.used_by {
+                    if !bv.used_by.contains(u) {
+                        details.push(format!("+ used_by {u}"));
+                    }
+                }
+            }
+            if !details.is_empty() {
+                out.values.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("value {name}"),
+                    details,
+                });
+            }
+
+            diff_value_methods(
+                crate_name,
+                name,
+                "vcreate",
+                Some("likely create"),
+                &bv.constructors,
+                &hv.constructors,
+                out,
+            );
+            diff_value_methods(
+                crate_name,
+                name,
+                "vcmd",
+                Some("likely cmd"),
+                &bv.commands,
+                &hv.commands,
+                out,
+            );
+            diff_value_methods(
+                crate_name,
+                name,
+                "vassert",
+                Some("likely assert"),
+                &bv.assertions,
+                &hv.assertions,
+                out,
+            );
+            diff_value_methods(
+                crate_name,
+                name,
+                "vfn",
+                Some("likely query"),
+                &bv.functions,
+                &hv.functions,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn diff_value_methods(
+    crate_name: &str,
+    value_name: &str,
+    node_kind: &str,
+    role_tag: Option<&str>,
+    base: &BTreeMap<String, ValueMethodModel>,
+    head: &BTreeMap<String, ValueMethodModel>,
+    out: &mut DomainDiff,
+) {
+    let resolved_tag = |ret: &str| -> String {
+        if node_kind == "vfn" && (ret.starts_with("Result<") || ret.contains("::Result<")) {
+            String::new()
+        } else {
+            role_tag.map(|t| format!(" [{t}]")).unwrap_or_default()
+        }
+    };
+    for name in base
+        .keys()
+        .chain(head.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let id = format!("{node_kind}:{crate_name}::{value_name}::{name}");
+        match (base.get(&name), head.get(&name)) {
+            (None, Some(m)) => {
+                let mut details = Vec::new();
+                for idem in &m.idempotent_if {
+                    details.push(format!("idempotent_if: {}", format_idem(idem)));
+                }
+                for g in &m.guards {
+                    details.push(format!("{} {}", guard_verb(g), format_guard(g)));
+                }
+                for ch in &m.mutated_fields {
+                    details.push(format!("mut {}", format_change(ch)));
+                }
+                if let Some(body) = &m.body {
+                    details.push(format!("body: {body}"));
+                }
+                let tag = resolved_tag(&m.return_type);
+                out.values.push(DiffItem {
+                    kind: ChangeKind::Added,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!(
+                        "fn {} {value_name}::{name}({}) -> {}{tag}",
+                        m.vis.as_str(),
+                        format_params(&m.params),
+                        m.return_type
+                    ),
+                    details,
+                });
+            }
+            (Some(bm), None) => {
+                let tag = resolved_tag(&bm.return_type);
+                out.values.push(DiffItem {
+                    kind: ChangeKind::Removed,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("fn {value_name}::{name}{tag}"),
+                    details: Vec::new(),
+                });
+            }
+            (Some(bm), Some(hm)) if bm != hm => {
+                let mut details = Vec::new();
+                if bm.vis != hm.vis {
+                    details.push(format!(
+                        "visibility: {} -> {}",
+                        bm.vis.as_str(),
+                        hm.vis.as_str()
+                    ));
+                }
+                if bm.params != hm.params {
+                    details.push(format!(
+                        "params: ({}) -> ({})",
+                        format_params(&bm.params),
+                        format_params(&hm.params)
+                    ));
+                }
+                if bm.return_type != hm.return_type {
+                    details.push(format!("return: {} -> {}", bm.return_type, hm.return_type));
+                }
+                if bm.idempotent_if != hm.idempotent_if {
+                    for old in &bm.idempotent_if {
+                        if !hm.idempotent_if.contains(old) {
+                            details.push(format!("- idempotent_if: {}", format_idem(old)));
+                        }
+                    }
+                    for new in &hm.idempotent_if {
+                        if !bm.idempotent_if.contains(new) {
+                            details.push(format!("+ idempotent_if: {}", format_idem(new)));
+                        }
+                    }
+                }
+                if bm.guards != hm.guards {
+                    for g in &bm.guards {
+                        if !hm.guards.contains(g) {
+                            details.push(format!("- {} {}", guard_verb(g), format_guard(g)));
+                        }
+                    }
+                    for g in &hm.guards {
+                        if !bm.guards.contains(g) {
+                            details.push(format!("+ {} {}", guard_verb(g), format_guard(g)));
+                        }
+                    }
+                }
+                if bm.mutated_fields != hm.mutated_fields {
+                    for ch in &bm.mutated_fields {
+                        if !hm.mutated_fields.contains(ch) {
+                            details.push(format!("- mut {}", format_change(ch)));
+                        }
+                    }
+                    for ch in &hm.mutated_fields {
+                        if !bm.mutated_fields.contains(ch) {
+                            details.push(format!("+ mut {}", format_change(ch)));
+                        }
+                    }
+                }
+                if bm.body != hm.body {
+                    if let Some(b) = &bm.body {
+                        details.push(format!("- body: {b}"));
+                    }
+                    if let Some(h) = &hm.body {
+                        details.push(format!("+ body: {h}"));
+                    }
+                }
+                if !details.is_empty() {
+                    let tag = resolved_tag(&hm.return_type);
+                    out.values.push(DiffItem {
+                        kind: ChangeKind::Modified,
+                        node_id: id,
+                        crate_name: crate_name.to_string(),
+                        summary: format!("fn {value_name}::{name}{tag}"),
+                        details,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_sql_query(q: &RepoSqlQuery) -> String {
+    if q.args.is_empty() {
+        q.sql.clone()
+    } else {
+        let binds: Vec<String> = q
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("${}={a}", i + 1))
+            .collect();
+        format!("{} [{}]", q.sql, binds.join(", "))
+    }
+}
+
+fn diff_repo_custom_fns(
+    crate_name: &str,
+    entity_name: &str,
+    base: &BTreeMap<String, RepoCustomFnModel>,
+    head: &BTreeMap<String, RepoCustomFnModel>,
+    out: &mut DomainDiff,
+) {
+    for fname in base
+        .keys()
+        .chain(head.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let id = format!("repo_fn:{crate_name}::{entity_name}::{fname}");
+        match (base.get(&fname), head.get(&fname)) {
+            (None, Some(f)) => {
+                let mut details = Vec::new();
+                for q in &f.sql_queries {
+                    details.push(format!("sql: {}", format_sql_query(q)));
+                }
+                if let Some(b) = &f.body {
+                    details.push(format!("body: {b}"));
+                }
+                out.entities.push(DiffItem {
+                    kind: ChangeKind::Added,
+                    node_id: id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!(
+                        "repo fn {} {entity_name}::{fname}({}) -> {}",
+                        f.vis.as_str(),
+                        format_params(&f.params),
+                        f.return_type
+                    ),
+                    details,
+                });
+            }
+            (Some(_), None) => out.entities.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: id,
+                crate_name: crate_name.to_string(),
+                summary: format!("repo fn {entity_name}::{fname}"),
+                details: Vec::new(),
+            }),
+            (Some(bf), Some(hf)) if bf != hf => {
+                let mut details = Vec::new();
+                if bf.vis != hf.vis {
+                    details.push(format!(
+                        "visibility: {} -> {}",
+                        bf.vis.as_str(),
+                        hf.vis.as_str()
+                    ));
+                }
+                if bf.params != hf.params {
+                    details.push(format!(
+                        "params: ({}) -> ({})",
+                        format_params(&bf.params),
+                        format_params(&hf.params)
+                    ));
+                }
+                if bf.return_type != hf.return_type {
+                    details.push(format!("return: {} -> {}", bf.return_type, hf.return_type));
+                }
+                if bf.sql_queries != hf.sql_queries {
+                    for q in &bf.sql_queries {
+                        if !hf.sql_queries.contains(q) {
+                            details.push(format!("- sql: {}", format_sql_query(q)));
+                        }
+                    }
+                    for q in &hf.sql_queries {
+                        if !bf.sql_queries.contains(q) {
+                            details.push(format!("+ sql: {}", format_sql_query(q)));
+                        }
+                    }
+                }
+                if bf.body != hf.body {
+                    if let Some(b) = &bf.body {
+                        details.push(format!("- body: {b}"));
+                    }
+                    if let Some(h) = &hf.body {
+                        details.push(format!("+ body: {h}"));
+                    }
+                }
+                if !details.is_empty() {
+                    out.entities.push(DiffItem {
+                        kind: ChangeKind::Modified,
+                        node_id: id,
+                        crate_name: crate_name.to_string(),
+                        summary: format!("repo fn {entity_name}::{fname}"),
+                        details,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_sql_index(idx: &SqlIndexModel) -> String {
+    let prefix = if idx.unique { "unique index" } else { "index" };
+    let mut s = format!("{prefix} {} ({})", idx.name, idx.columns);
+    if let Some(inc) = &idx.include {
+        s.push_str(&format!(" INCLUDE ({inc})"));
+    }
+    if let Some(wh) = &idx.where_clause {
+        s.push_str(&format!(" WHERE {wh}"));
+    }
+    s
+}
+
+fn diff_migrations(base: &MigrationSchema, head: &MigrationSchema, out: &mut DomainDiff) {
+    // 1. Tables (columns, constraints, indexes, partitioning)
+    for tname in base
+        .tables
+        .keys()
+        .chain(head.tables.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let id = format!("table::{tname}");
+        match (base.tables.get(&tname), head.tables.get(&tname)) {
+            (None, Some(t)) => {
+                let mut details = Vec::new();
+                for c in &t.columns {
+                    details.push(format!("col {}: {}", c.name, c.definition));
+                }
+                for con in &t.constraints {
+                    details.push(format!("constraint {con}"));
+                }
+                if let Some(pb) = &t.partition_by {
+                    details.push(format!("partition_by: {pb}"));
+                }
+                for idx in &t.indexes {
+                    details.push(format_sql_index(idx));
+                }
+                out.migrations.push(DiffItem {
+                    kind: ChangeKind::Added,
+                    node_id: id,
+                    crate_name: t.crate_name.clone(),
+                    summary: format!("table {tname}"),
+                    details,
+                });
+            }
+            (Some(t), None) => out.migrations.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: id,
+                crate_name: t.crate_name.clone(),
+                summary: format!("table {tname}"),
+                details: Vec::new(),
+            }),
+            (Some(bt), Some(ht)) if bt != ht => {
+                let details = diff_sql_table(bt, ht);
+                if !details.is_empty() {
+                    out.migrations.push(DiffItem {
+                        kind: ChangeKind::Modified,
+                        node_id: id,
+                        crate_name: ht.crate_name.clone(),
+                        summary: format!("table {tname}"),
+                        details,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. SQL Enums
+    for ename in base
+        .enums
+        .keys()
+        .chain(head.enums.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let id = format!("sql_enum::{ename}");
+        match (base.enums.get(&ename), head.enums.get(&ename)) {
+            (None, Some(e)) => out.migrations.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id: id,
+                crate_name: e.crate_name.clone(),
+                summary: format!("enum {ename} ({})", e.variants.join(", ")),
+                details: Vec::new(),
+            }),
+            (Some(e), None) => out.migrations.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: id,
+                crate_name: e.crate_name.clone(),
+                summary: format!("enum {ename}"),
+                details: Vec::new(),
+            }),
+            (Some(be), Some(he)) if be.variants != he.variants => {
+                let mut details = Vec::new();
+                for v in &be.variants {
+                    if !he.variants.contains(v) {
+                        details.push(format!("- variant {v}"));
+                    }
+                }
+                for v in &he.variants {
+                    if !be.variants.contains(v) {
+                        details.push(format!("+ variant {v}"));
+                    }
+                }
+                if !details.is_empty() {
+                    out.migrations.push(DiffItem {
+                        kind: ChangeKind::Modified,
+                        node_id: id,
+                        crate_name: he.crate_name.clone(),
+                        summary: format!("enum {ename}"),
+                        details,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Sequences, triggers, functions, views
+    for key in base
+        .objects
+        .keys()
+        .chain(head.objects.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        match (base.objects.get(&key), head.objects.get(&key)) {
+            (None, Some(o)) => out.migrations.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id: format!("sql_obj:{}::{}", o.kind, o.name),
+                crate_name: o.crate_name.clone(),
+                summary: format!("{} {}", o.kind, o.name),
+                details: vec![o.definition.clone()],
+            }),
+            (Some(o), None) => out.migrations.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: format!("sql_obj:{}::{}", o.kind, o.name),
+                crate_name: o.crate_name.clone(),
+                summary: format!("{} {}", o.kind, o.name),
+                details: Vec::new(),
+            }),
+            (Some(bo), Some(ho)) if bo.definition != ho.definition => {
+                out.migrations.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: format!("sql_obj:{}::{}", ho.kind, ho.name),
+                    crate_name: ho.crate_name.clone(),
+                    summary: format!("{} {}", ho.kind, ho.name),
+                    details: vec![
+                        format!("- {}", bo.definition),
+                        format!("+ {}", ho.definition),
+                    ],
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn diff_sql_table(bt: &SqlTableModel, ht: &SqlTableModel) -> Vec<String> {
+    let mut details = Vec::new();
+    let bc: BTreeMap<_, _> = bt.columns.iter().map(|c| (&c.name, &c.definition)).collect();
+    let hc: BTreeMap<_, _> = ht.columns.iter().map(|c| (&c.name, &c.definition)).collect();
+    for cname in bc.keys().chain(hc.keys()).cloned().collect::<BTreeSet<_>>() {
+        match (bc.get(cname), hc.get(cname)) {
+            (None, Some(def)) => details.push(format!("+ col {cname}: {def}")),
+            (Some(def), None) => details.push(format!("- col {cname}: {def}")),
+            (Some(bd), Some(hd)) if bd != hd => {
+                details.push(format!("~ col {cname}: {bd} -> {hd}"));
+            }
+            _ => {}
+        }
+    }
+    for c in &bt.constraints {
+        if !ht.constraints.contains(c) {
+            details.push(format!("- constraint {c}"));
+        }
+    }
+    for c in &ht.constraints {
+        if !bt.constraints.contains(c) {
+            details.push(format!("+ constraint {c}"));
+        }
+    }
+    if bt.partition_by != ht.partition_by {
+        details.push(format!(
+            "partition_by: {} -> {}",
+            bt.partition_by.as_deref().unwrap_or("none"),
+            ht.partition_by.as_deref().unwrap_or("none")
+        ));
+    }
+    for idx in &bt.indexes {
+        if !ht.indexes.contains(idx) {
+            details.push(format!("- {}", format_sql_index(idx)));
+        }
+    }
+    for idx in &ht.indexes {
+        if !bt.indexes.contains(idx) {
+            details.push(format!("+ {}", format_sql_index(idx)));
+        }
+    }
+    details
+}
+
+fn format_params(params: &[archetype_ir::ParamModel]) -> String {
+    params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_field_model(f: &archetype_ir::FieldModel) -> String {
+    let mut flags = Vec::new();
+    if f.is_optional {
+        flags.push("optional");
+    }
+    if f.is_default {
+        flags.push("default");
+    }
+    let fstr = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join(", "))
+    };
+    format!("{} {}: {}{fstr}", f.vis.as_str(), f.name, f.ty)
+}
+
+fn format_creation_field(f: &archetype_ir::CreationFieldModel) -> String {
+    let mut flags = Vec::new();
+    if f.is_start_fn {
+        flags.push("start_fn");
+    }
+    if f.is_optional {
+        flags.push("optional");
+    }
+    if f.has_default {
+        flags.push("default");
+    }
+    let fstr = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join(", "))
+    };
+    format!("{}: {}{fstr}", f.name, f.ty)
+}
+
+fn format_repo_col(c: &archetype_ir::RepoColumnModel) -> String {
+    let mut cf = Vec::new();
+    if let Some(sc) = &c.scope {
+        cf.push(format!("scope:{sc}"));
+    }
+    if c.find_by {
+        cf.push("find_by".to_string());
+    }
+    if c.list_by {
+        cf.push("list_by".to_string());
+    }
+    if c.list_for {
+        cf.push("list_for".to_string());
+    }
+    if c.immutable {
+        cf.push("immutable".to_string());
+    }
+    if c.nullable {
+        cf.push("nullable".to_string());
+    }
+    if c.parent {
+        cf.push("parent".to_string());
+    }
+    if let Some(v) = &c.virtual_expr {
+        cf.push(format!("virtual={v}"));
+    }
+    let ty = c.ty.as_deref().unwrap_or("?");
+    let cflags = if cf.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", cf.join(", "))
+    };
+    format!("{}: {}{cflags}", c.name, ty)
+}
+
+fn format_guard(g: &GuardRule) -> String {
+    match &g.via_helper {
+        Some(h) => format!("{} when {} (via {h})", g.rejection, g.condition),
+        None => format!("{} when {}", g.rejection, g.condition),
+    }
+}
+
+fn format_idem(rule: &IdempotencyRule) -> String {
+    let mut s = rule.already_applied.clone();
+    if let Some(r) = &rule.resets_on {
+        s.push_str(&format!(" resets_on: {r}"));
+    }
+    if let Some(snap) = &rule.snapshot {
+        s.push_str(&format!(" snapshot: {snap}"));
+    }
+    s
+}
+
+fn format_emitted(ev: &EmittedEvent) -> String {
+    let mut s = ev.variant.clone();
+    if !ev.fields.is_empty() {
+        let fs: Vec<String> = ev
+            .fields
+            .iter()
+            .map(|f| {
+                if f.name.starts_with('_') {
+                    f.value.clone()
+                } else if f.name == f.value {
+                    f.name.clone()
+                } else {
+                    format!("{} = {}", f.name, f.value)
+                }
+            })
+            .collect();
+        if ev.fields.iter().all(|f| f.name.starts_with('_')) {
+            s.push_str(&format!("({})", fs.join(", ")));
+        } else {
+            s.push_str(&format!(" {{ {} }}", fs.join(", ")));
+        }
+    }
+    if let Some(c) = &ev.condition {
+        s.push_str(&format!(" when {c}"));
+    }
+    s
+}
+
+fn format_change(ch: &FieldChange) -> String {
+    if matches!(ch.op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+        format!("{} {} {}", ch.field, ch.op, ch.value)
+    } else if ch.value.is_empty() {
+        format!("{}.{}()", ch.field, ch.op)
+    } else {
+        format!("{}.{}({})", ch.field, ch.op, ch.value)
+    }
+}
+
+fn format_changes(chs: &[FieldChange]) -> String {
+    chs.iter().map(format_change).collect::<Vec<_>>().join(", ")
+}
+
+fn format_variant_sig(v: &EventVariantModel) -> String {
     if v.fields.is_empty() {
         return v.name.clone();
     }
@@ -1471,9 +1716,10 @@ fn format_variant_sig(v: &archetype_ir::EventVariantModel) -> String {
 }
 
 fn format_variant_field_diff(
+    kind: &str,
     vn: &str,
-    bv: &archetype_ir::EventVariantModel,
-    hv: &archetype_ir::EventVariantModel,
+    bv: &EventVariantModel,
+    hv: &EventVariantModel,
 ) -> String {
     let bf: BTreeMap<&str, &str> = bv
         .fields
@@ -1495,8 +1741,8 @@ fn format_variant_field_diff(
         }
     }
     if parts.is_empty() {
-        format!("~ variant {vn} payload changed")
+        format!("~ {kind} {vn} payload changed")
     } else {
-        format!("~ variant {vn}: {}", parts.join(", "))
+        format!("~ {kind} {vn}: {}", parts.join(", "))
     }
 }

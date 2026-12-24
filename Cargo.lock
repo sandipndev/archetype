@@ -106,6 +106,10 @@ dependencies = [
  "archetype-hooks",
  "archetype-ir",
  "archetype-loader",
+ "proc-macro2",
+ "quote",
+ "rayon",
+ "syn 2.0.119",
 ]
 
 [[package]]

@@ -115,23 +115,34 @@ impl LoadedRepo {
 
         let dir_keys: Vec<String> = crates_by_dir.keys().cloned().collect();
 
-        let mut files: Vec<LoadedFile> = raw_files
-            .into_iter()
-            .filter(|(path, _)| {
-                path.ends_with(".rs") && !is_excluded_rs(path, &config.exclude_prefixes)
-            })
-            .filter_map(|(path, source)| {
-                let cdir = find_owning_crate_dir(&path, &dir_keys)?;
-                let cinfo = crates_by_dir.get(&cdir)?;
-                Some(LoadedFile {
+        let mut files: Vec<LoadedFile> = Vec::new();
+        for (path, source) in raw_files {
+            if path.ends_with(".rs") && !is_excluded_rs(&path, &config.exclude_prefixes) {
+                if let Some(cdir) = find_owning_crate_dir(&path, &dir_keys)
+                    && let Some(cinfo) = crates_by_dir.get(&cdir)
+                {
+                    files.push(LoadedFile {
+                        rel_path: path,
+                        crate_name: cinfo.name.clone(),
+                        crate_dir: cinfo.rel_dir.clone(),
+                        layer: cinfo.layer,
+                        source,
+                    });
+                }
+            } else if is_migration_sql(&path, &config.exclude_prefixes) {
+                let (crate_name, crate_dir, layer) = find_owning_crate_dir(&path, &dir_keys)
+                    .and_then(|cdir| crates_by_dir.get(&cdir))
+                    .map(|c| (c.name.clone(), c.rel_dir.clone(), c.layer))
+                    .unwrap_or_else(|| ("migrations".to_string(), String::new(), Layer::App));
+                files.push(LoadedFile {
                     rel_path: path,
-                    crate_name: cinfo.name.clone(),
-                    crate_dir: cinfo.rel_dir.clone(),
-                    layer: cinfo.layer,
+                    crate_name,
+                    crate_dir,
+                    layer,
                     source,
-                })
-            })
-            .collect();
+                });
+            }
+        }
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
         let mut crates = BTreeMap::new();
@@ -148,61 +159,24 @@ impl LoadedRepo {
         })
     }
 
-    pub fn active_hooks(&self) -> BTreeSet<String> {
-        let mut deps = BTreeSet::new();
-        for c in self.crates.values() {
-            deps.insert(c.name.clone());
-            for d in &c.deps {
-                deps.insert(d.clone());
-            }
-        }
-        let mut hooks = BTreeSet::new();
-        hooks.insert("visibility".to_string());
-        hooks.insert("creusot".to_string());
-        if deps.contains("es-entity") {
-            hooks.insert("es-entity".to_string());
-        }
-        if deps.contains("cala-ledger")
-            || deps.contains("core-holding")
-            || deps.contains("cala-units")
-        {
-            hooks.insert("cala".to_string());
-        }
-        if deps.contains("obix") {
-            hooks.insert("obix".to_string());
-        }
-        if deps.contains("job") {
-            hooks.insert("job".to_string());
-        }
-        if deps.contains("effects") {
-            hooks.insert("effects".to_string());
-        }
-        if deps.contains("errlanes") {
-            hooks.insert("errlanes".to_string());
-        }
-        if deps.contains("use-case")
-            || deps.contains("io-permit")
-            || deps.contains("permission-sets-macro")
-        {
-            hooks.insert("use-case".to_string());
-        }
-        if deps.contains("async-graphql") || deps.contains("graphql-guards") {
-            hooks.insert("graphql".to_string());
-        }
-        if deps.contains("core-decision-policy") {
-            hooks.insert("decision-policy".to_string());
-        }
-        if deps.contains("text-policy")
-            || deps.contains("money-policy")
-            || deps.contains("domain-config")
-        {
-            hooks.insert("value-invariants".to_string());
-        }
-        if deps.contains("core-eod") || deps.contains("lana-app") {
-            hooks.insert("plans".to_string());
-        }
-        hooks
+    pub fn has_es_entity(&self) -> bool {
+        self.crates
+            .values()
+            .any(|c| c.name == "es-entity" || c.deps.contains("es-entity"))
     }
+}
+
+fn is_migration_sql(path: &str, extra: &[String]) -> bool {
+    if !path.ends_with(".sql") {
+        return false;
+    }
+    if !(path.contains("/migrations/") || path.starts_with("migrations/")) {
+        return false;
+    }
+    if is_excluded_dir(path, extra) {
+        return false;
+    }
+    true
 }
 
 fn is_excluded_dir(dir: &str, extra: &[String]) -> bool {
@@ -393,7 +367,14 @@ fn read_worktree(repo_root: &Path) -> Result<BTreeMap<String, String>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy();
+        let is_sql_migration = name.ends_with(".sql")
+            && entry
+                .path()
+                .to_string_lossy()
+                .replace('\\', "/")
+                .contains("/migrations/");
         if name.ends_with(".rs")
+            || is_sql_migration
             || name == "Cargo.toml"
             || name == "Cargo.lock"
             || name == "archetype.toml"
@@ -466,6 +447,8 @@ fn read_git_ref(repo_root: &Path, git_ref: &str) -> Result<BTreeMap<String, Stri
             continue;
         };
         let keep = path.ends_with(".rs")
+            || (path.ends_with(".sql")
+                && (path.contains("/migrations/") || path.starts_with("migrations/")))
             || path == "Cargo.toml"
             || path.ends_with("/Cargo.toml")
             || path == "Cargo.lock"

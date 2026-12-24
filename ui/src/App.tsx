@@ -125,15 +125,12 @@ interface ComputedBlock {
 }
 
 const CATEGORY_ORDER = [
-  "deps",
-  "call_paths",
-  "configs",
   "entities",
-  "ledger",
-  "effects",
-  "rejections",
-  "use_cases",
-  "internal",
+  "domain",
+  "app",
+  "ingress",
+  "lib",
+  "adapter",
 ];
 
 function changeSymbol(change: string): { sym: string; bg: string; fg: string } {

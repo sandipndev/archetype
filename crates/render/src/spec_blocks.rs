@@ -1,11 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use archetype_ir::{
-    CrateModel, DiffSourceMap, DomainAtlas, DomainConfigModel, DomainDiff, EffectModel,
-    EntityMethodModel, EntityModel, EventEnumModel, LedgerTemplateModel, PublicEventModule,
-    PublisherModel, RejectionModel, SourceLoc, SourceMap, TriggerModel,
+    DiffSourceMap, DomainAtlas, EntityMethodModel, EntityModel, SourceLoc, SourceMap,
+    SqlTableModel, ValueMethodModel, ValueObjectModel,
 };
 use serde::Serialize;
+
+use crate::{
+    format_emitted_event, format_field_changes, format_idem_rule, guard_verb, returns_unit_result,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SpecDiffBlock {
@@ -23,7 +26,6 @@ pub struct SpecDiffBlock {
 pub fn build_diff_spec_blocks(
     base: &DomainAtlas,
     head: &DomainAtlas,
-    diff: &DomainDiff,
     dmap: &DiffSourceMap,
 ) -> Vec<SpecDiffBlock> {
     let mut blocks = Vec::new();
@@ -34,150 +36,21 @@ pub fn build_diff_spec_blocks(
             .unwrap_or((None, None))
     };
 
-    // 1. Workspace crate dependencies
-    if !diff.crate_deps.is_empty() {
-        let mut by_crate: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
-        let ws: BTreeSet<&String> = base.crates.keys().chain(head.crates.keys()).collect();
-        for d in &diff.crate_deps {
-            let entry = by_crate.entry(d.from_crate.clone()).or_insert_with(|| {
-                let b = base
-                    .crates
-                    .get(&d.from_crate)
-                    .map(|c| c.deps.iter().filter(|x| ws.contains(x)).cloned().collect())
-                    .unwrap_or_default();
-                let h = head
-                    .crates
-                    .get(&d.from_crate)
-                    .map(|c| c.deps.iter().filter(|x| ws.contains(x)).cloned().collect())
-                    .unwrap_or_default();
-                (b, h)
-            });
-            let _ = entry;
-        }
-        let mut before = String::new();
-        let mut after = String::new();
-        for (cname, (bdeps, hdeps)) in &by_crate {
-            before.push_str(&format!("crate {cname} deps:\n"));
-            for d in bdeps {
-                before.push_str(&format!("  -> {d}\n"));
-            }
-            after.push_str(&format!("crate {cname} deps:\n"));
-            for d in hdeps {
-                after.push_str(&format!("  -> {d}\n"));
-            }
-        }
-        blocks.push(SpecDiffBlock {
-            id: "crate_deps".to_string(),
-            category: "deps".to_string(),
-            crate_name: "workspace".to_string(),
-            title: format!("workspace dependencies ({} crates)", by_crate.len()),
-            change: "modified".to_string(),
-            before: before.trim_end().to_string(),
-            after: after.trim_end().to_string(),
-            base_loc: None,
-            head_loc: None,
-        });
-    }
-
-    // 2. Rerouted call paths (exact outgoing edges before vs after, grouped per crate)
-    if !diff.reroutes.is_empty() {
-        let mut by_crate: BTreeMap<&str, Vec<&archetype_ir::CallPathReroute>> = BTreeMap::new();
-        for r in &diff.reroutes {
-            by_crate.entry(&r.crate_name).or_default().push(r);
-        }
-        for (cname, items) in by_crate {
-            let mut before = String::new();
-            let mut after = String::new();
-            let first_id = items[0].node_id.clone();
-            for r in items {
-                before.push_str(&format!("fn {}:\n", r.display));
-                after.push_str(&format!("fn {}:\n", r.display));
-                for rem in &r.removed_edges {
-                    before.push_str(&format!("  {rem}\n"));
-                }
-                for add in &r.added_edges {
-                    after.push_str(&format!("  {add}\n"));
-                }
-                before.push('\n');
-                after.push('\n');
-            }
-            let (base_loc, head_loc) = loc_of(&first_id);
-            blocks.push(SpecDiffBlock {
-                id: format!("reroutes:{cname}"),
-                category: "call_paths".to_string(),
-                crate_name: cname.to_string(),
-                title: format!("{cname} :: call_paths"),
-                change: "modified".to_string(),
-                before: before.trim_end().to_string(),
-                after: after.trim_end().to_string(),
-                base_loc,
-                head_loc,
-            });
-        }
-    }
-
-    // 3. Per-crate domain objects (Configs, Entities + Events, Ledger, Effects/Triggers, Rejections, Services)
     let all_crates: BTreeSet<&String> = base.crates.keys().chain(head.crates.keys()).collect();
     for cname in all_crates {
-        let bcm = base.crates.get(cname);
-        let hcm = head.crates.get(cname);
-
-        // 3a. Stored configs
-        let b_cfgs = bcm.map(|c| &c.configs);
-        let h_cfgs = hcm.map(|c| &c.configs);
-        let cfg_keys: BTreeSet<&String> = b_cfgs
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .chain(h_cfgs.into_iter().flat_map(|m| m.keys()))
-            .collect();
-        for key in cfg_keys {
-            let bc = b_cfgs.and_then(|m| m.get(key));
-            let hc = h_cfgs.and_then(|m| m.get(key));
-            if bc == hc {
-                continue;
-            }
-            let id = format!("config:{cname}::{key}");
-            let (base_loc, head_loc) = loc_of(&id);
-            let change = match (bc, hc) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                _ => "modified",
-            };
-            blocks.push(SpecDiffBlock {
-                id,
-                category: "configs".to_string(),
-                crate_name: cname.clone(),
-                title: format!("config \"{key}\""),
-                change: change.to_string(),
-                before: bc.map(format_config_spec).unwrap_or_default(),
-                after: hc.map(format_config_spec).unwrap_or_default(),
-                base_loc,
-                head_loc,
-            });
-        }
-
-        // 3b. Entities (with companion event enum if present!)
-        let b_ents = bcm.map(|c| &c.entities);
-        let h_ents = hcm.map(|c| &c.entities);
+        let b_ents = base.crates.get(cname).map(|c| &c.entities);
+        let h_ents = head.crates.get(cname).map(|c| &c.entities);
         let ent_names: BTreeSet<&String> = b_ents
             .into_iter()
             .flat_map(|m| m.keys())
             .chain(h_ents.into_iter().flat_map(|m| m.keys()))
             .collect();
-        let mut rendered_events: BTreeSet<String> = BTreeSet::new();
+
         for ename in ent_names {
             let be = b_ents.and_then(|m| m.get(ename));
             let he = h_ents.and_then(|m| m.get(ename));
-            let ev_name = he
-                .and_then(|e| e.event_enum.as_ref())
-                .or_else(|| be.and_then(|e| e.event_enum.as_ref()));
-            let bev = ev_name.and_then(|n| bcm.and_then(|c| c.events.get(n)));
-            let hev = ev_name.and_then(|n| hcm.and_then(|c| c.events.get(n)));
-            if be == he && bev == hev {
+            if be == he {
                 continue;
-            }
-            if let Some(en) = ev_name {
-                rendered_events.insert(en.clone());
             }
             let id = format!("entity:{cname}::{ename}");
             let (base_loc, head_loc) = loc_of(&id);
@@ -186,342 +59,88 @@ pub fn build_diff_spec_blocks(
                 (Some(_), None) => "removed",
                 _ => "modified",
             };
-            let mut b_txt = be.map(format_entity_spec).unwrap_or_default();
-            if let Some(ev) = bev {
-                if !b_txt.is_empty() {
-                    b_txt.push_str("\n\n");
-                }
-                b_txt.push_str(&format_event_enum_spec(ev));
-            }
-            let mut h_txt = he.map(format_entity_spec).unwrap_or_default();
-            if let Some(ev) = hev {
-                if !h_txt.is_empty() {
-                    h_txt.push_str("\n\n");
-                }
-                h_txt.push_str(&format_event_enum_spec(ev));
-            }
             blocks.push(SpecDiffBlock {
                 id,
                 category: "entities".to_string(),
                 crate_name: cname.clone(),
                 title: format!("entity {ename}"),
                 change: change.to_string(),
-                before: b_txt,
-                after: h_txt,
+                before: be.map(format_entity_spec).unwrap_or_default(),
+                after: he.map(format_entity_spec).unwrap_or_default(),
                 base_loc,
                 head_loc,
             });
         }
 
-        // Standalone changed event enums (not attached to an entity above)
-        let b_evs = bcm.map(|c| &c.events);
-        let h_evs = hcm.map(|c| &c.events);
-        let ev_names: BTreeSet<&String> = b_evs
+        let b_vals = base.crates.get(cname).map(|c| &c.values);
+        let h_vals = head.crates.get(cname).map(|c| &c.values);
+        let val_names: BTreeSet<&String> = b_vals
             .into_iter()
             .flat_map(|m| m.keys())
-            .chain(h_evs.into_iter().flat_map(|m| m.keys()))
+            .chain(h_vals.into_iter().flat_map(|m| m.keys()))
             .collect();
-        for evn in ev_names {
-            if rendered_events.contains(evn) {
+
+        for vname in val_names {
+            let bv = b_vals.and_then(|m| m.get(vname));
+            let hv = h_vals.and_then(|m| m.get(vname));
+            if bv == hv {
                 continue;
             }
-            let bev = b_evs.and_then(|m| m.get(evn));
-            let hev = h_evs.and_then(|m| m.get(evn));
-            if bev == hev {
-                continue;
-            }
-            let id = format!("event_enum:{cname}::{evn}");
+            let id = format!("value:{cname}::{vname}");
             let (base_loc, head_loc) = loc_of(&id);
-            let change = match (bev, hev) {
+            let change = match (bv, hv) {
                 (None, Some(_)) => "added",
                 (Some(_), None) => "removed",
                 _ => "modified",
             };
             blocks.push(SpecDiffBlock {
                 id,
-                category: "entities".to_string(),
+                category: "values".to_string(),
                 crate_name: cname.clone(),
-                title: format!("events {evn}"),
+                title: format!("value {vname}"),
                 change: change.to_string(),
-                before: bev.map(format_event_enum_spec).unwrap_or_default(),
-                after: hev.map(format_event_enum_spec).unwrap_or_default(),
-                base_loc,
-                head_loc,
-            });
-        }
-
-        // 3c. Ledger templates & purposes
-        let b_lt = bcm.map(|c| &c.ledger_templates);
-        let h_lt = hcm.map(|c| &c.ledger_templates);
-        let lt_codes: BTreeSet<&String> = b_lt
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .chain(h_lt.into_iter().flat_map(|m| m.keys()))
-            .collect();
-        for code in lt_codes {
-            let bl = b_lt.and_then(|m| m.get(code));
-            let hl = h_lt.and_then(|m| m.get(code));
-            if bl == hl {
-                continue;
-            }
-            let id = format!("ledger_template:{cname}::{code}");
-            let (base_loc, head_loc) = loc_of(&id);
-            let change = match (bl, hl) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                _ => "modified",
-            };
-            blocks.push(SpecDiffBlock {
-                id,
-                category: "ledger".to_string(),
-                crate_name: cname.clone(),
-                title: format!("ledger_template {code}"),
-                change: change.to_string(),
-                before: bl.map(format_ledger_template_spec).unwrap_or_default(),
-                after: hl.map(format_ledger_template_spec).unwrap_or_default(),
-                base_loc,
-                head_loc,
-            });
-        }
-
-        // 3d. Effects & Triggers
-        let b_effs = bcm.map(|c| &c.effects);
-        let h_effs = hcm.map(|c| &c.effects);
-        let eff_names: BTreeSet<&String> = b_effs
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .chain(h_effs.into_iter().flat_map(|m| m.keys()))
-            .collect();
-        for sname in eff_names {
-            let be = b_effs.and_then(|m| m.get(sname));
-            let he = h_effs.and_then(|m| m.get(sname));
-            if be == he {
-                continue;
-            }
-            let id = format!("effect:{cname}::{sname}");
-            let (base_loc, head_loc) = loc_of(&id);
-            let change = match (be, he) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                _ => "modified",
-            };
-            let title = he
-                .or(be)
-                .map(|e| format!("effect \"{}\" ({sname})", e.name))
-                .unwrap_or_else(|| format!("effect {sname}"));
-            blocks.push(SpecDiffBlock {
-                id,
-                category: "effects".to_string(),
-                crate_name: cname.clone(),
-                title,
-                change: change.to_string(),
-                before: be.map(format_effect_spec).unwrap_or_default(),
-                after: he.map(format_effect_spec).unwrap_or_default(),
-                base_loc,
-                head_loc,
-            });
-        }
-
-        let b_trigs = bcm.map(|c| &c.triggers);
-        let h_trigs = hcm.map(|c| &c.triggers);
-        let trig_names: BTreeSet<&String> = b_trigs
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .chain(h_trigs.into_iter().flat_map(|m| m.keys()))
-            .collect();
-        for tname in trig_names {
-            let bt = b_trigs.and_then(|m| m.get(tname));
-            let ht = h_trigs.and_then(|m| m.get(tname));
-            if bt == ht {
-                continue;
-            }
-            let id = format!("trigger:{cname}::{tname}");
-            let (base_loc, head_loc) = loc_of(&id);
-            let change = match (bt, ht) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                _ => "modified",
-            };
-            let title = ht
-                .or(bt)
-                .map(|t| format!("trigger \"{}\" ({tname})", t.subscriber))
-                .unwrap_or_else(|| format!("trigger {tname}"));
-            blocks.push(SpecDiffBlock {
-                id,
-                category: "effects".to_string(),
-                crate_name: cname.clone(),
-                title,
-                change: change.to_string(),
-                before: bt.map(format_trigger_spec).unwrap_or_default(),
-                after: ht.map(format_trigger_spec).unwrap_or_default(),
-                base_loc,
-                head_loc,
-            });
-        }
-
-        // Publishers
-        let b_pubs = bcm.map(|c| &c.publishers);
-        let h_pubs = hcm.map(|c| &c.publishers);
-        let pub_names: BTreeSet<&String> = b_pubs
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .chain(h_pubs.into_iter().flat_map(|m| m.keys()))
-            .collect();
-        for pname in pub_names {
-            let bp = b_pubs.and_then(|m| m.get(pname));
-            let hp = h_pubs.and_then(|m| m.get(pname));
-            if bp == hp {
-                continue;
-            }
-            let id = format!("publisher:{cname}::{pname}");
-            let (base_loc, head_loc) = loc_of(&id);
-            let change = match (bp, hp) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                _ => "modified",
-            };
-            blocks.push(SpecDiffBlock {
-                id,
-                category: "effects".to_string(),
-                crate_name: cname.clone(),
-                title: format!("publisher {pname}"),
-                change: change.to_string(),
-                before: bp.map(format_publisher_spec).unwrap_or_default(),
-                after: hp.map(format_publisher_spec).unwrap_or_default(),
-                base_loc,
-                head_loc,
-            });
-        }
-
-        // 3e. Rejections
-        let b_rejs = bcm.map(|c| &c.rejections);
-        let h_rejs = hcm.map(|c| &c.rejections);
-        let rej_names: BTreeSet<&String> = b_rejs
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .chain(h_rejs.into_iter().flat_map(|m| m.keys()))
-            .collect();
-        for rname in rej_names {
-            let br = b_rejs.and_then(|m| m.get(rname));
-            let hr = h_rejs.and_then(|m| m.get(rname));
-            if br == hr {
-                continue;
-            }
-            let id = format!("rejection:{cname}::{rname}");
-            let (base_loc, head_loc) = loc_of(&id);
-            let change = match (br, hr) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                _ => "modified",
-            };
-            blocks.push(SpecDiffBlock {
-                id,
-                category: "rejections".to_string(),
-                crate_name: cname.clone(),
-                title: format!("rejection {rname}"),
-                change: change.to_string(),
-                before: br.map(format_rejection_spec).unwrap_or_default(),
-                after: hr.map(format_rejection_spec).unwrap_or_default(),
+                before: bv.map(format_value_spec).unwrap_or_default(),
+                after: hv.map(format_value_spec).unwrap_or_default(),
                 base_loc,
                 head_loc,
             });
         }
     }
 
-    // 3f. Public Event Modules (OBIX contracts)
-    let pub_mod_keys: BTreeSet<&String> = base
-        .public_events
+    // Migration table diff blocks
+    let tbl_names: BTreeSet<&String> = base
+        .migrations
+        .tables
         .keys()
-        .chain(head.public_events.keys())
+        .chain(head.migrations.tables.keys())
         .collect();
-    for mkey in pub_mod_keys {
-        let bp = base.public_events.get(mkey);
-        let hp = head.public_events.get(mkey);
-        if bp == hp {
+    for tname in tbl_names {
+        let bt = base.migrations.tables.get(tname);
+        let ht = head.migrations.tables.get(tname);
+        if bt == ht {
             continue;
         }
-        let id = format!("public_event_module:{mkey}");
+        let id = format!("table::{tname}");
         let (base_loc, head_loc) = loc_of(&id);
-        let change = match (bp, hp) {
+        let change = match (bt, ht) {
             (None, Some(_)) => "added",
             (Some(_), None) => "removed",
             _ => "modified",
         };
-        let ev_name = hp
-            .or(bp)
-            .map(|m| m.event_enum.as_str())
-            .unwrap_or(mkey.as_str());
+        let cname = ht
+            .or(bt)
+            .map(|t| t.crate_name.clone())
+            .unwrap_or_else(|| "migrations".to_string());
         blocks.push(SpecDiffBlock {
             id,
-            category: "effects".to_string(),
-            crate_name: mkey.clone(),
-            title: format!("public_events {ev_name}"),
+            category: "migrations".to_string(),
+            crate_name: cname,
+            title: format!("table {tname}"),
             change: change.to_string(),
-            before: bp.map(format_public_events_spec).unwrap_or_default(),
-            after: hp.map(format_public_events_spec).unwrap_or_default(),
+            before: bt.map(format_sql_table_spec).unwrap_or_default(),
+            after: ht.map(format_sql_table_spec).unwrap_or_default(),
             base_loc,
             head_loc,
-        });
-    }
-
-    // 4. Affected Use Cases (compact witness table block)
-    if !diff.use_cases.is_empty() {
-        let mut after = String::new();
-        for uc in &diff.use_cases {
-            after.push_str(&format!(
-                "[{}] [{}] {}\n",
-                uc.impact.label(),
-                uc.crate_name,
-                uc.display
-            ));
-            if !uc.reached_via.is_empty() {
-                after.push_str(&format!("  via: {}\n", uc.reached_via.join(", ")));
-            }
-            for p in &uc.witness_paths {
-                after.push_str(&format!("  path: {}\n", p.join(" -> ")));
-            }
-            if !uc.touched_configs.is_empty() {
-                after.push_str(&format!("  configs: {}\n", uc.touched_configs.join(", ")));
-            }
-        }
-        blocks.push(SpecDiffBlock {
-            id: "affected_use_cases".to_string(),
-            category: "use_cases".to_string(),
-            crate_name: "workspace".to_string(),
-            title: format!("affected_use_cases ({})", diff.use_cases.len()),
-            change: "modified".to_string(),
-            before: String::new(),
-            after: after.trim_end().to_string(),
-            base_loc: None,
-            head_loc: None,
-        });
-    }
-
-    // 5. Internal Logic Changes (body_hash changed, spec unchanged)
-    if !diff.internal_changes.is_empty() {
-        let mut after = String::new();
-        for ic in &diff.internal_changes {
-            let loc = dmap
-                .entries
-                .get(&ic.node_id)
-                .and_then(|e| e.head.as_ref().or(e.base.as_ref()))
-                .map(|l| format!(" [{}:{}-{}]", l.file, l.start_line, l.end_line))
-                .unwrap_or_default();
-            after.push_str(&format!("~ [{}] {}{loc}\n", ic.crate_name, ic.display));
-            if !ic.reached_by.is_empty() {
-                after.push_str(&format!("    reached_by: {}\n", ic.reached_by.join(", ")));
-            }
-        }
-        blocks.push(SpecDiffBlock {
-            id: "internal_logic".to_string(),
-            category: "internal".to_string(),
-            crate_name: "workspace".to_string(),
-            title: format!("internal_logic_changes ({})", diff.internal_changes.len()),
-            change: "modified".to_string(),
-            before: String::new(),
-            after: after.trim_end().to_string(),
-            base_loc: None,
-            head_loc: None,
         });
     }
 
@@ -531,46 +150,46 @@ pub fn build_diff_spec_blocks(
 pub fn build_atlas_spec_blocks(atlas: &DomainAtlas, sm: &SourceMap) -> Vec<SpecDiffBlock> {
     let mut blocks = Vec::new();
     for (cname, cm) in &atlas.crates {
-        let spec = format_crate_spec(cm);
-        if spec.trim().is_empty() {
-            continue;
-        }
-        let first_loc = sm
-            .entries
-            .iter()
-            .find(|(k, _)| k.contains(&format!(":{cname}::")))
-            .map(|(_, e)| SourceLoc {
+        for (ename, ent) in &cm.entities {
+            let id = format!("entity:{cname}::{ename}");
+            let loc = sm.entries.get(&id).map(|e| SourceLoc {
                 file: e.file.clone(),
                 start_line: e.start_line,
                 end_line: e.end_line,
             });
-        blocks.push(SpecDiffBlock {
-            id: format!("crate:{cname}"),
-            category: cm.layer.as_str().to_string(),
-            crate_name: cname.clone(),
-            title: format!("crate {cname} [{}]", cm.layer.as_str()),
-            change: "unchanged".to_string(),
-            before: String::new(),
-            after: spec,
-            base_loc: None,
-            head_loc: first_loc,
-        });
+            blocks.push(SpecDiffBlock {
+                id,
+                category: cm.layer.as_str().to_string(),
+                crate_name: cname.clone(),
+                title: format!("entity {ename}"),
+                change: "unchanged".to_string(),
+                before: String::new(),
+                after: format_entity_spec(ent),
+                base_loc: None,
+                head_loc: loc,
+            });
+        }
+        for (vname, vo) in &cm.values {
+            let id = format!("value:{cname}::{vname}");
+            let loc = sm.entries.get(&id).map(|e| SourceLoc {
+                file: e.file.clone(),
+                start_line: e.start_line,
+                end_line: e.end_line,
+            });
+            blocks.push(SpecDiffBlock {
+                id,
+                category: cm.layer.as_str().to_string(),
+                crate_name: cname.clone(),
+                title: format!("value {vname}"),
+                change: "unchanged".to_string(),
+                before: String::new(),
+                after: format_value_spec(vo),
+                base_loc: None,
+                head_loc: loc,
+            });
+        }
     }
     blocks
-}
-
-pub fn format_config_spec(c: &DomainConfigModel) -> String {
-    let mut s = format!("config \"{}\" [{}]\n", c.key, c.visibility);
-    if let Some(sn) = &c.struct_name {
-        s.push_str(&format!("  struct: {sn}\n"));
-    }
-    for f in &c.fields {
-        s.push_str(&format!("  {} {}: {}\n", f.vis.as_str(), f.name, f.ty));
-    }
-    if c.fields.is_empty() && c.struct_name.is_none() {
-        s.push_str(&format!("  type: {}\n", c.ty));
-    }
-    s.trim_end().to_string()
 }
 
 pub fn format_entity_spec(e: &EntityModel) -> String {
@@ -581,41 +200,344 @@ pub fn format_entity_spec(e: &EntityModel) -> String {
     if let Some(ev) = &e.event_enum {
         s.push_str(&format!(" events:{ev}"));
     }
+    if let Some(snap) = &e.snapshot_type {
+        s.push_str(&format!(" snapshot:{snap}"));
+    }
     s.push('\n');
+
+    // 1. Fields & Nested
     if !e.fields.is_empty() {
-        s.push_str("  state:\n");
+        s.push_str("  fields:\n");
         for f in &e.fields {
-            s.push_str(&format!("    {} {}: {}\n", f.vis.as_str(), f.name, f.ty));
+            let mut flags = Vec::new();
+            if f.is_optional {
+                flags.push("optional");
+            }
+            if f.is_default {
+                flags.push("default");
+            }
+            let fstr = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join(", "))
+            };
+            s.push_str(&format!("    {} {}: {}{fstr}\n", f.vis.as_str(), f.name, f.ty));
         }
     }
     for n in &e.nested {
         let sd = if n.soft_delete { " [soft_delete]" } else { "" };
         s.push_str(&format!("  nested {}: {}{sd}\n", n.field, n.child_type));
     }
-    for (mname, m) in &e.commands {
-        append_method_spec(&mut s, "cmd", mname, m);
+
+    // 2. Events
+    if !e.events.is_empty() {
+        s.push_str("  events:\n");
+        for v in &e.events {
+            if v.fields.is_empty() {
+                s.push_str(&format!("    {}\n", v.name));
+            } else {
+                let fs: Vec<String> = v
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        if f.name.starts_with('_') {
+                            f.ty.clone()
+                        } else {
+                            format!("{}: {}", f.name, f.ty)
+                        }
+                    })
+                    .collect();
+                if v.fields.iter().all(|f| f.name.starts_with('_')) {
+                    s.push_str(&format!("    {}({})\n", v.name, fs.join(", ")));
+                } else {
+                    s.push_str(&format!("    {} {{ {} }}\n", v.name, fs.join(", ")));
+                }
+            }
+        }
     }
-    for (mname, m) in &e.factories {
-        append_method_spec(&mut s, "factory", mname, m);
+
+    // 3. Creation
+    if let Some(cr) = &e.created_by {
+        s.push_str(&format!("  create {}:\n", cr.builder_struct));
+        if !cr.fields.is_empty() {
+            let fs: Vec<String> = cr
+                .fields
+                .iter()
+                .map(|f| {
+                    let mut tags = Vec::new();
+                    if f.is_start_fn {
+                        tags.push("start_fn");
+                    }
+                    if f.is_optional {
+                        tags.push("optional");
+                    }
+                    if f.has_default {
+                        tags.push("default");
+                    }
+                    let tstr = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", tags.join(", "))
+                    };
+                    format!("{}: {}{tstr}", f.name, f.ty)
+                })
+                .collect();
+            s.push_str(&format!("    needs: {}\n", fs.join(", ")));
+        }
+        for g in &cr.guards {
+            let via = g
+                .via_helper
+                .as_deref()
+                .map(|h| format!(" (via {h})"))
+                .unwrap_or_default();
+            let verb = guard_verb(g);
+            s.push_str(&format!(
+                "    {verb} {} when {}{via}\n",
+                g.rejection, g.condition
+            ));
+        }
+        for ev in &cr.initial_events {
+            s.push_str(&format!("    emit {}\n", format_emitted_event(ev)));
+        }
+    }
+
+    // 6. Order of events
+    if !e.event_order.is_empty() {
+        if e.event_order_incomplete {
+            s.push_str("  order (incomplete):\n");
+        } else {
+            s.push_str("  order:\n");
+        }
+        for tr in &e.event_order {
+            let cond = tr
+                .condition
+                .as_deref()
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "    {} -> {} (via {}){cond}\n",
+                tr.from, tr.to, tr.via
+            ));
+        }
+    }
+
+    // 7. What each event changes
+    if !e.hydration.is_empty() {
+        s.push_str("  apply:\n");
+        for (ev, changes) in &e.hydration {
+            s.push_str(&format!("    {ev}: {}\n", format_field_changes(changes)));
+        }
+    }
+
+    // 4 & 5. Methods (`fn` with `[likely ...]` role tags)
+    for (mname, m) in &e.commands {
+        append_method_spec(&mut s, Some("likely cmd"), mname, m);
     }
     for (mname, m) in &e.guards {
-        append_method_spec(&mut s, "guard", mname, m);
+        let tag = if returns_unit_result(&m.return_type) {
+            Some("likely assert")
+        } else {
+            None
+        };
+        append_method_spec(&mut s, tag, mname, m);
     }
+    for (mname, m) in &e.factories {
+        append_method_spec(&mut s, Some("likely create"), mname, m);
+    }
+
+    // 8. Pure domain queries (`fn ... [likely query]`)
     for (mname, q) in &e.queries {
+        let params: Vec<String> = q
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty))
+            .collect();
         s.push_str(&format!(
-            "  query {} {}() -> {}\n",
+            "  fn {} {}({}) -> {} [likely query] = {}\n",
             q.vis.as_str(),
             mname,
-            q.return_type
+            params.join(", "),
+            q.return_type,
+            q.rule
         ));
+    }
+
+    // 8b. Entity ordering (`impl Ord`)
+    if let Some(ord) = &e.ordering {
+        s.push_str(&format!("  ord: {ord}\n"));
+    }
+
+    // 9. Who uses it
+    if !e.used_by.is_empty() {
+        s.push_str("  used_by:\n");
+        for c in &e.used_by {
+            s.push_str(&format!(
+                "    [{}] {} {} -> {}()\n",
+                c.caller_crate, c.caller_kind, c.caller_name, c.method
+            ));
+        }
+    }
+
+    // 10a. Public events
+    if !e.public_events.is_empty() {
+        s.push_str("  publishes:\n");
+        for pe in &e.public_events {
+            let g = pe
+                .guard
+                .as_deref()
+                .map(|g| format!(" [if {g}]"))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "    {}{g} => {} [{}]\n",
+                pe.source_event, pe.target_event, pe.channel
+            ));
+        }
+    }
+
+    // 10b. Database columns
+    if let Some(p) = &e.persistence {
+        let mut flags = Vec::new();
+        if let Some(pref) = &p.tbl_prefix {
+            flags.push(format!("tbl_prefix={pref}"));
+        }
+        if let Some(tbl) = &p.tbl {
+            flags.push(format!("tbl={tbl}"));
+        }
+        if let Some(etbl) = &p.events_tbl {
+            flags.push(format!("events_tbl={etbl}"));
+        }
+        if p.in_op_only {
+            flags.push("in_op_only".to_string());
+        }
+        if p.forgettable {
+            flags.push("forgettable".to_string());
+        }
+        if p.soft_delete {
+            flags.push("soft_delete".to_string());
+        }
+        if p.snapshot {
+            flags.push("snapshot".to_string());
+        }
+        if let Some(h) = &p.post_persist_hook {
+            flags.push(format!("post_persist={h}"));
+        }
+        let fstr = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(", "))
+        };
+        s.push_str(&format!("  columns ({}{fstr}):\n", p.repo_name));
+        for c in &p.columns {
+            let mut cf = Vec::new();
+            if let Some(sc) = &c.scope {
+                cf.push(format!("scope:{sc}"));
+            }
+            if c.find_by {
+                cf.push("find_by".to_string());
+            }
+            if c.list_by {
+                cf.push("list_by".to_string());
+            }
+            if c.list_for {
+                cf.push("list_for".to_string());
+            }
+            if c.immutable {
+                cf.push("immutable".to_string());
+            }
+            if c.nullable {
+                cf.push("nullable".to_string());
+            }
+            if c.parent {
+                cf.push("parent".to_string());
+            }
+            if let Some(v) = &c.virtual_expr {
+                cf.push(format!("virtual={v}"));
+            }
+            let ty = c.ty.as_deref().unwrap_or("?");
+            let cflags = if cf.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", cf.join(", "))
+            };
+            s.push_str(&format!("    {}: {}{cflags}\n", c.name, ty));
+        }
+        for (fname, f) in &p.custom_fns {
+            let params: Vec<String> = f
+                .params
+                .iter()
+                .map(|pm| format!("{}: {}", pm.name, pm.ty))
+                .collect();
+            let tail = if !f.sql_queries.is_empty() {
+                let sqls: Vec<String> = f
+                    .sql_queries
+                    .iter()
+                    .map(|q| {
+                        if q.args.is_empty() {
+                            format!("sql: {}", q.sql)
+                        } else {
+                            let binds: Vec<String> = q
+                                .args
+                                .iter()
+                                .enumerate()
+                                .map(|(i, a)| format!("${}={a}", i + 1))
+                                .collect();
+                            format!("sql: {} [{}]", q.sql, binds.join(", "))
+                        }
+                    })
+                    .collect();
+                format!(" = {}", sqls.join(" ; "))
+            } else if let Some(b) = &f.body {
+                format!(" = {b}")
+            } else {
+                String::new()
+            };
+            s.push_str(&format!(
+                "    fn {} {}({}) -> {}{tail}\n",
+                f.vis.as_str(),
+                fname,
+                params.join(", "),
+                f.return_type
+            ));
+        }
+    }
+
+    s.trim_end().to_string()
+}
+
+pub fn format_sql_table_spec(t: &SqlTableModel) -> String {
+    let mut s = format!("table {} ({})\n", t.name, t.file);
+    for c in &t.columns {
+        s.push_str(&format!("  col {}: {}\n", c.name, c.definition));
+    }
+    for con in &t.constraints {
+        s.push_str(&format!("  constraint {con}\n"));
+    }
+    if let Some(pb) = &t.partition_by {
+        s.push_str(&format!("  partition_by: {pb}\n"));
+    }
+    for idx in &t.indexes {
+        let prefix = if idx.unique { "unique index" } else { "index" };
+        s.push_str(&format!("  {prefix} {} ({})", idx.name, idx.columns));
+        if let Some(inc) = &idx.include {
+            s.push_str(&format!(" INCLUDE ({inc})"));
+        }
+        if let Some(wh) = &idx.where_clause {
+            s.push_str(&format!(" WHERE {wh}"));
+        }
+        s.push('\n');
     }
     s.trim_end().to_string()
 }
 
-fn append_method_spec(s: &mut String, kind: &str, mname: &str, m: &EntityMethodModel) {
-    let params: Vec<&str> = m.params.iter().map(|p| p.name.as_str()).collect();
+fn append_method_spec(s: &mut String, role_tag: Option<&str>, mname: &str, m: &EntityMethodModel) {
+    let params: Vec<String> = m
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let tag_str = role_tag.map(|t| format!(" [{t}]")).unwrap_or_default();
     s.push_str(&format!(
-        "  {kind} {} {}({}) -> {}\n",
+        "  fn {} {}({}) -> {}{tag_str}\n",
         m.vis.as_str(),
         mname,
         params.join(", "),
@@ -625,210 +547,140 @@ fn append_method_spec(s: &mut String, kind: &str, mname: &str, m: &EntityMethodM
         s.push_str(&format!("    creusot {}: {}\n", c.kind, c.expr));
     }
     for idem in &m.idempotent_if {
-        s.push_str(&format!("    idempotent_if: {idem}\n"));
+        s.push_str(&format!("    idempotent_if: {}\n", format_idem_rule(idem)));
     }
     for g in &m.guards {
+        let via = g
+            .via_helper
+            .as_deref()
+            .map(|h| format!(" (via {h})"))
+            .unwrap_or_default();
+        let verb = guard_verb(g);
         s.push_str(&format!(
-            "    reject {} when {}\n",
+            "    {verb} {} when {}{via}\n",
             g.rejection, g.condition
         ));
     }
     for ev in &m.emitted_events {
-        match &ev.condition {
-            Some(c) => s.push_str(&format!("    emit {} when {c}\n", ev.variant)),
-            None => s.push_str(&format!("    emit {}\n", ev.variant)),
-        }
+        s.push_str(&format!("    emit {}\n", format_emitted_event(ev)));
     }
-}
-
-pub fn format_event_enum_spec(ev: &EventEnumModel) -> String {
-    let mut s = format!("events {} {}:\n", ev.vis.as_str(), ev.name);
-    for v in &ev.variants {
-        if v.fields.is_empty() {
-            s.push_str(&format!("  {}\n", v.name));
-        } else {
-            let fs: Vec<String> = v
-                .fields
-                .iter()
-                .map(|f| format!("{}: {}", f.name, f.ty))
-                .collect();
-            s.push_str(&format!("  {} {{ {} }}\n", v.name, fs.join(", ")));
-        }
-    }
-    s.trim_end().to_string()
-}
-
-pub fn format_ledger_template_spec(lt: &LedgerTemplateModel) -> String {
-    let mut s = format!("ledger_template {} [{}]\n", lt.code, lt.kind);
-    for leg in &lt.legs {
-        let amt = leg
-            .amount
-            .as_deref()
-            .map(|a| format!(" amt={a}"))
-            .unwrap_or_default();
+    if !m.mutated_fields.is_empty() {
         s.push_str(&format!(
-            "  {} {} [{}]{amt}\n",
-            leg.direction, leg.account, leg.layer
+            "    mut: {}\n",
+            format_field_changes(&m.mutated_fields)
         ));
     }
+}
+
+pub fn format_value_spec(vo: &ValueObjectModel) -> String {
+    let mut s = format!("value {} {}\n", vo.vis.as_str(), vo.name);
+
+    if !vo.fields.is_empty() {
+        s.push_str("  fields:\n");
+        for f in &vo.fields {
+            let opt = if f.is_optional { " [optional]" } else { "" };
+            s.push_str(&format!("    {} {}: {}{opt}\n", f.vis.as_str(), f.name, f.ty));
+        }
+    }
+    if !vo.variants.is_empty() {
+        s.push_str("  variants:\n");
+        for v in &vo.variants {
+            if v.fields.is_empty() {
+                s.push_str(&format!("    {}\n", v.name));
+            } else {
+                let fs: Vec<String> = v
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        if f.name.starts_with('_') {
+                            f.ty.clone()
+                        } else {
+                            format!("{}: {}", f.name, f.ty)
+                        }
+                    })
+                    .collect();
+                if v.fields.iter().all(|f| f.name.starts_with('_')) {
+                    s.push_str(&format!("    {}({})\n", v.name, fs.join(", ")));
+                } else {
+                    s.push_str(&format!("    {} {{ {} }}\n", v.name, fs.join(", ")));
+                }
+            }
+        }
+    }
+    for (mname, m) in &vo.constructors {
+        append_value_method_spec(&mut s, Some("likely create"), false, mname, m);
+    }
+    for (mname, m) in &vo.commands {
+        append_value_method_spec(&mut s, Some("likely cmd"), false, mname, m);
+    }
+    for (mname, m) in &vo.assertions {
+        append_value_method_spec(&mut s, Some("likely assert"), false, mname, m);
+    }
+    for (mname, m) in &vo.functions {
+        let is_result = m.return_type.starts_with("Result<") || m.return_type.contains("::Result<");
+        let tag = if is_result { None } else { Some("likely query") };
+        append_value_method_spec(&mut s, tag, true, mname, m);
+    }
+    if let Some(ord) = &vo.ordering {
+        s.push_str(&format!("  ord: {ord}\n"));
+    }
+    if !vo.used_by.is_empty() {
+        s.push_str(&format!("  used_by: {}\n", vo.used_by.join(", ")));
+    }
+
     s.trim_end().to_string()
 }
 
-pub fn format_effect_spec(eff: &EffectModel) -> String {
-    let hosts = if eff.hosts.is_empty() {
-        "unregistered".to_string()
-    } else {
-        eff.hosts.iter().cloned().collect::<Vec<_>>().join("+")
+fn append_value_method_spec(
+    s: &mut String,
+    role_tag: Option<&str>,
+    always_show_body: bool,
+    mname: &str,
+    m: &ValueMethodModel,
+) {
+    let params: Vec<String> = m
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let tag_str = role_tag.map(|t| format!(" [{t}]")).unwrap_or_default();
+    let tail = match &m.body {
+        Some(b)
+            if always_show_body
+                || (m.guards.is_empty()
+                    && m.idempotent_if.is_empty()
+                    && m.mutated_fields.is_empty()) =>
+        {
+            format!(" = {b}")
+        }
+        _ => String::new(),
     };
-    let mut s = format!(
-        "effect {} \"{}\" ({})\n  host: {hosts}\n  caps: {}, {}, {}\n  sig: ({}) -> Result<{}, {}>\n",
-        eff.vis.as_str(),
-        eff.name,
-        eff.struct_name,
-        eff.io_cap,
-        eff.pause_cap,
-        eff.authority_cap,
-        eff.args_type,
-        eff.done_type,
-        eff.error_type
-    );
-    if !eff.phases.is_empty() {
-        s.push_str(&format!("  phases: {}\n", eff.phases.join(" -> ")));
+    s.push_str(&format!(
+        "  fn {} {}({}) -> {}{tag_str}{tail}\n",
+        m.vis.as_str(),
+        mname,
+        params.join(", "),
+        m.return_type
+    ));
+    for idem in &m.idempotent_if {
+        s.push_str(&format!("    idempotent_if: {}\n", format_idem_rule(idem)));
     }
-    if let Some(q) = &eff.queue_expr {
-        s.push_str(&format!("  queue: {q}\n"));
-    }
-    if let Some(d) = &eff.dedup_key_expr {
-        s.push_str(&format!("  dedup: {d}\n"));
-    }
-    if !eff.called_services.is_empty() {
+    for g in &m.guards {
+        let via = g
+            .via_helper
+            .as_deref()
+            .map(|h| format!(" (via {h})"))
+            .unwrap_or_default();
+        let verb = guard_verb(g);
         s.push_str(&format!(
-            "  calls: {}\n",
-            eff.called_services
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            "    {verb} {} when {}{via}\n",
+            g.rejection, g.condition
         ));
     }
-    if !eff.spawned_effects.is_empty() {
+    if !m.mutated_fields.is_empty() {
         s.push_str(&format!(
-            "  spawns: {}\n",
-            eff.spawned_effects
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            "    mut: {}\n",
+            format_field_changes(&m.mutated_fields)
         ));
     }
-    s.trim_end().to_string()
-}
-
-pub fn format_trigger_spec(tr: &TriggerModel) -> String {
-    let target = tr.target_effect.as_deref().unwrap_or("unresolved");
-    let mut s = format!(
-        "trigger \"{}\" ({}) [{}] -> effect \"{target}\"\n",
-        tr.subscriber, tr.struct_name, tr.channel
-    );
-    for m in &tr.matched_events {
-        let ev = match &m.event_enum {
-            Some(e) => format!("{e}::{}", m.variant),
-            None => m.variant.clone(),
-        };
-        let f = m
-            .filter
-            .as_deref()
-            .map(|x| format!(" if {x}"))
-            .unwrap_or_default();
-        s.push_str(&format!("  on {ev}{f}\n"));
-    }
-    if let Some(ck) = &tr.collapse_key {
-        s.push_str(&format!("  collapse_key: {ck}\n"));
-    }
-    s.trim_end().to_string()
-}
-
-pub fn format_publisher_spec(p: &PublisherModel) -> String {
-    let target = p.target_event_enum.as_deref().unwrap_or("?");
-    let mut s = format!("publisher {} -> {target} [{}]\n", p.name, p.channel);
-    for m in &p.mappings {
-        let g = m
-            .guard
-            .as_deref()
-            .map(|g| format!(" [if {g}]"))
-            .unwrap_or_default();
-        s.push_str(&format!("  {}{g} => {}\n", m.source_event, m.target_event));
-    }
-    s.trim_end().to_string()
-}
-
-pub fn format_public_events_spec(pm: &PublicEventModule) -> String {
-    let mut s = format!("public_events {} ({}):\n", pm.event_enum, pm.module_tag);
-    for v in &pm.variants {
-        if v.fields.is_empty() {
-            s.push_str(&format!("  {}\n", v.name));
-        } else {
-            let fs: Vec<String> = v
-                .fields
-                .iter()
-                .map(|f| {
-                    if f.name.starts_with('_') {
-                        f.ty.clone()
-                    } else {
-                        format!("{}: {}", f.name, f.ty)
-                    }
-                })
-                .collect();
-            s.push_str(&format!("  {}({})\n", v.name, fs.join(", ")));
-        }
-    }
-    s.trim_end().to_string()
-}
-
-pub fn format_rejection_spec(r: &RejectionModel) -> String {
-    let mut s = format!("rejection {} {}\n", r.vis.as_str(), r.name);
-    for c in &r.codes {
-        s.push_str(&format!("  code {}\n", c.code));
-    }
-    for c in &r.composes {
-        s.push_str(&format!("  compose {c}\n"));
-    }
-    for d in &r.delegates {
-        s.push_str(&format!("  delegate {d}\n"));
-    }
-    for l in &r.lifts {
-        let f = if l.unhandled_fatal {
-            " (unhandled=fatal)"
-        } else {
-            ""
-        };
-        s.push_str(&format!("  lift {}{f}\n", l.source));
-    }
-    s.trim_end().to_string()
-}
-
-fn format_crate_spec(cm: &CrateModel) -> String {
-    let mut parts = Vec::new();
-    for c in cm.configs.values() {
-        parts.push(format_config_spec(c));
-    }
-    for e in cm.entities.values() {
-        parts.push(format_entity_spec(e));
-    }
-    for ev in cm.events.values() {
-        parts.push(format_event_enum_spec(ev));
-    }
-    for lt in cm.ledger_templates.values() {
-        parts.push(format_ledger_template_spec(lt));
-    }
-    for eff in cm.effects.values() {
-        parts.push(format_effect_spec(eff));
-    }
-    for tr in cm.triggers.values() {
-        parts.push(format_trigger_spec(tr));
-    }
-    for r in cm.rejections.values() {
-        parts.push(format_rejection_spec(r));
-    }
-    parts.join("\n\n")
 }

@@ -25,7 +25,7 @@ fn write(dir: &Path, rel: &str, content: &str) {
 }
 
 #[test]
-fn atlas_and_diff_with_sourcemaps_work_end_to_end() {
+fn entity_only_atlas_and_diff_cover_all_ten_items_and_four_bug_fixes() {
     let tmp = std::env::temp_dir().join(format!("archetype-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -37,73 +37,267 @@ fn atlas_and_diff_with_sourcemaps_work_end_to_end() {
     write(
         &tmp,
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"core/demo\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core/credit\"]\n",
     );
     write(
         &tmp,
-        "core/demo/Cargo.toml",
+        "core/credit/Cargo.toml",
         r#"[package]
-name = "core-demo"
+name = "core-credit"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 es-entity = "0.24"
 cala-ledger = "0.40"
-core-holding = "0.1"
 obix = "0.22"
 effects = "0.1"
 errlanes = "0.24"
 "#,
     );
 
+    // Non-entity artifacts (ledger, rejections, standalone effects) should NOT appear in output.
     write(
         &tmp,
-        "core/demo/src/entity.rs",
+        "core/credit/src/ledger.rs",
         r#"
-#[derive(EsEvent)]
-#[es_event(id = "LoanId")]
-pub enum LoanEvent {
-    Initialized { id: LoanId, status: LoanStatus },
-    Approved { status: LoanStatus },
+purposes! {
+    pub CreditReceivable: Debit, entity;
 }
 
-#[derive(EsEntity)]
-pub struct Loan {
-    pub id: LoanId,
-    pub status: LoanStatus,
-    events: EntityEvents<LoanEvent>,
-}
-
-impl Loan {
-    pub fn approve(&mut self) -> Result<Idempotent<()>, LoanNotPending> {
-        idempotency_guard!(
-            self.events.iter_all().rev(),
-            already_applied: LoanEvent::Approved { .. }
-        );
-        if self.status != LoanStatus::Pending {
-            return Err(LoanNotPending);
-        }
-        self.events.push(LoanEvent::Approved { status: LoanStatus::Approved });
-        self.status = LoanStatus::Approved;
-        Ok(Idempotent::Executed(()))
-    }
-
-    pub fn is_approved(&self) -> bool {
-        self.status == LoanStatus::Approved
-    }
-}
+pub const RECORD_OVERDUE: TemplateFamily<CreditAccounts> = TemplateFamily {
+    code: "RECORD_OVERDUE",
+    description: "Record overdue",
+    entity_type: "Obligation",
+    legs: &[
+        &CreditLeg { account: |a| a.receivable, direction: DebitOrCredit::Debit, layer: Layer::Settled },
+    ],
+};
 "#,
     );
 
     write(
         &tmp,
-        "core/demo/src/publisher.rs",
+        "core/credit/src/error.rs",
         r#"
-impl LoanPublisher {
-    pub async fn publish(&self, new_events: LastPersisted<'_, LoanEvent>) {
+#[derive(errlanes::Rejection)]
+#[rejection(code = "ZERO_AMOUNT", description = "amount cannot be zero")]
+pub struct ZeroAmount;
+"#,
+    );
+
+    write(
+        &tmp,
+        "core/credit/src/entity.rs",
+        r#"
+#[derive(EsEvent)]
+#[es_event(id = "ObligationId")]
+pub enum ObligationEvent {
+    Initialized { id: ObligationId, amount: Money, liquidation_date: Option<NaiveDate> },
+    DueRecorded { due_date: NaiveDate },
+    OverdueRecorded { ledger_tx_id: LedgerTxId, overdue_amount: Money },
+    PaymentAllocated { payment_id: PaymentId, amount: Money },
+    PaymentReversed { payment_id: PaymentId, amount: Money },
+    Settled,
+}
+
+#[derive(EsEntity)]
+pub struct Obligation {
+    pub id: ObligationId,
+    pub status: ObligationStatus,
+    pub amount: Money,
+    pub paid: Money,
+    pub liquidation_date: Option<NaiveDate>,
+    events: EntityEvents<ObligationEvent>,
+}
+
+#[derive(Builder)]
+pub struct NewObligation {
+    #[builder(start_fn)]
+    id: ObligationId,
+    amount: Money,
+    liquidation_date: Option<NaiveDate>,
+}
+
+impl NewObligation {
+    pub fn validate(&self) -> Result<(), ObligationError> {
+        if self.amount.is_zero() {
+            return Err(ZeroAmount);
+        }
+        Ok(())
+    }
+}
+
+impl IntoEvents<ObligationEvent> for NewObligation {
+    fn into_events(self) -> EntityEvents<ObligationEvent> {
+        EntityEvents::init(
+            self.id,
+            [ObligationEvent::Initialized {
+                id: self.id,
+                amount: self.amount,
+                liquidation_date: self.liquidation_date,
+            }],
+        )
+    }
+}
+
+impl TryFromEvents<ObligationEvent> for Obligation {
+    fn try_from_events(events: EntityEvents<ObligationEvent>) -> Result<Self, EsEntityError> {
+        let mut builder = ObligationBuilder::default();
+        let mut paid = Money::zero();
+        for event in events.iter_all() {
+            match event {
+                ObligationEvent::Initialized { id, amount, liquidation_date } => {
+                    builder = builder
+                        .id(*id)
+                        .amount(*amount)
+                        .status(ObligationStatus::Scheduled)
+                        .liquidation_date(*liquidation_date);
+                }
+                ObligationEvent::DueRecorded { .. } => {
+                    builder = builder.status(ObligationStatus::Due);
+                }
+                ObligationEvent::OverdueRecorded { .. } => {
+                    builder = builder.status(ObligationStatus::Overdue);
+                }
+                ObligationEvent::PaymentAllocated { amount, .. } => {
+                    paid += *amount;
+                }
+                ObligationEvent::PaymentReversed { amount, .. } => {
+                    paid -= *amount;
+                }
+                ObligationEvent::Settled => {
+                    builder = builder.status(ObligationStatus::Settled);
+                }
+            }
+        }
+        builder.paid(paid).events(events).build()
+    }
+}
+
+impl Obligation {
+    // Plain getters — MUST be omitted!
+    pub fn id(&self) -> ObligationId {
+        self.id
+    }
+
+    pub fn liquidation_date(&self) -> Option<NaiveDate> {
+        self.liquidation_date
+    }
+
+    // Queries with a rule — MUST be captured with their rule!
+    pub fn outstanding(&self) -> Money {
+        self.amount - self.paid
+    }
+
+    pub fn is_due_for_liquidation(&self, day: NaiveDate) -> bool {
+        self.status == ObligationStatus::Overdue
+            && self.liquidation_date.is_some_and(|d| day >= d)
+    }
+
+    // Private helper function holding refusal check (Bug Fix #2)
+    fn ensure_due(&self) -> Result<(), ObligationError> {
+        if self.status != ObligationStatus::Due {
+            return Err(NotDue);
+        }
+        Ok(())
+    }
+
+    pub fn record_due(&mut self, due_date: NaiveDate) -> Result<Idempotent<()>, ObligationError> {
+        idempotency_guard!(
+            self.events.iter_all().rev(),
+            already_applied: ObligationEvent::DueRecorded { .. }
+        );
+        if self.status != ObligationStatus::Scheduled {
+            return Err(NotScheduled);
+        }
+        self.events.push(ObligationEvent::DueRecorded { due_date });
+        self.status = ObligationStatus::Due;
+        Ok(Idempotent::Executed(()))
+    }
+
+    pub fn record_overdue(&mut self, ledger_tx_id: LedgerTxId) -> Result<Idempotent<()>, ObligationError> {
+        idempotency_guard!(
+            self.events.iter_all().rev(),
+            already_applied: ObligationEvent::OverdueRecorded { .. }
+        );
+        self.ensure_due()?;
+        let overdue_amount = self.outstanding();
+        self.events.push(ObligationEvent::OverdueRecorded {
+            ledger_tx_id,
+            overdue_amount,
+        });
+        self.status = ObligationStatus::Overdue;
+        Ok(Idempotent::Executed(()))
+    }
+
+    pub fn allocate_payment(
+        &mut self,
+        payment_id: PaymentId,
+        amount: Money,
+    ) -> Result<Idempotent<()>, ObligationError> {
+        // Bug Fix #3: comma inside struct pattern AND resets_on must be preserved!
+        idempotency_guard!(
+            self.events.iter_all().rev(),
+            already_applied: ObligationEvent::PaymentAllocated { payment_id: id, .. } if *id == payment_id,
+            resets_on: ObligationEvent::PaymentReversed { payment_id: id, .. } if *id == payment_id,
+        );
+        if self.outstanding().is_zero() {
+            return Ok(Idempotent::AlreadyApplied);
+        }
+        if self.status == ObligationStatus::Settled {
+            return Err(AlreadySettled);
+        }
+        self.events.push(ObligationEvent::PaymentAllocated { payment_id, amount });
+        self.paid += amount;
+        if self.paid >= self.amount {
+            // Bug Fix #1: fieldless / unit event must be recorded!
+            self.events.push(ObligationEvent::Settled);
+            self.status = ObligationStatus::Settled;
+        }
+        Ok(Idempotent::Executed(()))
+    }
+}
+"#,
+    );
+
+    // Bug Fix #4: complex #[es_repo(columns(...))] with create/update/list_for/find_by/scope
+    write(
+        &tmp,
+        "core/credit/src/repo.rs",
+        r#"
+#[derive(EsRepo, Debug, Clone)]
+#[es_repo(
+    entity = "Obligation",
+    err = "ObligationError",
+    tbl_prefix = "core_credit",
+    delete = "soft",
+    in_op_only,
+    post_persist_hook = "publish_events",
+    columns(
+        credit_facility_id(ty = "CreditFacilityId", create(accessor = "facility_id()"), update(accessor = "facility_id()", persist = false), list_for(by(id, created_at))),
+        status(ty = "ObligationStatus", list_by),
+        due_date(ty = "NaiveDate", create(accessor = "due_date()"), update(accessor = "due_date()")),
+        external_id(ty = "Option<String>", find_by(in_op), scope(variant = "Tenant")),
+        liquidation_date,
+    )
+)]
+pub struct ObligationRepo {
+    pool: PgPool,
+}
+"#,
+    );
+
+    // Item #10a: Public events leaving Obligation
+    write(
+        &tmp,
+        "core/credit/src/publisher.rs",
+        r#"
+impl ObligationPublisher {
+    pub async fn publish(&self, new_events: LastPersisted<'_, ObligationEvent>) {
         let events = new_events.filter_map(|e| match &e.event {
-            LoanEvent::Approved { .. } => Some(CoreLoanEvent::LoanApproved(e)),
+            ObligationEvent::OverdueRecorded { .. } => Some(CoreCreditEvent::ObligationOverdue(e)),
+            ObligationEvent::Settled => Some(CoreCreditEvent::ObligationSettled(e)),
             _ => None,
         });
         self.outbox.publish_all_persisted(op, events).await;
@@ -112,148 +306,214 @@ impl LoanPublisher {
 "#,
     );
 
+    // Item #9: Job using Obligation
     write(
         &tmp,
-        "core/demo/src/effects/disburse.rs",
+        "core/credit/src/jobs/transition.rs",
         r#"
-pub const DISBURSE_LOAN: &str = "command.demo.disburse-loan";
+pub struct TransitionObligations {
+    repo: ObligationRepo,
+}
 
-pub struct DisburseLoan;
-
-impl Effect for DisburseLoan {
-    const NAME: &'static str = DISBURSE_LOAN;
+impl Effect for TransitionObligations {
+    const NAME: &'static str = "job.credit.transition-obligations";
     type Capabilities = Caps<DbOnly>;
-    type Args = LoanId;
+    type Args = ObligationId;
     type Done = ();
-    type Error = DemoFault;
+    type Error = CreditFault;
 
-    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, args: LoanId) {
-        let tx = run.begin_transactional(async |op| Ok(op)).await?;
-        Ok(tx.done(()))
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, id: ObligationId) {
+        let mut obligation = self.repo.find_by_id(id).await?;
+        obligation.record_overdue(LedgerTxId::new())?;
+        Ok(())
     }
 }
-
-pub struct DisburseOnApprovalTrigger;
-
-impl OutboxTrigger<E> for DisburseOnApprovalTrigger {
-    type Args = LoanId;
-    const SUBSCRIBER: &'static str = "outbox.demo.disburse-on-approval";
-
-    fn from_event(&self, event: &PersistentOutboxEvent<E>) -> Option<LoanId> {
-        let e = event.as_event::<CoreLoanEvent>()?;
-        let CoreLoanEvent::LoanApproved(loan) = e else { return None; };
-        Some(loan.id)
-    }
-}
-
-pub fn init(jobs: &mut Jobs, outbox: &Outbox<E>) {
-    let disburse = JobHost::new(jobs).register(DisburseLoan, JobConfig::default());
-    OutboxTriggers::new(outbox, jobs).register(DisburseOnApprovalTrigger, &disburse);
-}
-"#,
-    );
-
-    write(
-        &tmp,
-        "core/demo/src/ledger.rs",
-        r#"
-purposes! {
-    pub LoanReceivable: Debit, entity;
-    pub LoanControl: Credit;
-}
-
-pub const RECORD_DISBURSAL: TemplateFamily<LoanAccounts> = TemplateFamily {
-    code: "RECORD_DISBURSAL",
-    description: "Disburse loan",
-    entity_type: "Loan",
-    legs: &[
-        &LoanLeg { account: |a| a.receivable, direction: DebitOrCredit::Debit, layer: Layer::Settled },
-        &LoanLeg { account: |a| a.control, direction: DebitOrCredit::Credit, layer: Layer::Settled },
-    ],
-};
-"#,
-    );
-
-    write(
-        &tmp,
-        "core/demo/src/error.rs",
-        r#"
-#[derive(errlanes::Rejection)]
-#[rejection(code = "LOAN_NOT_PENDING", description = "loan is not pending")]
-pub struct LoanNotPending;
 "#,
     );
 
     run_git(&tmp, &["add", "."]);
-    run_git(&tmp, &["commit", "-m", "base domain"]);
+    run_git(&tmp, &["commit", "-m", "base entity"]);
 
-    // Now make a semantic PR change: add a guard, a new event, a ledger layer change, and an escape hatch
+    // Second commit: modify entity (add a guard, change query rule, add a DB column)
     write(
         &tmp,
-        "core/demo/src/entity.rs",
+        "core/credit/src/entity.rs",
         r#"
 #[derive(EsEvent)]
-#[es_event(id = "LoanId")]
-pub enum LoanEvent {
-    Initialized { id: LoanId, status: LoanStatus },
-    Approved { status: LoanStatus },
-    Frozen { status: LoanStatus },
+#[es_event(id = "ObligationId")]
+pub enum ObligationEvent {
+    Initialized { id: ObligationId, amount: Money, liquidation_date: Option<NaiveDate> },
+    DueRecorded { due_date: NaiveDate },
+    OverdueRecorded { ledger_tx_id: LedgerTxId, overdue_amount: Money },
+    PaymentAllocated { payment_id: PaymentId, amount: Money },
+    PaymentReversed { payment_id: PaymentId, amount: Money },
+    Settled,
+    WrittenOff,
 }
 
 #[derive(EsEntity)]
-pub struct Loan {
-    pub id: LoanId,
-    pub status: LoanStatus,
-    events: EntityEvents<LoanEvent>,
+pub struct Obligation {
+    pub id: ObligationId,
+    pub status: ObligationStatus,
+    pub amount: Money,
+    pub paid: Money,
+    pub liquidation_date: Option<NaiveDate>,
+    events: EntityEvents<ObligationEvent>,
 }
 
-impl Loan {
-    pub fn approve(&mut self) -> Result<Idempotent<()>, LoanNotPending> {
+#[derive(Builder)]
+pub struct NewObligation {
+    #[builder(start_fn)]
+    id: ObligationId,
+    amount: Money,
+    liquidation_date: Option<NaiveDate>,
+}
+
+impl NewObligation {
+    pub fn validate(&self) -> Result<(), ObligationError> {
+        if self.amount.is_zero() {
+            return Err(ZeroAmount);
+        }
+        Ok(())
+    }
+}
+
+impl IntoEvents<ObligationEvent> for NewObligation {
+    fn into_events(self) -> EntityEvents<ObligationEvent> {
+        EntityEvents::init(
+            self.id,
+            [ObligationEvent::Initialized {
+                id: self.id,
+                amount: self.amount,
+                liquidation_date: self.liquidation_date,
+            }],
+        )
+    }
+}
+
+impl TryFromEvents<ObligationEvent> for Obligation {
+    fn try_from_events(events: EntityEvents<ObligationEvent>) -> Result<Self, EsEntityError> {
+        let mut builder = ObligationBuilder::default();
+        let mut paid = Money::zero();
+        for event in events.iter_all() {
+            match event {
+                ObligationEvent::Initialized { id, amount, liquidation_date } => {
+                    builder = builder
+                        .id(*id)
+                        .amount(*amount)
+                        .status(ObligationStatus::Scheduled)
+                        .liquidation_date(*liquidation_date);
+                }
+                ObligationEvent::DueRecorded { .. } => {
+                    builder = builder.status(ObligationStatus::Due);
+                }
+                ObligationEvent::OverdueRecorded { .. } => {
+                    builder = builder.status(ObligationStatus::Overdue);
+                }
+                ObligationEvent::PaymentAllocated { amount, .. } => {
+                    paid += *amount;
+                }
+                ObligationEvent::PaymentReversed { amount, .. } => {
+                    paid -= *amount;
+                }
+                ObligationEvent::Settled => {
+                    builder = builder.status(ObligationStatus::Settled);
+                }
+                ObligationEvent::WrittenOff => {
+                    builder = builder.status(ObligationStatus::WrittenOff);
+                }
+            }
+        }
+        builder.paid(paid).events(events).build()
+    }
+}
+
+impl Obligation {
+    pub fn id(&self) -> ObligationId {
+        self.id
+    }
+
+    pub fn liquidation_date(&self) -> Option<NaiveDate> {
+        self.liquidation_date
+    }
+
+    pub fn outstanding(&self) -> Money {
+        self.amount - self.paid
+    }
+
+    pub fn is_due_for_liquidation(&self, day: NaiveDate) -> bool {
+        self.status == ObligationStatus::Overdue
+            && self.liquidation_date.is_some_and(|d| day > d)
+    }
+
+    fn ensure_due(&self) -> Result<(), ObligationError> {
+        if self.status != ObligationStatus::Due {
+            return Err(NotDue);
+        }
+        Ok(())
+    }
+
+    pub fn record_due(&mut self, due_date: NaiveDate) -> Result<Idempotent<()>, ObligationError> {
         idempotency_guard!(
             self.events.iter_all().rev(),
-            already_applied: LoanEvent::Approved { .. } | LoanEvent::Frozen { .. }
+            already_applied: ObligationEvent::DueRecorded { .. }
         );
-        if self.status == LoanStatus::Frozen {
-            return Err(LoanFrozen);
+        if self.status != ObligationStatus::Scheduled {
+            return Err(NotScheduled);
         }
-        if self.status != LoanStatus::Pending {
-            return Err(LoanNotPending);
-        }
-        self.events.push(LoanEvent::Approved { status: LoanStatus::Approved });
-        self.status = LoanStatus::Approved;
+        self.events.push(ObligationEvent::DueRecorded { due_date });
+        self.status = ObligationStatus::Due;
         Ok(Idempotent::Executed(()))
     }
 
-    pub fn is_approved(&self) -> bool {
-        self.status == LoanStatus::Approved
+    pub fn record_overdue(&mut self, ledger_tx_id: LedgerTxId) -> Result<Idempotent<()>, ObligationError> {
+        idempotency_guard!(
+            self.events.iter_all().rev(),
+            already_applied: ObligationEvent::OverdueRecorded { .. }
+        );
+        self.ensure_due()?;
+        let overdue_amount = self.outstanding();
+        self.events.push(ObligationEvent::OverdueRecorded {
+            ledger_tx_id,
+            overdue_amount,
+        });
+        self.status = ObligationStatus::Overdue;
+        Ok(Idempotent::Executed(()))
+    }
+
+    pub fn allocate_payment(
+        &mut self,
+        payment_id: PaymentId,
+        amount: Money,
+    ) -> Result<Idempotent<()>, ObligationError> {
+        idempotency_guard!(
+            self.events.iter_all().rev(),
+            already_applied: ObligationEvent::PaymentAllocated { payment_id: id, .. } if *id == payment_id,
+            resets_on: ObligationEvent::PaymentReversed { payment_id: id, .. } if *id == payment_id,
+        );
+        if self.outstanding().is_zero() {
+            return Ok(Idempotent::AlreadyApplied);
+        }
+        if self.status == ObligationStatus::Settled {
+            return Err(AlreadySettled);
+        }
+        if self.status == ObligationStatus::WrittenOff {
+            return Err(AlreadyWrittenOff);
+        }
+        self.events.push(ObligationEvent::PaymentAllocated { payment_id, amount });
+        self.paid += amount;
+        if self.paid >= self.amount {
+            self.events.push(ObligationEvent::Settled);
+            self.status = ObligationStatus::Settled;
+        }
+        Ok(Idempotent::Executed(()))
     }
 }
-"#,
-    );
-
-    write(
-        &tmp,
-        "core/demo/src/ledger.rs",
-        r#"
-purposes! {
-    pub LoanReceivable: Debit, entity;
-    pub LoanControl: Credit;
-}
-
-pub const RECORD_DISBURSAL: TemplateFamily<LoanAccounts> = TemplateFamily {
-    code: "RECORD_DISBURSAL",
-    description: "Disburse loan",
-    entity_type: "Loan",
-    legs: &[
-        &LoanLeg { account: |a| a.receivable, direction: DebitOrCredit::Debit, layer: Layer::Pending },
-        &LoanLeg { account: |a| a.control, direction: DebitOrCredit::Credit, layer: Layer::Settled },
-    ],
-};
 "#,
     );
 
     run_git(&tmp, &["add", "."]);
-    run_git(&tmp, &["commit", "-m", "add freeze guard and pending leg"]);
+    run_git(&tmp, &["commit", "-m", "add WrittenOff and adjust liquidation rule"]);
 
     let bin = env!("CARGO_BIN_EXE_archetype");
 
@@ -269,22 +529,116 @@ pub const RECORD_DISBURSAL: TemplateFamily<LoanAccounts> = TemplateFamily {
     assert!(atlas_status.success());
 
     let atlas_txt = std::fs::read_to_string(&atlas_out).unwrap();
-    assert!(atlas_txt.contains("entity pub Loan (id: LoanId) events:LoanEvent"));
-    assert!(atlas_txt.contains("reject LoanFrozen when self.status == LoanStatus::Frozen"));
+
+    // Verify ONLY entities are emitted — NO ledger, NO standalone effects, NO rejections section!
+    assert!(!atlas_txt.contains("ledger_template"), "{atlas_txt}");
+    assert!(!atlas_txt.contains("ledger_purposes"), "{atlas_txt}");
+    assert!(!atlas_txt.contains("rejections:"), "{atlas_txt}");
+    assert!(!atlas_txt.contains("effect pub"), "{atlas_txt}");
+
+    // Item 1: Fields + optionality
     assert!(
-        atlas_txt.contains("idempotent_if: LoanEvent::Approved { .. } | LoanEvent::Frozen { .. }")
+        atlas_txt.contains("pub liquidation_date: Option<NaiveDate> [optional]"),
+        "{atlas_txt}"
     );
-    assert!(atlas_txt.contains("ledger_template RECORD_DISBURSAL"));
-    assert!(atlas_txt.contains("LoanReceivable: Debit, on_bs, entity"));
+    // Item 2: Events + fields
     assert!(
-        atlas_txt
-            .contains(r#"effect pub "command.demo.disburse-loan" (DisburseLoan) [host: JobHost"#)
+        atlas_txt.contains("OverdueRecorded { ledger_tx_id: LedgerTxId, overdue_amount: Money }"),
+        "{atlas_txt}"
     );
-    assert!(atlas_txt.contains(r#"trigger "outbox.demo.disburse-on-approval" (DisburseOnApprovalTrigger) [persistent] -> effect "command.demo.disburse-loan""#));
+    // Item 3: Creation (needs, checks, initial events + values)
+    assert!(atlas_txt.contains("create NewObligation:"), "{atlas_txt}");
+    assert!(
+        atlas_txt.contains("reject ZeroAmount when self.amount.is_zero()"),
+        "{atlas_txt}"
+    );
+    // Item 4 & Bug Fix #2: Refusal in helper function propagated!
+    assert!(
+        atlas_txt.contains("reject NotDue when self.status != ObligationStatus::Due (via ensure_due)"),
+        "{atlas_txt}"
+    );
+    // Item 4 & Bug Fix #3: Comma inside pattern NOT truncated AND resets_on captured!
+    assert!(
+        atlas_txt.contains(
+            "idempotent_if: ObligationEvent::PaymentAllocated { payment_id: id, .. } if *id == payment_id resets_on: ObligationEvent::PaymentReversed { payment_id: id, .. } if *id == payment_id"
+        ),
+        "{atlas_txt}"
+    );
+    // Item 4: Early no-op return captured!
+    assert!(
+        atlas_txt.contains("idempotent_if: when self.outstanding().is_zero()"),
+        "{atlas_txt}"
+    );
+    // Item 4 & Bug Fix #1: Unit/fieldless event `Settled` recorded!
+    assert!(
+        atlas_txt.contains("emit Settled when self.paid >= self.amount"),
+        "{atlas_txt}"
+    );
+    // Item 5: Values written into each event (local `overdue_amount` resolved to `self.outstanding()`!)
+    assert!(
+        atlas_txt.contains(
+            "emit OverdueRecorded { ledger_tx_id, overdue_amount = self.outstanding() }"
+        ),
+        "{atlas_txt}"
+    );
+    // Item 6: Event order inferred!
+    assert!(
+        atlas_txt.contains("Initialized -> DueRecorded (via record_due)"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("DueRecorded -> OverdueRecorded (via record_overdue)"),
+        "{atlas_txt}"
+    );
+    // Item 7: What each event changes (field AND value!)
+    assert!(
+        atlas_txt.contains("OverdueRecorded: status = ObligationStatus::Overdue"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("PaymentAllocated: paid += amount"),
+        "{atlas_txt}"
+    );
+    // Item 8: Domain functions (`fn ... [likely query]`) with rule kept, plain getters omitted!
+    assert!(
+        atlas_txt.contains("fn pub is_due_for_liquidation(day: NaiveDate) -> bool [likely query] ="),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("fn pub outstanding() -> Money [likely query] = self.amount - self.paid"),
+        "{atlas_txt}"
+    );
+    assert!(!atlas_txt.contains("fn pub id("), "{atlas_txt}");
+    assert!(
+        !atlas_txt.contains("fn pub liquidation_date("),
+        "{atlas_txt}"
+    );
+    // Item 9: Who uses it!
+    assert!(
+        atlas_txt.contains("[core-credit] effect TransitionObligations -> record_overdue()"),
+        "{atlas_txt}"
+    );
+    // Item 10a: Public events leaving entity!
+    assert!(
+        atlas_txt.contains("OverdueRecorded => CoreCreditEvent::ObligationOverdue [persistent]"),
+        "{atlas_txt}"
+    );
+    // Item 10b & Bug Fix #4: ALL 5 DB columns preserved (none dropped!)
+    assert!(
+        atlas_txt.contains("credit_facility_id: CreditFacilityId [list_for, immutable]"),
+        "{atlas_txt}"
+    );
+    assert!(atlas_txt.contains("status: ObligationStatus [list_by]"), "{atlas_txt}");
+    assert!(atlas_txt.contains("due_date: NaiveDate"), "{atlas_txt}");
+    assert!(
+        atlas_txt.contains("external_id: Option<String> [scope:Tenant, find_by]"),
+        "{atlas_txt}"
+    );
+    assert!(atlas_txt.contains("liquidation_date: ?"), "{atlas_txt}");
 
     let sm_txt = std::fs::read_to_string(tmp.join("atlas.archetype.sourcemap")).unwrap();
-    assert!(sm_txt.contains("entity:core-demo::Loan"));
-    assert!(sm_txt.contains("core/demo/src/entity.rs"));
+    assert!(sm_txt.contains("entity:core-credit::Obligation"));
+    assert!(sm_txt.contains("core/credit/src/entity.rs"));
 
     // 2. Test Diff mode HEAD~1..HEAD + sourcemap
     let diff_out = tmp.join("diff.archetype");
@@ -300,19 +654,22 @@ pub const RECORD_DISBURSAL: TemplateFamily<LoanAccounts> = TemplateFamily {
     assert!(diff_status.success());
 
     let diff_txt = std::fs::read_to_string(&diff_out).unwrap();
-    assert!(diff_txt.contains("+ variant Frozen"), "{diff_txt}");
+    assert!(diff_txt.contains("+ event WrittenOff"), "{diff_txt}");
     assert!(
-        diff_txt.contains("+ reject LoanFrozen when self.status == LoanStatus::Frozen"),
+        diff_txt.contains("+ apply WrittenOff: status = ObligationStatus::WrittenOff"),
         "{diff_txt}"
     );
     assert!(
-        diff_txt.contains("~ [core-demo] template RECORD_DISBURSAL"),
+        diff_txt.contains("+ reject AlreadyWrittenOff when self.status == ObligationStatus::WrittenOff"),
+        "{diff_txt}"
+    );
+    assert!(
+        diff_txt.contains("fn Obligation::is_due_for_liquidation [likely query]"),
         "{diff_txt}"
     );
 
     let diff_sm_txt = std::fs::read_to_string(tmp.join("diff.archetype.sourcemap")).unwrap();
-    assert!(diff_sm_txt.contains("cmd:core-demo::Loan::approve"));
-    assert!(diff_sm_txt.contains("ledger_template:core-demo::RECORD_DISBURSAL"));
+    assert!(diff_sm_txt.contains("cmd:core-credit::Obligation::allocate_payment"));
 
     // 3. Test self-contained HTML output (Atlas + Diff)
     let atlas_html_out = tmp.join("atlas.html");
@@ -326,10 +683,7 @@ pub const RECORD_DISBURSAL: TemplateFamily<LoanAccounts> = TemplateFamily {
     let atlas_html = std::fs::read_to_string(&atlas_html_out).unwrap();
     assert!(atlas_html.contains("<!doctype html>") || atlas_html.contains("<!DOCTYPE html>"));
     assert!(atlas_html.contains(r#""mode":"atlas""#));
-    assert!(atlas_html.contains("LoanFrozen"));
-    assert!(!atlas_html.contains(
-        r#"<script id="archetype-data" type="application/json">__ARCHETYPE_PAYLOAD__</script>"#
-    ));
+    assert!(atlas_html.contains("WrittenOff"));
 
     let diff_html_out = tmp.join("diff.html");
     let diff_html_status = Command::new(bin)
@@ -343,7 +697,469 @@ pub const RECORD_DISBURSAL: TemplateFamily<LoanAccounts> = TemplateFamily {
     assert!(diff_html_status.success());
     let diff_html = std::fs::read_to_string(&diff_html_out).unwrap();
     assert!(diff_html.contains(r#""mode":"diff""#));
-    assert!(diff_html.contains("RECORD_DISBURSAL"));
+    assert!(diff_html.contains("AlreadyWrittenOff"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn fsm_order_branch_rules_bon_builder_derived_state_and_ord_work() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-fsm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core/col\"]\n",
+    );
+    write(
+        &tmp,
+        "core/col/Cargo.toml",
+        r#"[package]
+name = "core-col"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+es-entity = "0.24"
+"#,
+    );
+
+    write(
+        &tmp,
+        "core/col/src/entity.rs",
+        r#"
+fn receivable_in(status: ObStatus) -> Option<AccountId> {
+    match status {
+        ObStatus::NotYetDue => Some(acc1),
+        ObStatus::Due => Some(acc2),
+        ObStatus::Overdue => Some(acc3),
+        ObStatus::Paid => None,
+    }
+}
+
+#[derive(EsEvent)]
+#[es_event(id = "ObId")]
+pub enum ObEvent {
+    Initialized { id: ObId, amount: Money },
+    DueRecorded { due_amount: Money },
+    OverdueRecorded { overdue_amount: Money },
+    PaymentAllocated { payment_id: PaymentId, alloc_id: AllocId, outstanding: Money },
+    Completed { alloc_id: AllocId },
+}
+
+#[derive(EsEntity)]
+pub struct Ob {
+    pub id: ObId,
+    initial_amount: Money,
+    dates: LifecycleDates,
+    events: EntityEvents<ObEvent>,
+}
+
+pub struct LifecycleDates {
+    due: Date,
+    overdue: Option<Date>,
+}
+
+impl LifecycleDates {
+    pub(crate) fn next_step(&self, status: ObStatus, as_of: Date) -> Option<Step> {
+        match (status, self.overdue) {
+            (ObStatus::NotYetDue, _) if self.due <= as_of => Some(Step::Due(self.due)),
+            (ObStatus::Due, Some(overdue)) if overdue <= as_of => Some(Step::Overdue(overdue)),
+            _ => None,
+        }
+    }
+}
+
+pub struct NewOb {
+    id: ObId,
+    amount: Money,
+    birth: Vec<Step>,
+}
+
+#[bon::bon]
+impl NewOb {
+    #[builder(start_fn = builder, finish_fn = build)]
+    pub fn try_new(id: ObId, amount: Money, as_of: Date) -> Result<Self, Err> {
+        if amount.is_zero() {
+            return Err(ZeroAmount);
+        }
+        Ok(Self { id, amount, birth: vec![] })
+    }
+}
+
+impl IntoEvents<ObEvent> for NewOb {
+    fn into_events(self) -> EntityEvents<ObEvent> {
+        let mut evs = vec![ObEvent::Initialized { id: self.id, amount: self.amount }];
+        if let Some(step) = self.birth.first() {
+            if matches!(step, Step::Due(_)) {
+                evs.push(ObEvent::DueRecorded { due_amount: self.amount });
+                if self.birth.len() > 1 {
+                    evs.push(ObEvent::OverdueRecorded { overdue_amount: self.amount });
+                }
+            }
+        }
+        EntityEvents::init(self.id, evs)
+    }
+}
+
+impl TryFromEvents<ObEvent> for Ob {
+    fn try_from_events(events: EntityEvents<ObEvent>) -> Result<Self, EsEntityError> {
+        let mut builder = Ob::hydrator();
+        for event in events.iter_all() {
+            match event {
+                ObEvent::Initialized { id, amount } => {
+                    builder.id(*id).initial_amount(*amount);
+                }
+                _ => {}
+            }
+        }
+        builder.build(events)
+    }
+}
+
+impl Ord for Ob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dates.due.cmp(&other.dates.due)
+    }
+}
+
+impl Ob {
+    pub fn status(&self) -> ObStatus {
+        self.events
+            .iter_all()
+            .rev()
+            .find_map(|e| match e {
+                ObEvent::DueRecorded { .. } => Some(ObStatus::Due),
+                ObEvent::OverdueRecorded { .. } => Some(ObStatus::Overdue),
+                ObEvent::Completed { .. } => Some(ObStatus::Paid),
+                ObEvent::Initialized { .. } | ObEvent::PaymentAllocated { .. } => None,
+            })
+            .unwrap_or(ObStatus::NotYetDue)
+    }
+
+    pub fn outstanding(&self) -> Money {
+        self.events
+            .iter_all()
+            .rev()
+            .find_map(|e| match e {
+                ObEvent::PaymentAllocated { outstanding, .. } => Some(*outstanding),
+                _ => None,
+            })
+            .unwrap_or(self.initial_amount)
+    }
+
+    pub fn receivable_account_id(&self) -> Option<AccountId> {
+        receivable_in(self.status())
+    }
+
+    pub(crate) fn transition(&mut self, as_of: Date) -> Idempotent<()> {
+        let Some(step) = self.dates.next_step(self.status(), as_of) else {
+            return Idempotent::AlreadyApplied;
+        };
+        match step {
+            Step::Due(_) => self.record_due(),
+            Step::Overdue(_) => self.record_overdue(),
+        }
+        Idempotent::Executed(())
+    }
+
+    fn record_due(&mut self) {
+        let outstanding = self.outstanding();
+        self.events.push(ObEvent::DueRecorded { due_amount: outstanding });
+    }
+
+    fn record_overdue(&mut self) {
+        let outstanding = self.outstanding();
+        self.events.push(ObEvent::OverdueRecorded { overdue_amount: outstanding });
+    }
+
+    pub(crate) fn allocate_payment(
+        &mut self,
+        payment_id: PaymentId,
+        available: Money,
+    ) -> Result<Idempotent<()>, Err> {
+        idempotency_guard!(
+            self.events.iter_all().rev(),
+            already_applied: ObEvent::PaymentAllocated { payment_id: id, .. } if id == payment_id
+        );
+        let _acc = self.receivable_account_id().ok_or(PaidAlready)?;
+        let alloc_id = AllocId::new();
+        let outstanding = self.outstanding() - available;
+        self.events.push(ObEvent::PaymentAllocated {
+            payment_id,
+            alloc_id,
+            outstanding,
+        });
+        if outstanding.is_zero() {
+            self.events.push(ObEvent::Completed { alloc_id });
+        }
+        Ok(Idempotent::Executed(()))
+    }
+}
+"#,
+    );
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+    let out = tmp.join("atlas.archetype");
+    let status = Command::new(bin)
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .expect("run archetype");
+    assert!(status.success());
+
+    let txt = std::fs::read_to_string(&out).unwrap();
+
+    // 1. Exact atomic FSM event order: resting state -> emitted event/batch per command call!
+    assert!(txt.contains("Initialized -> DueRecorded (via create, transition)"), "{txt}");
+    assert!(txt.contains("Initialized -> [DueRecorded, OverdueRecorded] (via create)"), "{txt}");
+    assert!(txt.contains("Initialized -> PaymentAllocated (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("Initialized -> [PaymentAllocated, Completed] (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("DueRecorded -> OverdueRecorded (via transition)"), "{txt}");
+    assert!(txt.contains("DueRecorded -> PaymentAllocated (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("DueRecorded -> [PaymentAllocated, Completed] (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("OverdueRecorded -> PaymentAllocated (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("OverdueRecorded -> [PaymentAllocated, Completed] (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("PaymentAllocated -> PaymentAllocated (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("PaymentAllocated -> [PaymentAllocated, Completed] (via allocate_payment)"), "{txt}");
+    assert!(txt.contains("PaymentAllocated -> DueRecorded (via transition)"), "{txt}");
+    assert!(txt.contains("PaymentAllocated -> OverdueRecorded (via transition)"), "{txt}");
+    assert!(!txt.contains("OverdueRecorded -> DueRecorded"), "{txt}");
+    assert!(!txt.contains("Initialized -> OverdueRecorded ("), "{txt}");
+    assert!(!txt.contains("Initialized -> Completed"), "{txt}");
+    assert!(!txt.contains("DueRecorded -> Completed"), "{txt}");
+    assert!(!txt.contains("OverdueRecorded -> Completed"), "{txt}");
+    assert!(!txt.contains("PaymentAllocated -> Completed"), "{txt}");
+    assert!(!txt.contains("Completed -> "), "{txt}");
+
+    // 2. Due & overdue rules expanded onto BOTH `create` and `transition`, and private helpers folded!
+    assert!(
+        txt.contains("emit DueRecorded { due_amount = self.outstanding() } when status == ObStatus::NotYetDue && self.dates.due <= as_of"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("emit OverdueRecorded { overdue_amount = self.outstanding() } when status == ObStatus::Due && self.dates.overdue matches Some(overdue) && overdue <= as_of"),
+        "{txt}"
+    );
+    assert!(!txt.contains("fn priv record_due"), "{txt}");
+    assert!(!txt.contains("fn priv record_overdue"), "{txt}");
+
+    // 3. `bon::bon` constructor inputs (`as_of`, NOT internal `birth`)
+    assert!(txt.contains("needs: id: ObId, amount: Money, as_of: Date"), "{txt}");
+    assert!(!txt.contains("birth:"), "{txt}");
+
+    // 4. Event-derived state shown in `apply:` for all events
+    assert!(txt.contains("DueRecorded: status = ObStatus::Due"), "{txt}");
+    assert!(txt.contains("OverdueRecorded: status = ObStatus::Overdue"), "{txt}");
+    assert!(txt.contains("PaymentAllocated: outstanding = outstanding"), "{txt}");
+    assert!(txt.contains("Completed: status = ObStatus::Paid"), "{txt}");
+
+    // 5. Shared fresh ID (`alloc_id`) NOT duplicated as `AllocId::new()`
+    assert!(txt.contains("emit Completed { alloc_id } when outstanding.is_zero()"), "{txt}");
+    assert!(!txt.contains("alloc_id = AllocId::new()"), "{txt}");
+
+    // 6. `impl Ord` captured
+    assert!(txt.contains("ord: self.dates.due.cmp(&other.dates.due)"), "{txt}");
+
+    // 7. First-class Value Object (`LifecycleDates`) extracted once at crate level
+    assert!(txt.contains("value pub LifecycleDates"), "{txt}");
+    assert!(
+        txt.contains("fn pub(crate) next_step(status: ObStatus, as_of: Date) -> Option<Step> [likely query] ="),
+        "{txt}"
+    );
+    assert!(txt.contains("used_by: core-col::Ob"), "{txt}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn custom_repo_sql_fns_and_migrations_diff_cleanly() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-repo-mig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core/prop\", \"lana/app\"]\n",
+    );
+    write(
+        &tmp,
+        "core/prop/Cargo.toml",
+        "[package]\nname = \"core-prop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nes-entity = \"0.24\"\n",
+    );
+    write(
+        &tmp,
+        "lana/app/Cargo.toml",
+        "[package]\nname = \"lana-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(&tmp, "lana/app/src/lib.rs", "");
+    write(&tmp, "core/prop/src/lib.rs", "pub mod entity;\n");
+    write(
+        &tmp,
+        "core/prop/src/entity.rs",
+        r##"
+#[derive(EsEvent)]
+#[es_event(id = "PropId")]
+pub enum PropEvent {
+    Initialized { id: PropId },
+}
+
+#[derive(EsEntity)]
+pub struct Prop {
+    pub id: PropId,
+    pub status: PropStatus,
+    events: EntityEvents<PropEvent>,
+}
+
+pub enum PropStatus {
+    Open,
+    Accepted,
+    Declined,
+}
+
+#[derive(EsRepo)]
+#[es_repo(entity = "Prop", tbl_prefix = "core", columns(status(ty = "PropStatus")))]
+pub struct PropRepo;
+
+impl PropRepo {
+    pub async fn has_open(&self, product_id: ProductId) -> Result<bool, PropFault> {
+        let ok = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM core_props WHERE product_id = $1 AND status = 'Open')"#,
+            product_id as ProductId,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ok)
+    }
+}
+"##,
+    );
+    write(
+        &tmp,
+        "lana/app/migrations/0001_init.sql",
+        r#"
+CREATE TABLE core_props (
+    id UUID PRIMARY KEY,
+    product_id UUID NOT NULL,
+    status VARCHAR NOT NULL
+);
+
+CREATE INDEX idx_core_props_open
+    ON core_props (product_id)
+    WHERE status = 'Open';
+"#,
+    );
+
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "base"]);
+
+    // Modify repo SQL predicate + enum + migration index & column
+    write(
+        &tmp,
+        "core/prop/src/entity.rs",
+        r##"
+#[derive(EsEvent)]
+#[es_event(id = "PropId")]
+pub enum PropEvent {
+    Initialized { id: PropId },
+}
+
+#[derive(EsEntity)]
+pub struct Prop {
+    pub id: PropId,
+    pub status: PropStatus,
+    events: EntityEvents<PropEvent>,
+}
+
+pub enum PropStatus {
+    Open,
+    Accepted,
+    Activated,
+    Declined,
+}
+
+#[derive(EsRepo)]
+#[es_repo(entity = "Prop", tbl_prefix = "core", columns(status(ty = "PropStatus")))]
+pub struct PropRepo;
+
+impl PropRepo {
+    pub async fn has_open(&self, product_id: ProductId) -> Result<bool, PropFault> {
+        let ok = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM core_props WHERE product_id = $1 AND status NOT IN ($2, $3))"#,
+            product_id as ProductId,
+            PropStatus::Activated as PropStatus,
+            PropStatus::Declined as PropStatus,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ok)
+    }
+}
+"##,
+    );
+    write(
+        &tmp,
+        "lana/app/migrations/0001_init.sql",
+        r#"
+CREATE TABLE core_props (
+    id UUID PRIMARY KEY,
+    product_id UUID NOT NULL,
+    status VARCHAR NOT NULL,
+    activated_at TIMESTAMPTZ
+);
+
+CREATE INDEX idx_core_props_open
+    ON core_props (product_id) INCLUDE (id)
+    WHERE status NOT IN ('Activated', 'Declined');
+"#,
+    );
+
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "update repo sql and migration"]);
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+    let diff_out = tmp.join("diff.archetype");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD"])
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&diff_out)
+        .status()
+        .expect("run archetype diff");
+    assert!(status.success());
+
+    let diff_txt = std::fs::read_to_string(&diff_out).unwrap();
+    assert!(
+        diff_txt.contains("repo fn Prop::has_open"),
+        "{diff_txt}"
+    );
+    assert!(
+        diff_txt.contains("status NOT IN ($2, $3)")
+            && diff_txt.contains("$2=PropStatus::Activated")
+            && diff_txt.contains("$3=PropStatus::Declined"),
+        "{diff_txt}"
+    );
+    assert!(
+        diff_txt.contains("value PropStatus") && diff_txt.contains("+ variant Activated"),
+        "{diff_txt}"
+    );
+    assert!(
+        diff_txt.contains("migrations:")
+            && diff_txt.contains("table core_props")
+            && diff_txt.contains("+ col activated_at: TIMESTAMPTZ")
+            && diff_txt.contains(
+                "+ index idx_core_props_open (product_id) INCLUDE (id) WHERE status NOT IN ('Activated', 'Declined')"
+            ),
+        "{diff_txt}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

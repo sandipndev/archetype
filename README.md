@@ -1,14 +1,14 @@
 # archetype
 
-Deterministic domain-invariant **Atlas** and **semantic Diff** tool for event-sourced Rust repositories built on the Galoy stack (`es-entity`, `cala` / `core-holding`, `obix`, `job`, `effects`, `errlanes`, `use-case`, `async-graphql`, `creusot`).
+Deterministic entity **Atlas** and **semantic Diff** tool for event-sourced Rust repositories built on `es-entity`.
 
-`archetype` parses Rust source directly (zero compilation of the target repo, ~200ms on a 90+ crate workspace) and emits **one canonical, span-free domain representation** plus an optional companion **`.sourcemap`** tying every node and output line back to its exact Rust `file:start..end`.
+`archetype` parses Rust source directly (zero compilation of the target repo) and emits **one canonical, span-free entity representation** plus an optional companion **`.sourcemap`** tying every entity and method back to its exact Rust `file:start..end`.
 
 ## Usage
 
 ### 1. Atlas mode (default)
 
-Generate a complete end-to-end domain snapshot of a repository:
+Generate a complete entity snapshot of a repository:
 
 ```sh
 # Parse current working tree to stdout
@@ -26,7 +26,7 @@ archetype /path/to/repo --ref main -o main.archetype --sourcemap
 
 ### 2. Diff mode
 
-Compare two git refs (or `<base>` against the current working tree) to emit a razor-sharp, LLM-ready domain diff — covering `crate_dependencies`, `rerouted_call_paths`, `affected_use_cases` (with pass-through route/trigger folding), `internal_logic_changes`, `invariants` (with untruncated guards, moved-guard detection, and event payload field diffs), `ledger`, `events_and_effects` (including public events & OBIX publisher mappings), `boundaries_and_authz`, `plans`, `escape_hatches`, and `blast_radius`, with inline `@ file:start-end` source spans:
+Compare two git refs (or `<base>` against the current working tree) to emit a focused, LLM-ready entity diff with inline `@ file:start-end` source spans:
 
 ```sh
 # Diff main against current working tree
@@ -39,22 +39,22 @@ archetype diff main..HEAD /path/to/repo -o pr.diff.archetype --sourcemap
 archetype diff main..HEAD /path/to/repo -o pr-diff.html
 ```
 
-Passing `-o <file>.html` (or `--html`) emits a single self-contained HTML file (~80–250 KB) with the SolidJS + Tailwind v4 Spec Diff viewer embedded directly inside the `archetype` binary (no backend, no network required):
+Passing `-o <file>.html` (or `--html`) emits a single self-contained HTML file with the SolidJS + Tailwind v4 Spec Diff viewer embedded directly inside the `archetype` binary (no backend, no network required).
 
-- **Lossless Before / After Spec Diff** — Side-by-side (`Split`) and `Unified` monospace code diffs of canonical `.archetype` blocks (`deps`, `call_paths`, `configs`, `entities` + companion `events`, `ledger`, `effects`/`triggers`/`publishers`/`public_events`, `rejections`, `use_cases`, `internal`) with collapsible unchanged context lines.
-- **Raw `.archetype` Tab + 1-Click Copy for LLM** — Inspect, filter, and copy the exact LLM-optimized text diff with line count and token estimate.
-- **Direct Source Navigation** — Every block links straight to its exact `file:start..end` in VS Code (`vscode://file/...`) and GitHub (`blob/<sha>/...`).
+## What It Captures (Entities Only)
 
-## What It Captures (Auto-Detected via `Cargo.toml`)
+For every `#[derive(EsEntity)]` entity, `archetype` captures ten things:
 
-- **`es-entity`**: `EsEntity` state & nested child aggregates (`SoftDelete`), `EsEvent` streams, `EsRepo` columns/scopes/`post_persist_hook`/`forgettable`, `TryFromEvents` hydration map, `IntoEvents` builders, and the 4 entity method shapes (`cmd`, `factory`, `guard`, `query`) including `idempotency_guard!`, guard-to-rejection rules, emitted events, and mutated fields.
-- **`cala` / `core-holding`**: `purposes!` (`Debit`/`Credit`, `entity`, `on_bs`/`off_bs`), `TemplateFamily` double-entry legs, and legacy `NewTxTemplate` definitions.
-- **`obix`**: `OutboxEvent` catalogs, `publisher.rs` private-to-public event projections (with pattern guards), and persistent/ephemeral channels.
-- **`effects` / `job`**: `Effect` contracts (`NAME`, `Capabilities`, `Args`/`Done`/`Error`, `Run` phase transitions, `JobEffectArgs` queues/dedup), all 10 host registrations (`SynchronousHost`, `JobHost`, `BisectingBatchHost`, `IsolatedBatchHost`, `SweepHost`, `SubscriptionHost`, `EphemeralSubscriptionHost`, `KeyedSubscriptionHost`, `InboxHost`, `ResidentHost`), `OutboxTrigger`/`EphemeralTrigger` matchers, `Sweep` definitions, and cross-module causal wiring.
-- **`errlanes`**: `Rejection` leaves & codes, `compose`/`delegate`/`Lift` (`unhandled = fatal`) families, and `Classify` faults.
-- **`use-case` / `io-permit` / `graphql`**: RBAC `mint_*` and `ctx.check` guards, repository scopes, `IoPermit` outbound I/O markers, service transactional steps, surface entry points, `permission_set!`, and GraphQL ingress routes.
-- **`decision-policy` / `plans` / `value-invariants` / `creusot`**: `ProcessDefinition`/`ProcessConclusion` precedence & case hooks, EOD & PII erasure DAGs, `text_newtype_impls!`, `define_domain_config!`, and Creusot `#[requires]`/`#[ensures]` contracts.
-- **`visibility` & `escape_hatches`**: `pub` vs `pub(crate)` visibility changes, `lint:allow(...)` suppressions, `pg_advisory_*` locks, in-memory caches, and direct SQL writes outside repos.
+1. **Fields**: type, visibility, optionality (`Option<T>`), defaults, and nested child aggregates (`Nested<T>` / `SoftDelete`).
+2. **Events**: `#[derive(EsEvent)]` variants and their payload fields (struct, tuple, and unit variants).
+3. **Creation**: `New<Entity>` required/optional inputs, creation validation guards, and initial events with their field values.
+4. **Commands**: refusals (including transitive checks inside helper functions), idempotency rules (`idempotency_guard!` with full `already_applied` patterns, `resets_on`, and early no-op returns), and recorded events (including unit/fieldless events).
+5. **Values written into each event**: field-level expressions written when recording each event (resolving local bindings).
+6. **Order of events**: inferred lifecycle transitions (`Initialized -> DueRecorded -> OverdueRecorded -> Settled`) derived from creation, hydration state effects, refusal guards, and `resets_on`.
+7. **What each event changes**: `TryFromEvents` hydration field/value transitions (`builder` chains, assignments, compound ops, and collection mutations) plus command in-memory mutations.
+8. **Queries with a rule**: read-only methods with real logic and their rule expressions (plain field getters, tests, and imports are omitted).
+9. **Who uses it**: jobs, routes, services, and functions across the workspace that create or invoke commands on the entity.
+10. **What leaves it**: public event projections from publishers and database columns from `#[derive(EsRepo)]`.
 
 ## Optional Repo Config (`archetype.toml`)
 
@@ -75,14 +75,14 @@ exclude_prefixes = ["examples/"]
 
 ```text
 crates/
-├── ir/       # Span-free DomainAtlas, DomainDiff, SourceMap, DiffSourceMap
+├── ir/       # Span-free entity-only DomainAtlas, DomainDiff, SourceMap, DiffSourceMap
 ├── loader/   # Parallel worktree & git-ref (ls-tree + cat-file --batch) loader
-├── hooks/    # Pluggable per-library AST hooks (es-entity, cala, obix, effects, errlanes, ...)
-├── linker/   # Cross-file const resolution, host/trigger linking, causal event DAG
-├── differ/   # Structural base..head semantic diff + 1-hop blast radius
+├── hooks/    # Entity AST extraction (es-entity + entity callers & publisher projections)
+├── linker/   # Helper refusal propagation, hydration/event linking, event-order inference
+├── differ/   # Structural base..head entity semantic diff
 ├── render/   # Canonical .archetype renderer, sourcemap writer & embedded single-file HTML renderer
 └── cli/      # `archetype` (Atlas default) and `archetype diff <base>[..<head>]`
-ui/           # SolidJS + Tailwind v4 lossless Spec Diff UI bundled into ui/dist/index.html via vite-plugin-singlefile
+ui/           # SolidJS + Tailwind v4 lossless Spec Diff UI bundled into ui/dist/index.html
 ```
 
 ### Rebuilding the UI

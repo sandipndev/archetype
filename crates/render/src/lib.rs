@@ -1,9 +1,10 @@
 use archetype_ir::{
-    DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EntityMethodModel, SourceMap,
+    DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EmittedEvent, EntityMethodModel,
+    FieldChange, IdempotencyRule, SourceMap, ValueMethodModel, ValueObjectModel,
 };
 use serde::Serialize;
 
-mod spec_blocks;
+pub mod spec_blocks;
 use spec_blocks::{SpecDiffBlock, build_atlas_spec_blocks, build_diff_spec_blocks};
 
 const UI_TEMPLATE_HTML: &str = include_str!("../../../ui/dist/index.html");
@@ -62,7 +63,7 @@ pub fn render_diff_html(
 ) -> Result<String, serde_json::Error> {
     let mut dmap_copy = diff_sourcemap.clone();
     let raw_text = render_diff(diff, &mut dmap_copy);
-    let blocks = build_diff_spec_blocks(base_atlas, head_atlas, diff, &dmap_copy);
+    let blocks = build_diff_spec_blocks(base_atlas, head_atlas, &dmap_copy);
     let payload = UiPayload {
         mode: "diff",
         repo_name: &diff.repo_name,
@@ -120,34 +121,67 @@ impl Writer {
     }
 }
 
+fn set_prefix_output_line(sourcemap: &mut SourceMap, prefix: &str, ln: usize) {
+    let key = sourcemap
+        .entries
+        .keys()
+        .find(|k| k.starts_with(prefix))
+        .cloned();
+    if let Some(k) = key {
+        sourcemap.set_output_line(&k, ln);
+    }
+}
+
+fn rejection_anchor(rej: &str) -> String {
+    let tail = rej.rsplit("::").next().unwrap_or(rej);
+    let ident: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() {
+        "Err".to_string()
+    } else {
+        ident
+    }
+}
+
 pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
     let mut w = Writer::new();
+
+    let total_entities: usize = atlas.crates.values().map(|c| c.entities.len()).sum();
+    let total_values: usize = atlas.crates.values().map(|c| c.values.len()).sum();
+    let total_events: usize = atlas
+        .crates
+        .values()
+        .flat_map(|c| c.entities.values())
+        .map(|e| e.events.len())
+        .sum();
+    let total_cmds: usize = atlas
+        .crates
+        .values()
+        .flat_map(|c| c.entities.values())
+        .map(|e| e.commands.len())
+        .sum();
+    let total_cols: usize = atlas
+        .crates
+        .values()
+        .flat_map(|c| c.entities.values())
+        .filter_map(|e| e.persistence.as_ref())
+        .map(|p| p.columns.len())
+        .sum();
 
     w.writeln(&format!(
         "# archetype atlas — repo: {} @ {}",
         atlas.repo_name, atlas.git_ref
     ));
     w.writeln(&format!(
-        "# hooks: {}",
-        atlas
-            .active_hooks
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
-    w.writeln(&format!(
-        "# summary: crates={} entities={} events={} repos={} effects={} triggers={} sweeps={} ledger_templates={} rejections={} routes={}",
+        "# summary: crates={} entities={} values={} events={} commands={} columns={}",
         atlas.crates.len(),
-        atlas.crates.values().map(|c| c.entities.len()).sum::<usize>(),
-        atlas.crates.values().map(|c| c.events.len()).sum::<usize>(),
-        atlas.crates.values().map(|c| c.repos.len()).sum::<usize>(),
-        atlas.crates.values().map(|c| c.effects.len()).sum::<usize>(),
-        atlas.crates.values().map(|c| c.triggers.len()).sum::<usize>(),
-        atlas.crates.values().map(|c| c.sweeps.len()).sum::<usize>(),
-        atlas.crates.values().map(|c| c.ledger_templates.len()).sum::<usize>(),
-        atlas.crates.values().map(|c| c.rejections.len()).sum::<usize>(),
-        atlas.routes.len(),
+        total_entities,
+        total_values,
+        total_events,
+        total_cmds,
+        total_cols
     ));
     w.blank();
 
@@ -158,16 +192,6 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
             cm.layer.as_str(),
             cm.path
         ));
-        if !cm.outbox_markers.is_empty() {
-            w.writeln(&format!(
-                "  outbox_markers: {}",
-                cm.outbox_markers
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
 
         for (ename, ent) in &cm.entities {
             let id = format!("entity:{crate_name}::{ename}");
@@ -184,503 +208,444 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
             let ln = w.writeln(&header);
             sourcemap.set_output_line(&id, ln);
 
+            // 1. Fields & Nested
             if !ent.fields.is_empty() {
-                let fs: Vec<String> = ent
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let d = if f.is_default { "=default" } else { "" };
-                        format!("{} {}:{}{}", f.vis.as_str(), f.name, f.ty, d)
-                    })
-                    .collect();
-                w.writeln(&format!("    state: {}", fs.join(", ")));
+                w.writeln("    fields:");
+                for f in &ent.fields {
+                    let mut flags = Vec::new();
+                    if f.is_optional {
+                        flags.push("optional");
+                    }
+                    if f.is_default {
+                        flags.push("default");
+                    }
+                    let fstr = if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", flags.join(", "))
+                    };
+                    let fln = w.writeln(&format!(
+                        "      {} {}: {}{fstr}",
+                        f.vis.as_str(),
+                        f.name,
+                        f.ty
+                    ));
+                    sourcemap.set_output_line(
+                        &format!("field:{crate_name}::{ename}::{}", f.name),
+                        fln,
+                    );
+                }
             }
             for n in &ent.nested {
                 let sd = if n.soft_delete { " [soft_delete]" } else { "" };
-                w.writeln(&format!("    nested {}: {}{}", n.field, n.child_type, sd));
+                let nln = w.writeln(&format!("    nested {}: {}{sd}", n.field, n.child_type));
+                sourcemap.set_output_line(
+                    &format!("nested:{crate_name}::{ename}::{}", n.field),
+                    nln,
+                );
             }
-            if let Some(cr) = &ent.created_by {
-                let sf = if cr.start_fn_fields.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [start_fn: {}]", cr.start_fn_fields.join(", "))
-                };
-                w.writeln(&format!(
-                    "    create {} -> [{}]{}",
-                    cr.builder_struct,
-                    cr.initial_events.join(", "),
-                    sf
-                ));
-            }
-            if !ent.hydration.is_empty() {
-                w.writeln("    hydrate:");
-                for (ev, fields) in &ent.hydration {
-                    w.writeln(&format!(
-                        "      {} -> {}",
-                        ev,
-                        fields.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ));
+
+            // 2. Events
+            if !ent.events.is_empty() {
+                w.writeln("    events:");
+                for v in &ent.events {
+                    let vln = if v.fields.is_empty() {
+                        w.writeln(&format!("      {}", v.name))
+                    } else {
+                        let fs: Vec<String> = v
+                            .fields
+                            .iter()
+                            .map(|f| {
+                                if f.name.starts_with('_') {
+                                    f.ty.clone()
+                                } else {
+                                    format!("{}: {}", f.name, f.ty)
+                                }
+                            })
+                            .collect();
+                        if v.fields.iter().all(|f| f.name.starts_with('_')) {
+                            w.writeln(&format!("      {}({})", v.name, fs.join(", ")))
+                        } else {
+                            w.writeln(&format!("      {} {{ {} }}", v.name, fs.join(", ")))
+                        }
+                    };
+                    sourcemap.set_output_line(
+                        &format!("event:{crate_name}::{ename}::{}", v.name),
+                        vln,
+                    );
                 }
             }
-            for (mname, m) in &ent.commands {
-                render_entity_method(&mut w, sourcemap, crate_name, ename, "cmd", mname, m);
-            }
-            for (mname, m) in &ent.factories {
-                render_entity_method(&mut w, sourcemap, crate_name, ename, "factory", mname, m);
-            }
-            for (mname, m) in &ent.guards {
-                render_entity_method(&mut w, sourcemap, crate_name, ename, "guard", mname, m);
-            }
-            if !ent.queries.is_empty() {
-                let qs: Vec<String> = ent
-                    .queries
-                    .values()
-                    .map(|q| format!("{} {}() -> {}", q.vis.as_str(), q.name, q.return_type))
-                    .collect();
-                w.writeln(&format!("    queries: {}", qs.join(" | ")));
-            }
-        }
 
-        for (evname, ev) in &cm.events {
-            let id = format!("event_enum:{crate_name}::{evname}");
-            let id_part = ev
-                .id_type
-                .as_deref()
-                .map(|i| format!(" (id: {i})"))
-                .unwrap_or_default();
-            let ln = w.writeln(&format!(
-                "  events {} {}{}:",
-                ev.vis.as_str(),
-                evname,
-                id_part
-            ));
-            sourcemap.set_output_line(&id, ln);
-            for v in &ev.variants {
-                if v.fields.is_empty() {
-                    w.writeln(&format!("    {}", v.name));
-                } else {
-                    let fs: Vec<String> = v
+            // 3. Creation
+            if let Some(cr) = &ent.created_by {
+                let cln = w.writeln(&format!("    create {}:", cr.builder_struct));
+                sourcemap.set_output_line(
+                    &format!("create:{crate_name}::{ename}::{}", cr.builder_struct),
+                    cln,
+                );
+                if !cr.fields.is_empty() {
+                    let fs: Vec<String> = cr
                         .fields
                         .iter()
-                        .map(|f| format!("{}: {}", f.name, f.ty))
-                        .collect();
-                    w.writeln(&format!("    {} {{ {} }}", v.name, fs.join(", ")));
-                }
-            }
-        }
-
-        for (rname, repo) in &cm.repos {
-            let id = format!("repo:{crate_name}::{rname}");
-            let mut flags = Vec::new();
-            if let Some(p) = &repo.tbl_prefix {
-                flags.push(format!("tbl_prefix={p}"));
-            }
-            if repo.in_op_only {
-                flags.push("in_op_only".to_string());
-            }
-            if repo.forgettable {
-                flags.push("forgettable".to_string());
-            }
-            if let Some(h) = &repo.post_persist_hook {
-                flags.push(format!("post_persist={h}"));
-            }
-            let ln = w.writeln(&format!(
-                "  repo {} {} -> {} [{}]",
-                repo.vis.as_str(),
-                rname,
-                repo.entity,
-                flags.join(", ")
-            ));
-            sourcemap.set_output_line(&id, ln);
-            for c in &repo.columns {
-                let mut cf = Vec::new();
-                if let Some(sc) = &c.scope {
-                    cf.push(format!("scope:{sc}"));
-                }
-                if c.find_by {
-                    cf.push("find_by".to_string());
-                }
-                if c.immutable {
-                    cf.push("immutable".to_string());
-                }
-                let ty = c.ty.as_deref().unwrap_or("?");
-                let fstr = if cf.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", cf.join(", "))
-                };
-                w.writeln(&format!("    col {}: {}{}", c.name, ty, fstr));
-            }
-        }
-
-        for (pname, p) in &cm.publishers {
-            let id = format!("publisher:{crate_name}::{pname}");
-            let target = p.target_event_enum.as_deref().unwrap_or("?");
-            let ln = w.writeln(&format!(
-                "  publisher {} -> {} [{}]",
-                pname, target, p.channel
-            ));
-            sourcemap.set_output_line(&id, ln);
-            for m in &p.mappings {
-                let g = m
-                    .guard
-                    .as_deref()
-                    .map(|g| format!(" [{g}]"))
-                    .unwrap_or_default();
-                w.writeln(&format!(
-                    "    {}{} => {}",
-                    m.source_event, g, m.target_event
-                ));
-            }
-        }
-
-        for (sname, eff) in &cm.effects {
-            let id = format!("effect:{crate_name}::{sname}");
-            let hosts = if eff.hosts.is_empty() {
-                "unregistered".to_string()
-            } else {
-                eff.hosts.iter().cloned().collect::<Vec<_>>().join("+")
-            };
-            let ln = w.writeln(&format!(
-                "  effect {} \"{}\" ({}) [host: {}, caps: {}, {}, {}]",
-                eff.vis.as_str(),
-                eff.name,
-                sname,
-                hosts,
-                eff.io_cap,
-                eff.pause_cap,
-                eff.authority_cap
-            ));
-            sourcemap.set_output_line(&id, ln);
-            w.writeln(&format!(
-                "    sig: ({}) -> Result<{}, {}>",
-                eff.args_type, eff.done_type, eff.error_type
-            ));
-            if !eff.phases.is_empty() {
-                w.writeln(&format!("    phases: {}", eff.phases.join(" -> ")));
-            }
-            if let Some(q) = &eff.queue_expr {
-                w.writeln(&format!("    queue: {q}"));
-            }
-            if let Some(d) = &eff.dedup_key_expr {
-                w.writeln(&format!("    dedup: {d}"));
-            }
-            for a in &eff.authz_mints {
-                w.writeln(&format!("    authz: {}", format_authz(a)));
-            }
-            if !eff.called_services.is_empty() {
-                w.writeln(&format!(
-                    "    calls: {}",
-                    eff.called_services
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            if !eff.inline_calls.is_empty() {
-                w.writeln(&format!(
-                    "    inline: {}",
-                    eff.inline_calls
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            if !eff.spawned_effects.is_empty() {
-                w.writeln(&format!(
-                    "    spawns: {}",
-                    eff.spawned_effects
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            if eff.uses_io_permit {
-                w.writeln("    outbound_io: IoPermit");
-            }
-        }
-
-        for (tname, tr) in &cm.triggers {
-            let id = format!("trigger:{crate_name}::{tname}");
-            let target = tr.target_effect.as_deref().unwrap_or("unresolved");
-            let ln = w.writeln(&format!(
-                "  trigger \"{}\" ({}) [{}] -> effect \"{}\"",
-                tr.subscriber, tname, tr.channel, target
-            ));
-            sourcemap.set_output_line(&id, ln);
-            for m in &tr.matched_events {
-                let ev = match &m.event_enum {
-                    Some(e) => format!("{e}::{}", m.variant),
-                    None => m.variant.clone(),
-                };
-                let f = m
-                    .filter
-                    .as_deref()
-                    .map(|x| format!(" if {x}"))
-                    .unwrap_or_default();
-                w.writeln(&format!("    on {}{}", ev, f));
-            }
-            if let Some(ck) = &tr.collapse_key {
-                w.writeln(&format!("    collapse_key: {ck}"));
-            }
-        }
-
-        for (swname, sw) in &cm.sweeps {
-            let id = format!("sweep:{crate_name}::{swname}");
-            let ln = w.writeln(&format!(
-                "  sweep \"{}\" ({}) args={} item={} shard={}",
-                sw.name, swname, sw.args_type, sw.item_type, sw.shard_type
-            ));
-            sourcemap.set_output_line(&id, ln);
-        }
-
-        if !cm.ledger_purposes.is_empty() {
-            w.writeln("  ledger_purposes:");
-            for (pname, p) in &cm.ledger_purposes {
-                let id = format!("ledger_purpose:{crate_name}::{pname}");
-                let ent = if p.entity_account { ", entity" } else { "" };
-                let ln = w.writeln(&format!(
-                    "    {} {}: {}, {}{}",
-                    p.vis.as_str(),
-                    pname,
-                    p.normal_balance,
-                    p.balance_sheet_side,
-                    ent
-                ));
-                sourcemap.set_output_line(&id, ln);
-            }
-        }
-
-        for (code, lt) in &cm.ledger_templates {
-            let id = format!("ledger_template:{crate_name}::{code}");
-            let et = lt
-                .entity_type
-                .as_deref()
-                .map(|e| format!(", entity_type={e}"))
-                .unwrap_or_default();
-            let ln = w.writeln(&format!("  ledger_template {code} [{}{}]", lt.kind, et));
-            sourcemap.set_output_line(&id, ln);
-            for leg in &lt.legs {
-                let amt = leg
-                    .amount
-                    .as_deref()
-                    .map(|a| format!(" amt={a}"))
-                    .unwrap_or_default();
-                w.writeln(&format!(
-                    "    {} {} [{}]{}",
-                    leg.direction, leg.account, leg.layer, amt
-                ));
-            }
-        }
-
-        for (pname, pol) in &cm.policies {
-            let id = format!("policy:{crate_name}::{pname}");
-            let ln = w.writeln(&format!(
-                "  decision_policy \"{}\" (cases={})",
-                pname, pol.opens_case
-            ));
-            sourcemap.set_output_line(&id, ln);
-            if !pol.variables.is_empty() {
-                w.writeln(&format!("    vars: {}", pol.variables.join(", ")));
-            }
-            if !pol.signals.is_empty() {
-                w.writeln(&format!("    signals: {}", pol.signals.join(", ")));
-            }
-            if !pol.precedence.is_empty() {
-                w.writeln(&format!("    precedence: {}", pol.precedence.join(" > ")));
-            }
-            if !pol.reason_rules.is_empty() {
-                w.writeln(&format!("    reasons: {}", pol.reason_rules.join(", ")));
-            }
-        }
-
-        if !cm.rejections.is_empty() {
-            w.writeln("  rejections:");
-            for (rname, r) in &cm.rejections {
-                let id = format!("rejection:{crate_name}::{rname}");
-                let mut parts = Vec::new();
-                if !r.codes.is_empty() {
-                    let cs: Vec<&str> = r.codes.iter().map(|c| c.code.as_str()).collect();
-                    parts.push(format!("codes=[{}]", cs.join(", ")));
-                }
-                if !r.composes.is_empty() {
-                    parts.push(format!(
-                        "composes=[{}]",
-                        r.composes.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ));
-                }
-                if !r.delegates.is_empty() {
-                    parts.push(format!(
-                        "delegates=[{}]",
-                        r.delegates.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ));
-                }
-                if !r.lifts.is_empty() {
-                    let ls: Vec<String> = r
-                        .lifts
-                        .iter()
-                        .map(|l| {
-                            if l.unhandled_fatal {
-                                format!("{}(unhandled=fatal)", l.source)
-                            } else {
-                                l.source.clone()
+                        .map(|f| {
+                            let mut tags = Vec::new();
+                            if f.is_start_fn {
+                                tags.push("start_fn");
                             }
+                            if f.is_optional {
+                                tags.push("optional");
+                            }
+                            if f.has_default {
+                                tags.push("default");
+                            }
+                            let tstr = if tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", tags.join(", "))
+                            };
+                            format!("{}: {}{tstr}", f.name, f.ty)
                         })
                         .collect();
-                    parts.push(format!("lifts=[{}]", ls.join(", ")));
+                    let nln = w.writeln(&format!("      needs: {}", fs.join(", ")));
+                    if let Some(first_f) = cr.fields.first() {
+                        sourcemap.set_output_line(
+                            &format!("create_needs:{crate_name}::{ename}::{}", first_f.name),
+                            nln,
+                        );
+                    }
                 }
-                let ln = w.writeln(&format!(
-                    "    {} {} {}",
-                    r.vis.as_str(),
-                    rname,
-                    parts.join(" ")
-                ));
-                sourcemap.set_output_line(&id, ln);
-            }
-        }
-
-        for (sname, svc) in &cm.services {
-            let id = format!("service:{crate_name}::{sname}");
-            let ln = w.writeln(&format!("  service {} {}", svc.vis.as_str(), sname));
-            sourcemap.set_output_line(&id, ln);
-            for (mname, m) in &svc.methods {
-                let mid = format!("service_fn:{crate_name}::{sname}::{mname}");
-                let ctx = m.ctx_kind.as_deref().unwrap_or("-");
-                let io = if m.uses_io_permit { " [IoPermit]" } else { "" };
-                let mln = w.writeln(&format!(
-                    "    fn {} {} [ctx: {}] -> {}{}",
-                    m.vis.as_str(),
-                    mname,
-                    ctx,
-                    m.return_type,
-                    io
-                ));
-                sourcemap.set_output_line(&mid, mln);
-                if !m.scopes.is_empty() {
-                    w.writeln(&format!(
-                        "      scopes: {}",
-                        m.scopes.iter().cloned().collect::<Vec<_>>().join(", ")
+                for (idx, g) in cr.guards.iter().enumerate() {
+                    let via = g
+                        .via_helper
+                        .as_deref()
+                        .map(|h| format!(" (via {h})"))
+                        .unwrap_or_default();
+                    let verb = guard_verb(g);
+                    let gln = w.writeln(&format!(
+                        "      {verb} {} when {}{via}",
+                        g.rejection, g.condition
                     ));
+                    let anchor = rejection_anchor(&g.rejection);
+                    sourcemap.set_output_line(
+                        &format!("create_reject:{crate_name}::{ename}::{idx}::{anchor}"),
+                        gln,
+                    );
                 }
-                if !m.steps.is_empty() {
-                    w.writeln(&format!("      steps: {}", m.steps.join(" -> ")));
+                for (idx, ev) in cr.initial_events.iter().enumerate() {
+                    let eln = w.writeln(&format!("      emit {}", format_emitted_event(ev)));
+                    sourcemap.set_output_line(
+                        &format!("create_emit:{crate_name}::{ename}::{idx}::{}", ev.variant),
+                        eln,
+                    );
                 }
             }
-        }
 
-        for (sname, surf) in &cm.surfaces {
-            w.writeln(&format!("  surface {} {}", surf.vis.as_str(), sname));
-            for (mname, m) in &surf.methods {
-                let sid = format!("surface:{crate_name}::{sname}::{mname}");
-                let del = if m.delegates_to.is_empty() {
+            // 6. Order of events
+            if !ent.event_order.is_empty() {
+                if ent.event_order_incomplete {
+                    w.writeln("    order (incomplete):");
+                } else {
+                    w.writeln("    order:");
+                }
+                for (idx, tr) in ent.event_order.iter().enumerate() {
+                    let cond = tr
+                        .condition
+                        .as_deref()
+                        .map(|c| format!(" [{c}]"))
+                        .unwrap_or_default();
+                    let oln = w.writeln(&format!(
+                        "      {} -> {} (via {}){cond}",
+                        tr.from, tr.to, tr.via
+                    ));
+                    let first_ev = tr
+                        .to
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .and_then(|s| s.split(',').next())
+                        .map(str::trim)
+                        .unwrap_or(tr.to.as_str());
+                    sourcemap.set_output_line(
+                        &format!("order:{crate_name}::{ename}::{idx}::{first_ev}"),
+                        oln,
+                    );
+                }
+            }
+
+            // 7. What each event changes (TryFromEvents + derived state)
+            if !ent.hydration.is_empty() {
+                w.writeln("    apply:");
+                for (ev, changes) in &ent.hydration {
+                    let aln = w.writeln(&format!("      {}: {}", ev, format_field_changes(changes)));
+                    sourcemap.set_output_line(&format!("apply:{crate_name}::{ename}::{ev}"), aln);
+                }
+            }
+
+            // 4 & 5. All methods rendered uniformly as `fn` with `[likely ...]` role tags
+            for (mname, m) in &ent.commands {
+                render_entity_method(
+                    &mut w,
+                    sourcemap,
+                    crate_name,
+                    ename,
+                    "cmd",
+                    Some("likely cmd"),
+                    mname,
+                    m,
+                );
+            }
+            for (mname, m) in &ent.guards {
+                let tag = if returns_unit_result(&m.return_type) {
+                    Some("likely assert")
+                } else {
+                    None
+                };
+                render_entity_method(&mut w, sourcemap, crate_name, ename, "guard", tag, mname, m);
+            }
+            for (mname, m) in &ent.factories {
+                render_entity_method(
+                    &mut w,
+                    sourcemap,
+                    crate_name,
+                    ename,
+                    "factory",
+                    Some("likely create"),
+                    mname,
+                    m,
+                );
+            }
+
+            // 8. Pure domain queries (`fn ... [likely query]`, plain getters excluded)
+            for (qname, q) in &ent.queries {
+                let qid = format!("query:{crate_name}::{ename}::{qname}");
+                let params: Vec<String> = q
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty))
+                    .collect();
+                let qln = w.writeln(&format!(
+                    "    fn {} {}({}) -> {} [likely query] = {}",
+                    q.vis.as_str(),
+                    qname,
+                    params.join(", "),
+                    q.return_type,
+                    q.rule
+                ));
+                sourcemap.set_output_line(&qid, qln);
+            }
+
+            // 8b. Entity ordering (`impl Ord`)
+            if let Some(ord) = &ent.ordering {
+                let oln = w.writeln(&format!("    ord: {ord}"));
+                sourcemap.set_output_line(&format!("ord:{crate_name}::{ename}::cmp"), oln);
+            }
+
+            // 9. Who uses it
+            if !ent.used_by.is_empty() {
+                w.writeln("    used_by:");
+                for (idx, c) in ent.used_by.iter().enumerate() {
+                    let uln = w.writeln(&format!(
+                        "      [{}] {} {} -> {}()",
+                        c.caller_crate, c.caller_kind, c.caller_name, c.method
+                    ));
+                    set_prefix_output_line(
+                        sourcemap,
+                        &format!("used_by:{crate_name}::{ename}::{idx}::"),
+                        uln,
+                    );
+                }
+            }
+
+            // 10a. Public events leaving the entity
+            if !ent.public_events.is_empty() {
+                w.writeln("    publishes:");
+                for (idx, pe) in ent.public_events.iter().enumerate() {
+                    let g = pe
+                        .guard
+                        .as_deref()
+                        .map(|g| format!(" [if {g}]"))
+                        .unwrap_or_default();
+                    let pln = w.writeln(&format!(
+                        "      {}{g} => {} [{}]",
+                        pe.source_event, pe.target_event, pe.channel
+                    ));
+                    let anchor = pe
+                        .target_event
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&pe.source_event);
+                    sourcemap.set_output_line(
+                        &format!("publishes:{crate_name}::{ename}::{idx}::{anchor}"),
+                        pln,
+                    );
+                }
+            }
+
+            // 10b. Database columns & repo persistence
+            if let Some(p) = &ent.persistence {
+                let mut flags = Vec::new();
+                if let Some(pref) = &p.tbl_prefix {
+                    flags.push(format!("tbl_prefix={pref}"));
+                }
+                if let Some(tbl) = &p.tbl {
+                    flags.push(format!("tbl={tbl}"));
+                }
+                if let Some(etbl) = &p.events_tbl {
+                    flags.push(format!("events_tbl={etbl}"));
+                }
+                if p.in_op_only {
+                    flags.push("in_op_only".to_string());
+                }
+                if p.forgettable {
+                    flags.push("forgettable".to_string());
+                }
+                if p.soft_delete {
+                    flags.push("soft_delete".to_string());
+                }
+                if p.snapshot {
+                    flags.push("snapshot".to_string());
+                }
+                if let Some(h) = &p.post_persist_hook {
+                    flags.push(format!("post_persist={h}"));
+                }
+                let fstr = if flags.is_empty() {
                     String::new()
                 } else {
-                    format!(" -> [{}]", m.delegates_to.join(", "))
+                    format!(" [{}]", flags.join(", "))
                 };
-                let ln = w.writeln(&format!("    {} {}{}", m.vis.as_str(), mname, del));
-                sourcemap.set_output_line(&sid, ln);
+                let rln = w.writeln(&format!("    columns ({}{fstr}):", p.repo_name));
+                sourcemap.set_output_line(
+                    &format!("repo:{crate_name}::{ename}::{}", p.repo_name),
+                    rln,
+                );
+                for c in &p.columns {
+                    let mut cf = Vec::new();
+                    if let Some(sc) = &c.scope {
+                        cf.push(format!("scope:{sc}"));
+                    }
+                    if c.find_by {
+                        cf.push("find_by".to_string());
+                    }
+                    if c.list_by {
+                        cf.push("list_by".to_string());
+                    }
+                    if c.list_for {
+                        cf.push("list_for".to_string());
+                    }
+                    if c.immutable {
+                        cf.push("immutable".to_string());
+                    }
+                    if c.nullable {
+                        cf.push("nullable".to_string());
+                    }
+                    if c.parent {
+                        cf.push("parent".to_string());
+                    }
+                    if let Some(v) = &c.virtual_expr {
+                        cf.push(format!("virtual={v}"));
+                    }
+                    let ty = c.ty.as_deref().unwrap_or("?");
+                    let cflags = if cf.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", cf.join(", "))
+                    };
+                    let cln = w.writeln(&format!("      {}: {}{cflags}", c.name, ty));
+                    sourcemap.set_output_line(
+                        &format!("col:{crate_name}::{ename}::{}", c.name),
+                        cln,
+                    );
+                }
+                for (fname, f) in &p.custom_fns {
+                    let params: Vec<String> = f
+                        .params
+                        .iter()
+                        .map(|pm| format!("{}: {}", pm.name, pm.ty))
+                        .collect();
+                    let tail = if !f.sql_queries.is_empty() {
+                        let sqls: Vec<String> = f
+                            .sql_queries
+                            .iter()
+                            .map(|q| {
+                                if q.args.is_empty() {
+                                    format!("sql: {}", q.sql)
+                                } else {
+                                    let binds: Vec<String> = q
+                                        .args
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, a)| format!("${}={a}", i + 1))
+                                        .collect();
+                                    format!("sql: {} [{}]", q.sql, binds.join(", "))
+                                }
+                            })
+                            .collect();
+                        format!(" = {}", sqls.join(" ; "))
+                    } else if let Some(b) = &f.body {
+                        format!(" = {b}")
+                    } else {
+                        String::new()
+                    };
+                    let fln = w.writeln(&format!(
+                        "      fn {} {}({}) -> {}{tail}",
+                        f.vis.as_str(),
+                        fname,
+                        params.join(", "),
+                        f.return_type
+                    ));
+                    sourcemap.set_output_line(
+                        &format!("repo_fn:{crate_name}::{ename}::{fname}"),
+                        fln,
+                    );
+                }
             }
         }
 
-        if !cm.value_invariants.is_empty() {
-            w.writeln("  value_invariants:");
-            for (vname, vi) in &cm.value_invariants {
-                let id = format!("value_invariant:{crate_name}::{vname}");
-                let ln = w.writeln(&format!("    {} [{}]: {}", vname, vi.kind, vi.rule));
-                sourcemap.set_output_line(&id, ln);
-            }
-        }
-
-        if !cm.configs.is_empty() {
-            w.writeln("  domain_configs:");
-            for (ckey, cfg) in &cm.configs {
-                let id = format!("config:{crate_name}::{ckey}");
-                let ln = w.writeln(&format!(
-                    "    \"{}\" [{}]: {}",
-                    ckey, cfg.visibility, cfg.ty
-                ));
-                sourcemap.set_output_line(&id, ln);
-            }
-        }
-
-        if !cm.escape_hatches.is_empty() {
-            w.writeln("  escape_hatches:");
-            for h in &cm.escape_hatches {
-                w.writeln(&format!("    [{}] {} :: {}", h.kind, h.symbol, h.detail));
-            }
+        for (vname, vo) in &cm.values {
+            render_value_object(&mut w, sourcemap, crate_name, vname, vo);
         }
 
         w.blank();
     }
 
-    if !atlas.routes.is_empty() {
-        w.writeln("ingress_routes:");
-        for r in &atlas.routes {
-            let id = format!("route:{}::{}::{}", r.server_crate, r.op_kind, r.op_name);
-            let rej = r
-                .rejection_family
-                .as_deref()
-                .map(|f| format!(" rejects={f}"))
-                .unwrap_or_default();
-            let ln = w.writeln(&format!(
-                "  [{}] {} {} -> [{}]{}",
-                r.server_crate,
-                r.op_kind,
-                r.op_name,
-                r.target_calls.join(", "),
-                rej
+    if !atlas.migrations.is_empty() {
+        w.writeln("migrations:");
+        for (tname, t) in &atlas.migrations.tables {
+            let tln = w.writeln(&format!("  table {} ({})", tname, t.file));
+            sourcemap.set_output_line(&format!("table::{tname}"), tln);
+            for c in &t.columns {
+                w.writeln(&format!("    col {}: {}", c.name, c.definition));
+            }
+            for con in &t.constraints {
+                w.writeln(&format!("    constraint {con}"));
+            }
+            if let Some(pb) = &t.partition_by {
+                w.writeln(&format!("    partition_by: {pb}"));
+            }
+            for idx in &t.indexes {
+                let prefix = if idx.unique { "unique index" } else { "index" };
+                let mut line = format!("    {prefix} {} ({})", idx.name, idx.columns);
+                if let Some(inc) = &idx.include {
+                    line.push_str(&format!(" INCLUDE ({inc})"));
+                }
+                if let Some(wh) = &idx.where_clause {
+                    line.push_str(&format!(" WHERE {wh}"));
+                }
+                let iln = w.writeln(&line);
+                sourcemap.set_output_line(&format!("index:{tname}::{}", idx.name), iln);
+            }
+        }
+        for (ename, e) in &atlas.migrations.enums {
+            let eln = w.writeln(&format!(
+                "  enum {} ({}) ({})",
+                ename,
+                e.variants.join(", "),
+                e.file
             ));
-            sourcemap.set_output_line(&id, ln);
+            sourcemap.set_output_line(&format!("sql_enum::{ename}"), eln);
         }
-        w.blank();
-    }
-
-    if !atlas.causal_edges.is_empty() {
-        w.writeln("causal_wiring:");
-        for e in &atlas.causal_edges {
-            let cond = e
-                .condition
-                .as_deref()
-                .map(|c| format!(" [if {c}]"))
-                .unwrap_or_default();
-            w.writeln(&format!(
-                "  {} --{}--> {}{}",
-                e.from, e.relation, e.to, cond
-            ));
-        }
-        w.blank();
-    }
-
-    if !atlas.plans.eod_phases.is_empty() || !atlas.plans.pii_erasure_phases.is_empty() {
-        w.writeln("plans:");
-        if !atlas.plans.eod_phases.is_empty() {
-            w.writeln("  eod:");
-            for p in &atlas.plans.eod_phases {
-                let id = format!("plan:eod::{}", p.name);
-                let after = if p.after.is_empty() {
-                    "(root)".to_string()
-                } else {
-                    format!("after [{}]", p.after.join(", "))
-                };
-                let ln = w.writeln(&format!("    {} {}", p.name, after));
-                sourcemap.set_output_line(&id, ln);
-            }
-        }
-        if !atlas.plans.pii_erasure_phases.is_empty() {
-            w.writeln("  pii_erasure:");
-            for p in &atlas.plans.pii_erasure_phases {
-                let id = format!("plan:pii::{}", p.name);
-                let after = if p.after.is_empty() {
-                    "(root)".to_string()
-                } else {
-                    format!("after [{}]", p.after.join(", "))
-                };
-                let ln = w.writeln(&format!("    {} {}", p.name, after));
-                sourcemap.set_output_line(&id, ln);
-            }
+        for o in atlas.migrations.objects.values() {
+            let oln = w.writeln(&format!("  {} {} = {}", o.kind, o.name, o.definition));
+            sourcemap.set_output_line(&format!("sql_obj:{}::{}", o.kind, o.name), oln);
         }
         w.blank();
     }
@@ -703,20 +668,36 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
     w.finish()
 }
 
+pub(crate) fn guard_verb(g: &archetype_ir::GuardRule) -> &'static str {
+    if g.is_fault { "fault" } else { "reject" }
+}
+
+pub(crate) fn returns_unit_result(ret: &str) -> bool {
+    ret.starts_with("Result<()")
+        || ret.contains("::Result<()")
+        || ret.starts_with("Result<Idempotent<()>")
+        || ret.contains("::Result<Idempotent<()>")
+}
+
 fn render_entity_method(
     w: &mut Writer,
     sourcemap: &mut SourceMap,
     crate_name: &str,
     entity_name: &str,
-    kind: &str,
+    node_kind: &str,
+    role_tag: Option<&str>,
     mname: &str,
     m: &EntityMethodModel,
 ) {
-    let id = format!("{kind}:{crate_name}::{entity_name}::{mname}");
-    let params: Vec<String> = m.params.iter().map(|p| p.name.clone()).collect();
+    let id = format!("{node_kind}:{crate_name}::{entity_name}::{mname}");
+    let params: Vec<String> = m
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let tag_str = role_tag.map(|t| format!(" [{t}]")).unwrap_or_default();
     let ln = w.writeln(&format!(
-        "    {} {} {}({}) -> {}",
-        kind,
+        "    fn {} {}({}) -> {}{tag_str}",
         m.vis.as_str(),
         mname,
         params.join(", "),
@@ -727,45 +708,294 @@ fn render_entity_method(
     for c in &m.contracts {
         w.writeln(&format!("      creusot {}: {}", c.kind, c.expr));
     }
-    for idem in &m.idempotent_if {
-        w.writeln(&format!("      idempotent_if: {idem}"));
+    for (idx, idem) in m.idempotent_if.iter().enumerate() {
+        let iln = w.writeln(&format!("      idempotent_if: {}", format_idem_rule(idem)));
+        set_prefix_output_line(
+            sourcemap,
+            &format!("idem:{node_kind}:{crate_name}::{entity_name}::{mname}::{idx}::"),
+            iln,
+        );
     }
-    for g in &m.guards {
-        w.writeln(&format!(
-            "      reject {} when {}",
+    for (idx, g) in m.guards.iter().enumerate() {
+        let via = g
+            .via_helper
+            .as_deref()
+            .map(|h| format!(" (via {h})"))
+            .unwrap_or_default();
+        let verb = guard_verb(g);
+        let gln = w.writeln(&format!(
+            "      {verb} {} when {}{via}",
             g.rejection, g.condition
         ));
+        let anchor = rejection_anchor(&g.rejection);
+        sourcemap.set_output_line(
+            &format!("reject:{node_kind}:{crate_name}::{entity_name}::{mname}::{idx}::{anchor}"),
+            gln,
+        );
     }
-    for ev in &m.emitted_events {
-        match &ev.condition {
-            Some(c) => w.writeln(&format!("      emit {} when {}", ev.variant, c)),
-            None => w.writeln(&format!("      emit {}", ev.variant)),
-        };
+    for (idx, ev) in m.emitted_events.iter().enumerate() {
+        let eln = w.writeln(&format!("      emit {}", format_emitted_event(ev)));
+        sourcemap.set_output_line(
+            &format!(
+                "emit:{node_kind}:{crate_name}::{entity_name}::{mname}::{idx}::{}",
+                ev.variant
+            ),
+            eln,
+        );
     }
     if !m.mutated_fields.is_empty() {
-        w.writeln(&format!(
+        let mln = w.writeln(&format!(
             "      mut: {}",
-            m.mutated_fields
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            format_field_changes(&m.mutated_fields)
         ));
+        if let Some(first_f) = m.mutated_fields.first() {
+            sourcemap.set_output_line(
+                &format!(
+                    "mut:{node_kind}:{crate_name}::{entity_name}::{mname}::{}",
+                    first_f.field
+                ),
+                mln,
+            );
+        }
     }
 }
 
-fn format_authz(a: &archetype_ir::AuthzCheck) -> String {
-    let mut parts = vec![a.kind.clone()];
-    if let Some(o) = &a.object {
-        parts.push(format!("obj={o}"));
+fn render_value_object(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    vname: &str,
+    vo: &ValueObjectModel,
+) {
+    let vid = format!("value:{crate_name}::{vname}");
+    let ln = w.writeln(&format!("  value {} {}", vo.vis.as_str(), vname));
+    sourcemap.set_output_line(&vid, ln);
+
+    if !vo.fields.is_empty() {
+        w.writeln("    fields:");
+        for f in &vo.fields {
+            let opt = if f.is_optional { " [optional]" } else { "" };
+            let fln = w.writeln(&format!("      {} {}: {}{opt}", f.vis.as_str(), f.name, f.ty));
+            if !f.name.starts_with('_') {
+                sourcemap.set_output_line(&format!("vfield:{crate_name}::{vname}::{}", f.name), fln);
+            }
+        }
     }
-    if let Some(act) = &a.action {
-        parts.push(format!("act={act}"));
+    if !vo.variants.is_empty() {
+        w.writeln("    variants:");
+        for v in &vo.variants {
+            let vln = if v.fields.is_empty() {
+                w.writeln(&format!("      {}", v.name))
+            } else {
+                let fs: Vec<String> = v
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        if f.name.starts_with('_') {
+                            f.ty.clone()
+                        } else {
+                            format!("{}: {}", f.name, f.ty)
+                        }
+                    })
+                    .collect();
+                if v.fields.iter().all(|f| f.name.starts_with('_')) {
+                    w.writeln(&format!("      {}({})", v.name, fs.join(", ")))
+                } else {
+                    w.writeln(&format!("      {} {{ {} }}", v.name, fs.join(", ")))
+                }
+            };
+            sourcemap.set_output_line(
+                &format!("vvariant:{crate_name}::{vname}::{}", v.name),
+                vln,
+            );
+        }
     }
-    if let Some(actor) = &a.actor {
-        parts.push(format!("actor={actor}"));
+    for (mname, m) in &vo.constructors {
+        render_value_method(
+            w,
+            sourcemap,
+            crate_name,
+            vname,
+            "vcreate",
+            Some("likely create"),
+            false,
+            mname,
+            m,
+        );
     }
-    parts.join(" ")
+    for (mname, m) in &vo.commands {
+        render_value_method(
+            w,
+            sourcemap,
+            crate_name,
+            vname,
+            "vcmd",
+            Some("likely cmd"),
+            false,
+            mname,
+            m,
+        );
+    }
+    for (mname, m) in &vo.assertions {
+        render_value_method(
+            w,
+            sourcemap,
+            crate_name,
+            vname,
+            "vassert",
+            Some("likely assert"),
+            false,
+            mname,
+            m,
+        );
+    }
+    for (mname, m) in &vo.functions {
+        let is_result = m.return_type.starts_with("Result<") || m.return_type.contains("::Result<");
+        let tag = if is_result { None } else { Some("likely query") };
+        render_value_method(w, sourcemap, crate_name, vname, "vfn", tag, true, mname, m);
+    }
+    if let Some(ord) = &vo.ordering {
+        let oln = w.writeln(&format!("    ord: {ord}"));
+        sourcemap.set_output_line(&format!("vord:{crate_name}::{vname}::cmp"), oln);
+    }
+    if !vo.used_by.is_empty() {
+        w.writeln(&format!("    used_by: {}", vo.used_by.join(", ")));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_value_method(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    vname: &str,
+    node_kind: &str,
+    role_tag: Option<&str>,
+    always_show_body: bool,
+    mname: &str,
+    m: &ValueMethodModel,
+) {
+    let params: Vec<String> = m
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let tag_str = role_tag.map(|t| format!(" [{t}]")).unwrap_or_default();
+    let tail = match &m.body {
+        Some(b)
+            if always_show_body
+                || (m.guards.is_empty()
+                    && m.idempotent_if.is_empty()
+                    && m.mutated_fields.is_empty()) =>
+        {
+            format!(" = {b}")
+        }
+        _ => String::new(),
+    };
+    let ln = w.writeln(&format!(
+        "    fn {} {}({}) -> {}{tag_str}{tail}",
+        m.vis.as_str(),
+        mname,
+        params.join(", "),
+        m.return_type
+    ));
+    sourcemap.set_output_line(&format!("{node_kind}:{crate_name}::{vname}::{mname}"), ln);
+
+    for (idx, idem) in m.idempotent_if.iter().enumerate() {
+        let iln = w.writeln(&format!("      idempotent_if: {}", format_idem_rule(idem)));
+        set_prefix_output_line(
+            sourcemap,
+            &format!("videm:{node_kind}:{crate_name}::{vname}::{mname}::{idx}::"),
+            iln,
+        );
+    }
+    for (idx, g) in m.guards.iter().enumerate() {
+        let via = g
+            .via_helper
+            .as_deref()
+            .map(|h| format!(" (via {h})"))
+            .unwrap_or_default();
+        let verb = guard_verb(g);
+        let gln = w.writeln(&format!(
+            "      {verb} {} when {}{via}",
+            g.rejection, g.condition
+        ));
+        let anchor = rejection_anchor(&g.rejection);
+        sourcemap.set_output_line(
+            &format!("vreject:{node_kind}:{crate_name}::{vname}::{mname}::{idx}::{anchor}"),
+            gln,
+        );
+    }
+    if !m.mutated_fields.is_empty() {
+        let mln = w.writeln(&format!(
+            "      mut: {}",
+            format_field_changes(&m.mutated_fields)
+        ));
+        if let Some(first_f) = m.mutated_fields.first() {
+            sourcemap.set_output_line(
+                &format!(
+                    "vmut:{node_kind}:{crate_name}::{vname}::{mname}::{}",
+                    first_f.field
+                ),
+                mln,
+            );
+        }
+    }
+}
+
+pub fn format_idem_rule(rule: &IdempotencyRule) -> String {
+    let mut s = rule.already_applied.clone();
+    if let Some(r) = &rule.resets_on {
+        s.push_str(&format!(" resets_on: {r}"));
+    }
+    if let Some(snap) = &rule.snapshot {
+        s.push_str(&format!(" snapshot: {snap}"));
+    }
+    s
+}
+
+pub fn format_emitted_event(ev: &EmittedEvent) -> String {
+    let mut s = ev.variant.clone();
+    if !ev.fields.is_empty() {
+        let fs: Vec<String> = ev
+            .fields
+            .iter()
+            .map(|f| {
+                if f.name.starts_with('_') {
+                    f.value.clone()
+                } else if f.name == f.value {
+                    f.name.clone()
+                } else {
+                    format!("{} = {}", f.name, f.value)
+                }
+            })
+            .collect();
+        if ev.fields.iter().all(|f| f.name.starts_with('_')) {
+            s.push_str(&format!("({})", fs.join(", ")));
+        } else {
+            s.push_str(&format!(" {{ {} }}", fs.join(", ")));
+        }
+    }
+    if let Some(c) = &ev.condition {
+        s.push_str(&format!(" when {c}"));
+    }
+    s
+}
+
+pub fn format_field_changes(changes: &[FieldChange]) -> String {
+    changes
+        .iter()
+        .map(|ch| {
+            if matches!(ch.op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+                format!("{} {} {}", ch.field, ch.op, ch.value)
+            } else if ch.value.is_empty() {
+                format!("{}.{}()", ch.field, ch.op)
+            } else {
+                format!("{}.{}({})", ch.field, ch.op, ch.value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
@@ -775,125 +1005,21 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
         diff.repo_name, diff.base_ref, diff.head_ref
     ));
     w.writeln(&format!(
-        "# summary: use_cases={} reroutes={} crate_deps={} internal_logic={} | invariants={} ledger={} events_and_effects={} boundaries_and_authz={} escape_hatches={} plans={} blast_radius={}",
-        diff.use_cases.len(),
-        diff.reroutes.len(),
-        diff.crate_deps.len(),
-        diff.internal_changes.len(),
-        diff.invariants.len(),
-        diff.ledger.len(),
-        diff.events_and_effects.len(),
-        diff.boundaries_and_authz.len(),
-        diff.escape_hatches.len(),
-        diff.plans.len(),
-        diff.blast_radius.len(),
+        "# summary: entity_changes={} value_changes={} migration_changes={}",
+        diff.entities.len(),
+        diff.values.len(),
+        diff.migrations.len()
     ));
     w.blank();
 
     if diff.is_empty() {
-        w.writeln("no domain model changes detected.");
+        w.writeln("no domain or migration changes detected.");
         return w.finish();
     }
 
-    if !diff.crate_deps.is_empty() {
-        w.writeln("crate_dependencies:");
-        for d in &diff.crate_deps {
-            w.writeln(&format!(
-                "  {} {} -> {}",
-                d.kind.prefix(),
-                d.from_crate,
-                d.to_crate
-            ));
-        }
-        w.blank();
-    }
-
-    if !diff.reroutes.is_empty() {
-        w.writeln("rerouted_call_paths:");
-        for r in &diff.reroutes {
-            let loc = fmt_diff_loc(dmap, &r.node_id);
-            let ln = w.writeln(&format!("  ~ [{}] {}{loc}", r.crate_name, r.display));
-            if let Some(entry) = dmap.entries.get_mut(&r.node_id) {
-                entry.output_line = Some(ln);
-            }
-            for rem in &r.removed_edges {
-                w.writeln(&format!("      - {rem}"));
-            }
-            for add in &r.added_edges {
-                w.writeln(&format!("      + {add}"));
-            }
-        }
-        w.blank();
-    }
-
-    if !diff.use_cases.is_empty() {
-        w.writeln("affected_use_cases:");
-        for uc in &diff.use_cases {
-            let tags = if uc.summary_tags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", uc.summary_tags.join("; "))
-            };
-            let ln = w.writeln(&format!(
-                "  [{}] [{}] {}{}",
-                uc.impact.label(),
-                uc.crate_name,
-                uc.display,
-                tags
-            ));
-            if let Some(entry) = dmap.entries.get_mut(&uc.entry_id) {
-                entry.output_line = Some(ln);
-            }
-            if !uc.reached_via.is_empty() {
-                w.writeln(&format!("      via: {}", uc.reached_via.join(", ")));
-            }
-            for path in &uc.witness_paths {
-                w.writeln(&format!("      path: {}", path.join(" -> ")));
-            }
-            if !uc.touched_configs.is_empty() {
-                w.writeln(&format!("      configs: {}", uc.touched_configs.join(", ")));
-            }
-        }
-        w.blank();
-    }
-
-    if !diff.internal_changes.is_empty() {
-        w.writeln("internal_logic_changes (verify in Rust):");
-        for ic in &diff.internal_changes {
-            let loc = fmt_diff_loc(dmap, &ic.node_id);
-            let ln = w.writeln(&format!("  ~ [{}] {}{loc}", ic.crate_name, ic.display));
-            if let Some(entry) = dmap.entries.get_mut(&ic.node_id) {
-                entry.output_line = Some(ln);
-            }
-            if !ic.reached_by.is_empty() {
-                w.writeln(&format!("      reached_by: {}", ic.reached_by.join(", ")));
-            }
-        }
-        w.blank();
-    }
-
-    render_diff_bucket(&mut w, dmap, "invariants", &diff.invariants);
-    render_diff_bucket(&mut w, dmap, "ledger", &diff.ledger);
-    render_diff_bucket(&mut w, dmap, "events_and_effects", &diff.events_and_effects);
-    render_diff_bucket(
-        &mut w,
-        dmap,
-        "boundaries_and_authz",
-        &diff.boundaries_and_authz,
-    );
-    render_diff_bucket(&mut w, dmap, "plans", &diff.plans);
-    render_diff_bucket(&mut w, dmap, "escape_hatches", &diff.escape_hatches);
-
-    if !diff.blast_radius.is_empty() {
-        w.writeln("blast_radius:");
-        for b in &diff.blast_radius {
-            w.writeln(&format!(
-                "  ! {} --{}--> {} ({})",
-                b.touched_node, b.relation, b.impacted_node, b.note
-            ));
-        }
-        w.blank();
-    }
+    render_diff_bucket(&mut w, dmap, "entities", &diff.entities);
+    render_diff_bucket(&mut w, dmap, "values", &diff.values);
+    render_diff_bucket(&mut w, dmap, "migrations", &diff.migrations);
 
     if !diff.warnings.is_empty() {
         w.writeln("parser_warnings:");

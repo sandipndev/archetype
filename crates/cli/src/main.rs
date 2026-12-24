@@ -86,8 +86,8 @@ fn build_atlas(
     tree: &SourceTree,
 ) -> Result<(archetype_ir::DomainAtlas, archetype_ir::SourceMap)> {
     let loaded = LoadedRepo::load(repo_root, tree)?;
-    let (active_hooks, facts) = archetype_hooks::run_all_hooks(&loaded);
-    Ok(archetype_linker::link(&loaded, active_hooks, facts))
+    let facts = archetype_hooks::run_all_hooks(&loaded);
+    Ok(archetype_linker::link(&loaded, facts))
 }
 
 fn wants_html(html_flag: bool, out_path: Option<&Path>) -> bool {
@@ -192,8 +192,24 @@ fn run_diff(
     sourcemap_opt: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let (base_tree, head_tree) = parse_range(range);
-    let (base_atlas, base_sm) = build_atlas(repo_root, &base_tree)?;
-    let (head_atlas, head_sm) = build_atlas(repo_root, &head_tree)?;
+    let ((base_loaded, base_facts), (head_loaded, head_facts)) = std::thread::scope(|s| {
+        let base_h = s.spawn(|| -> Result<_> {
+            let loaded = LoadedRepo::load(repo_root, &base_tree)?;
+            let facts = archetype_hooks::run_all_hooks(&loaded);
+            Ok((loaded, facts))
+        });
+        let head_h = s.spawn(|| -> Result<_> {
+            let loaded = LoadedRepo::load(repo_root, &head_tree)?;
+            let facts = archetype_hooks::run_all_hooks(&loaded);
+            Ok((loaded, facts))
+        });
+        let b = base_h.join().expect("base load thread panicked")?;
+        let h = head_h.join().expect("head load thread panicked")?;
+        Ok::<_, anyhow::Error>((b, h))
+    })?;
+
+    let ((base_atlas, base_sm), (head_atlas, head_sm)) =
+        archetype_linker::link_diff_pair(&base_loaded, base_facts, &head_loaded, head_facts);
 
     let (diff, mut diff_sm) = archetype_differ::diff(&base_atlas, &base_sm, &head_atlas, &head_sm);
 

@@ -1,12 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 pub mod diff;
-pub use diff::{
-    BlastRadiusItem, CallPathReroute, ChangeKind, CrateDepChange, DiffItem, DiffSourceMap,
-    DiffSourceMapEntry, DomainDiff, InternalLogicChange, UseCaseImpact, UseCaseImpactKind,
-};
+pub use diff::{ChangeKind, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainDiff};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceLoc {
@@ -97,14 +94,9 @@ impl Visibility {
 pub struct DomainAtlas {
     pub repo_name: String,
     pub git_ref: String,
-    pub active_hooks: BTreeSet<String>,
     pub crates: BTreeMap<String, CrateModel>,
-    pub public_events: BTreeMap<String, PublicEventModule>,
-    pub causal_edges: Vec<CausalEdge>,
-    pub routes: Vec<IngressRoute>,
-    pub plans: PlansModel,
-    #[serde(skip)]
-    pub call_graph: CallGraph,
+    #[serde(default, skip_serializing_if = "MigrationSchema::is_empty")]
+    pub migrations: MigrationSchema,
     pub warnings: Vec<ParserWarning>,
 }
 
@@ -113,13 +105,8 @@ impl DomainAtlas {
         Self {
             repo_name,
             git_ref,
-            active_hooks: BTreeSet::new(),
             crates: BTreeMap::new(),
-            public_events: BTreeMap::new(),
-            causal_edges: Vec::new(),
-            routes: Vec::new(),
-            plans: PlansModel::default(),
-            call_graph: CallGraph::default(),
+            migrations: MigrationSchema::default(),
             warnings: Vec::new(),
         }
     }
@@ -130,27 +117,9 @@ pub struct CrateModel {
     pub name: String,
     pub path: String,
     pub layer: Layer,
-    pub deps: BTreeSet<String>,
-    pub outbox_markers: BTreeSet<String>,
     pub entities: BTreeMap<String, EntityModel>,
-    pub events: BTreeMap<String, EventEnumModel>,
-    pub repos: BTreeMap<String, RepoModel>,
-    pub publishers: BTreeMap<String, PublisherModel>,
-    pub effects: BTreeMap<String, EffectModel>,
-    pub triggers: BTreeMap<String, TriggerModel>,
-    pub sweeps: BTreeMap<String, SweepModel>,
-    pub hosts: Vec<HostRegistration>,
-    pub ledger_purposes: BTreeMap<String, LedgerPurposeModel>,
-    pub ledger_templates: BTreeMap<String, LedgerTemplateModel>,
-    pub rejections: BTreeMap<String, RejectionModel>,
-    pub faults: BTreeMap<String, FaultModel>,
-    pub services: BTreeMap<String, ServiceModel>,
-    pub surfaces: BTreeMap<String, SurfaceModel>,
-    pub policies: BTreeMap<String, DecisionPolicyModel>,
-    pub value_invariants: BTreeMap<String, ValueInvariantModel>,
-    pub configs: BTreeMap<String, DomainConfigModel>,
-    pub permission_sets: BTreeMap<String, PermissionSetModel>,
-    pub escape_hatches: Vec<EscapeHatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, ValueObjectModel>,
 }
 
 impl CrateModel {
@@ -159,50 +128,13 @@ impl CrateModel {
             name,
             path,
             layer,
-            deps: BTreeSet::new(),
-            outbox_markers: BTreeSet::new(),
             entities: BTreeMap::new(),
-            events: BTreeMap::new(),
-            repos: BTreeMap::new(),
-            publishers: BTreeMap::new(),
-            effects: BTreeMap::new(),
-            triggers: BTreeMap::new(),
-            sweeps: BTreeMap::new(),
-            hosts: Vec::new(),
-            ledger_purposes: BTreeMap::new(),
-            ledger_templates: BTreeMap::new(),
-            rejections: BTreeMap::new(),
-            faults: BTreeMap::new(),
-            services: BTreeMap::new(),
-            surfaces: BTreeMap::new(),
-            policies: BTreeMap::new(),
-            value_invariants: BTreeMap::new(),
-            configs: BTreeMap::new(),
-            permission_sets: BTreeMap::new(),
-            escape_hatches: Vec::new(),
+            values: BTreeMap::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entities.is_empty()
-            && self.events.is_empty()
-            && self.repos.is_empty()
-            && self.publishers.is_empty()
-            && self.effects.is_empty()
-            && self.triggers.is_empty()
-            && self.sweeps.is_empty()
-            && self.hosts.is_empty()
-            && self.ledger_purposes.is_empty()
-            && self.ledger_templates.is_empty()
-            && self.rejections.is_empty()
-            && self.faults.is_empty()
-            && self.services.is_empty()
-            && self.surfaces.is_empty()
-            && self.policies.is_empty()
-            && self.value_invariants.is_empty()
-            && self.configs.is_empty()
-            && self.permission_sets.is_empty()
-            && self.escape_hatches.is_empty()
+        self.entities.is_empty() && self.values.is_empty()
     }
 }
 
@@ -213,14 +145,33 @@ pub struct EntityModel {
     pub id_type: Option<String>,
     pub event_enum: Option<String>,
     pub snapshot_type: Option<String>,
+    /// 1. Fields (type, optional or not) & nested child entities
     pub fields: Vec<FieldModel>,
     pub nested: Vec<NestedChildModel>,
+    /// 2. Events and their fields
+    pub events: Vec<EventVariantModel>,
+    /// 3. Creation: what it needs, what is checked, initial events & values
     pub created_by: Option<CreationModel>,
-    pub hydration: BTreeMap<String, BTreeSet<String>>,
+    /// 4 & 5. Commands, factories, and guard methods (refusals, idempotency, emitted events + values)
     pub commands: BTreeMap<String, EntityMethodModel>,
     pub factories: BTreeMap<String, EntityMethodModel>,
     pub guards: BTreeMap<String, EntityMethodModel>,
-    pub queries: BTreeMap<String, EntityMethodModel>,
+    /// 6. Inferred order of events
+    pub event_order: Vec<EventTransition>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_order_incomplete: bool,
+    /// 7. What each event changes (TryFromEvents + derived state)
+    pub hydration: BTreeMap<String, Vec<FieldChange>>,
+    /// 8. Domain functions with a rule (plain getters omitted) & entity ordering (`Ord`)
+    pub queries: BTreeMap<String, EntityQueryModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordering: Option<String>,
+    /// 9. Who uses this entity
+    pub used_by: Vec<EntityCaller>,
+    /// 10a. Public events emitted out of this entity
+    pub public_events: Vec<EntityPublicEvent>,
+    /// 10b. Database persistence & columns (from EsRepo)
+    pub persistence: Option<EntityPersistenceModel>,
     pub contracts: Vec<CreusotContract>,
 }
 
@@ -229,6 +180,7 @@ pub struct FieldModel {
     pub name: String,
     pub ty: String,
     pub vis: Visibility,
+    pub is_optional: bool,
     pub is_default: bool,
 }
 
@@ -242,8 +194,18 @@ pub struct NestedChildModel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreationModel {
     pub builder_struct: String,
-    pub initial_events: Vec<String>,
-    pub start_fn_fields: Vec<String>,
+    pub fields: Vec<CreationFieldModel>,
+    pub guards: Vec<GuardRule>,
+    pub initial_events: Vec<EmittedEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreationFieldModel {
+    pub name: String,
+    pub ty: String,
+    pub is_optional: bool,
+    pub is_start_fn: bool,
+    pub has_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,11 +214,29 @@ pub struct EntityMethodModel {
     pub vis: Visibility,
     pub params: Vec<ParamModel>,
     pub return_type: String,
-    pub idempotent_if: Vec<String>,
+    pub idempotent_if: Vec<IdempotencyRule>,
     pub guards: Vec<GuardRule>,
     pub emitted_events: Vec<EmittedEvent>,
-    pub mutated_fields: BTreeSet<String>,
+    pub mutated_fields: Vec<FieldChange>,
     pub contracts: Vec<CreusotContract>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityQueryModel {
+    pub name: String,
+    pub vis: Visibility,
+    pub params: Vec<ParamModel>,
+    pub return_type: String,
+    pub rule: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IdempotencyRule {
+    pub already_applied: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,15 +245,42 @@ pub struct ParamModel {
     pub ty: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GuardRule {
     pub condition: String,
     pub rejection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_helper: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_fault: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EmittedEvent {
     pub variant: String,
+    pub fields: Vec<EventFieldValue>,
+    pub condition: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EventFieldValue {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FieldChange {
+    pub field: String,
+    pub op: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EventTransition {
+    pub from: String,
+    pub to: String,
+    pub via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
 }
 
@@ -298,285 +305,187 @@ pub struct EventVariantModel {
     pub fields: Vec<ParamModel>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RepoModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub entity: String,
-    pub id_type: Option<String>,
-    pub tbl_prefix: Option<String>,
-    pub in_op_only: bool,
-    pub forgettable: bool,
-    pub post_persist_hook: Option<String>,
-    pub columns: Vec<RepoColumnModel>,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EntityCaller {
+    pub caller_crate: String,
+    pub caller_kind: String,
+    pub caller_name: String,
+    pub method: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EntityPublicEvent {
+    pub source_event: String,
+    pub guard: Option<String>,
+    pub target_event: String,
+    pub channel: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityPersistenceModel {
+    pub repo_name: String,
+    pub tbl_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tbl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_tbl: Option<String>,
+    pub in_op_only: bool,
+    pub forgettable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_delete: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot: bool,
+    pub post_persist_hook: Option<String>,
+    pub columns: Vec<RepoColumnModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_fns: BTreeMap<String, RepoCustomFnModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoCustomFnModel {
+    pub name: String,
+    pub vis: Visibility,
+    pub params: Vec<ParamModel>,
+    pub return_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sql_queries: Vec<RepoSqlQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RepoSqlQuery {
+    pub sql: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RepoColumnModel {
     pub name: String,
     pub ty: Option<String>,
     pub scope: Option<String>,
     pub find_by: bool,
+    pub list_by: bool,
+    pub list_for: bool,
     pub immutable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nullable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_expr: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueKind {
+    Struct,
+    Enum,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublisherModel {
-    pub name: String,
-    pub target_event_enum: Option<String>,
-    pub channel: String,
-    pub mappings: Vec<EventProjection>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventProjection {
-    pub source_event: String,
-    pub guard: Option<String>,
-    pub target_event: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EffectModel {
-    pub name: String,
-    pub struct_name: String,
-    pub vis: Visibility,
-    pub io_cap: String,
-    pub pause_cap: String,
-    pub authority_cap: String,
-    pub args_type: String,
-    pub done_type: String,
-    pub error_type: String,
-    pub hosts: BTreeSet<String>,
-    pub queue_expr: Option<String>,
-    pub dedup_key_expr: Option<String>,
-    pub phases: Vec<String>,
-    pub called_services: BTreeSet<String>,
-    pub spawned_effects: BTreeSet<String>,
-    pub authz_mints: Vec<AuthzCheck>,
-    pub uses_io_permit: bool,
-    pub inline_calls: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerModel {
-    pub subscriber: String,
-    pub struct_name: String,
-    pub channel: String,
-    pub matched_events: Vec<TriggerEventMatch>,
-    pub collapse_key: Option<String>,
-    pub target_effect: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerEventMatch {
-    pub event_enum: Option<String>,
-    pub variant: String,
-    pub filter: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SweepModel {
-    pub name: String,
-    pub struct_name: String,
-    pub args_type: String,
-    pub item_type: String,
-    pub shard_type: String,
-    pub error_type: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct HostRegistration {
-    pub host_kind: String,
-    pub effect_struct: String,
-    pub trigger_struct: Option<String>,
-    pub sweep_struct: Option<String>,
-    pub in_fn: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerPurposeModel {
+pub struct ValueObjectModel {
     pub name: String,
     pub vis: Visibility,
-    pub normal_balance: String,
-    pub entity_account: bool,
-    pub balance_sheet_side: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerTemplateModel {
-    pub code: String,
-    pub kind: String,
-    pub entity_type: Option<String>,
-    pub accounts_type: Option<String>,
-    pub description: Option<String>,
-    pub legs: Vec<LedgerLegModel>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerLegModel {
-    pub account: String,
-    pub direction: String,
-    pub layer: String,
-    pub amount: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RejectionModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub is_leaf: bool,
-    pub codes: Vec<RejectionCodeEntry>,
-    pub composes: BTreeSet<String>,
-    pub delegates: BTreeSet<String>,
-    pub lifts: Vec<LiftEdge>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RejectionCodeEntry {
-    pub variant: Option<String>,
-    pub code: String,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiftEdge {
-    pub source: String,
-    pub unhandled_fatal: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FaultModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub classification: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServiceModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub fields: Vec<ParamModel>,
-    pub methods: BTreeMap<String, ServiceMethodModel>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServiceMethodModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub is_async: bool,
-    pub ctx_kind: Option<String>,
-    pub return_type: String,
-    pub authz_checks: Vec<AuthzCheck>,
-    pub scopes: BTreeSet<String>,
-    pub steps: Vec<String>,
-    pub uses_io_permit: bool,
-    pub ledger_posts: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct AuthzCheck {
-    pub kind: String,
-    pub object: Option<String>,
-    pub action: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub methods: BTreeMap<String, SurfaceMethodModel>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceMethodModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub return_type: String,
-    pub delegates_to: Vec<String>,
-    pub authz_mints: Vec<AuthzCheck>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionPolicyModel {
-    pub process_type: String,
-    pub definition_struct: Option<String>,
-    pub conclusion_enum: Option<String>,
-    pub hold_enum: Option<String>,
-    pub variables: Vec<String>,
-    pub signals: Vec<String>,
-    pub precedence: Vec<String>,
-    pub holds: Vec<String>,
-    pub reason_rules: Vec<String>,
-    pub opens_case: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValueInvariantModel {
-    pub name: String,
-    pub vis: Visibility,
-    pub kind: String,
-    pub rule: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DomainConfigModel {
-    pub key: String,
-    pub struct_name: Option<String>,
-    pub ty: String,
-    pub visibility: String,
+    pub kind: ValueKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<FieldModel>,
-    pub default_expr: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionSetModel {
-    pub name: String,
-    pub permissions: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct EscapeHatch {
-    pub kind: String,
-    pub detail: String,
-    pub symbol: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicEventModule {
-    pub module_tag: String,
-    pub event_enum: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<EventVariantModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constructors: BTreeMap<String, ValueMethodModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<String, ValueMethodModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assertions: BTreeMap<String, ValueMethodModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub functions: BTreeMap<String, ValueMethodModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordering: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_by: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct CausalEdge {
-    pub from: String,
-    pub relation: String,
-    pub to: String,
-    pub condition: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct IngressRoute {
-    pub server_crate: String,
-    pub op_kind: String,
-    pub op_name: String,
-    pub target_calls: Vec<String>,
-    pub rejection_family: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueMethodModel {
+    pub name: String,
+    pub vis: Visibility,
+    pub params: Vec<ParamModel>,
+    pub return_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idempotent_if: Vec<IdempotencyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<GuardRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutated_fields: Vec<FieldChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlansModel {
-    pub eod_phases: Vec<PlanPhase>,
-    pub pii_erasure_phases: Vec<PlanPhase>,
+pub struct MigrationSchema {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tables: BTreeMap<String, SqlTableModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enums: BTreeMap<String, SqlEnumModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub objects: BTreeMap<String, SqlObjectModel>,
+}
+
+impl MigrationSchema {
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.enums.is_empty() && self.objects.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlTableModel {
+    pub name: String,
+    pub crate_name: String,
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<SqlColumnModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<SqlIndexModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct PlanPhase {
+pub struct SqlColumnModel {
     pub name: String,
-    pub after: Vec<String>,
-    pub backing: Option<String>,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SqlIndexModel {
+    pub name: String,
+    pub unique: bool,
+    pub columns: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_clause: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlEnumModel {
+    pub name: String,
+    pub crate_name: String,
+    pub file: String,
+    pub variants: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlObjectModel {
+    pub kind: String,
+    pub name: String,
+    pub crate_name: String,
+    pub file: String,
+    pub definition: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -585,81 +494,4 @@ pub struct ParserWarning {
     pub crate_name: String,
     pub message: String,
     pub file: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallGraph {
-    pub nodes: BTreeMap<String, CallNode>,
-    pub edges: Vec<CallEdge>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallNode {
-    pub id: String,
-    pub kind: CallNodeKind,
-    pub crate_name: String,
-    pub display: String,
-    pub is_entry_point: bool,
-    pub body_hash: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallNodeKind {
-    Route,
-    Effect,
-    Trigger,
-    SurfaceFn,
-    ServiceFn,
-    EntityFn,
-    HelperFn,
-    Config,
-    LedgerTemplate,
-}
-
-impl CallNodeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Route => "route",
-            Self::Effect => "effect",
-            Self::Trigger => "trigger",
-            Self::SurfaceFn => "surface",
-            Self::ServiceFn => "service",
-            Self::EntityFn => "entity",
-            Self::HelperFn => "fn",
-            Self::Config => "config",
-            Self::LedgerTemplate => "ledger",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallEdgeKind {
-    Calls,
-    ConfigRead,
-    ConfigWrite,
-    SpawnsEffect,
-    TriggersEffect,
-    LedgerPost,
-}
-
-impl CallEdgeKind {
-    pub fn verb(self) -> &'static str {
-        match self {
-            Self::Calls => "calls",
-            Self::ConfigRead => "reads",
-            Self::ConfigWrite => "writes",
-            Self::SpawnsEffect => "spawns",
-            Self::TriggersEffect => "triggers",
-            Self::LedgerPost => "posts",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct CallEdge {
-    pub from: String,
-    pub to: String,
-    pub kind: CallEdgeKind,
 }
