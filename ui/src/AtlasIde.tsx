@@ -130,6 +130,7 @@ function routeToHash(r: Route): string {
     return `#/service/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
   if (r.view === "effect")
     return `#/effect/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
+  if (r.view === "plan") return `#/plan/${encodeURIComponent(r.name)}`;
   if (r.view === "value")
     return `#/value/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
   if (r.view === "table") return `#/table/${encodeURIComponent(r.name)}`;
@@ -154,6 +155,7 @@ function parseHash(): Route | null {
     return { view: "service", crate: parts[1], name: parts[2] };
   if (parts[0] === "effect" && parts[1] && parts[2])
     return { view: "effect", crate: parts[1], name: parts[2] };
+  if (parts[0] === "plan" && parts[1]) return { view: "plan", name: parts[1] };
   if (parts[0] === "value" && parts[1] && parts[2])
     return { view: "value", crate: parts[1], name: parts[2] };
   if (parts[0] === "table" && parts[1]) return { view: "table", name: parts[1] };
@@ -164,6 +166,7 @@ function parseHash(): Route | null {
       "entities",
       "services",
       "effects",
+      "plans",
       "values",
       "events",
       "commands",
@@ -571,6 +574,9 @@ export function AtlasIde(props: {
       : []),
     ...(idx().summary.effects > 0
       ? [{ id: "effects" as const, label: "Effects", cnt: idx().summary.effects }]
+      : []),
+    ...(idx().summary.plans > 0
+      ? [{ id: "plans" as const, label: "Plans", cnt: idx().summary.plans }]
       : []),
     { id: "values" as const, label: "Values", cnt: idx().summary.values },
     { id: "events" as const, label: "Events", cnt: idx().summary.events },
@@ -3873,8 +3879,11 @@ export function AtlasIde(props: {
             buildForwardExecutionTree(idx(), ief(), { collapseAggregates: collapseAgg() }),
           );
           const revTree = createMemo(() =>
-            revOpen() ? buildReverseCalledByTree(idx(), ef().called_by ?? []) : [],
+            revOpen()
+              ? buildReverseCalledByTree(idx(), ef().called_by ?? [], 5, ef().triggered_by)
+              : [],
           );
+          const orchestratedPlan = () => idx().planByOrchestrator.get(ief().key) ?? null;
           const metaPairs = createMemo(() => {
             const m = ef().host_meta;
             if (!m) return [];
@@ -3935,6 +3944,17 @@ export function AtlasIde(props: {
                   <Show when={ef().inherits}>
                     <span class="d-badge">inherits {ef().inherits}</span>
                   </Show>
+                  <Show when={orchestratedPlan()}>
+                    {(pl) => (
+                      <button
+                        type="button"
+                        class="d-badge cursor-pointer hover:border-[var(--accent)]"
+                        onClick={() => navigate({ view: "plan", name: pl().name })}
+                      >
+                        plan: {pl().name} ({(pl().phases ?? []).length} phases) →
+                      </button>
+                    )}
+                  </Show>
                 </div>
               </div>
 
@@ -3977,6 +3997,61 @@ export function AtlasIde(props: {
                             <span class="d-badge">
                               {k}={v}
                             </span>
+                          )}
+                        </For>
+                      </div>
+                    </div>
+                  </Show>
+                  <Show when={(ef().triggered_by?.length ?? 0) > 0}>
+                    <div class="rule-row">
+                      <span class="rule-tag">on event</span>
+                      <div class="flex flex-col gap-1.5 min-w-0 flex-1">
+                        <For each={ef().triggered_by}>
+                          {(tr) => (
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <For
+                                each={tr.events && tr.events.length > 0 ? tr.events : ["*"]}
+                              >
+                                {(evName) => {
+                                  const tail = evName.split("::").pop() ?? evName;
+                                  const pub =
+                                    idx().publishersByPublicEvent.get(evName)?.[0] ??
+                                    idx().publishersByPublicEvent.get(tail)?.[0];
+                                  return (
+                                    <Show
+                                      when={pub}
+                                      fallback={<span class="d-badge event">{evName}</span>}
+                                    >
+                                      {(pHit) => (
+                                        <button
+                                          type="button"
+                                          class="d-badge event cursor-pointer hover:border-[var(--accent)]"
+                                          onClick={() =>
+                                            navigate({
+                                              view: "entity",
+                                              crate: pHit().entity.crateName,
+                                              name: pHit().entity.model.name,
+                                              focusEvent: pHit().sourceEvent,
+                                            })
+                                          }
+                                        >
+                                          {evName}
+                                        </button>
+                                      )}
+                                    </Show>
+                                  );
+                                }}
+                              </For>
+                              <span class="text-[10.5px] text-[var(--subtle)]">
+                                via {tr.trigger_struct}
+                                <Show when={tr.subscriber}> "{tr.subscriber}"</Show>
+                              </span>
+                              <SourceLinks
+                                payload={props.payload}
+                                loc={sm().trigger(ief().crateName, ef().name, tr.trigger_struct)}
+                                compact
+                              />
+                            </div>
                           )}
                         </For>
                       </div>
@@ -4098,14 +4173,16 @@ export function AtlasIde(props: {
                 </div>
               </section>
 
-              {/* Called By */}
-              <Show when={(ef().called_by?.length ?? 0) > 0}>
+              {/* Called By / Triggered By */}
+              <Show when={(ef().called_by?.length ?? 0) > 0 || (ef().triggered_by?.length ?? 0) > 0}>
                 <section id="sec-ecallers" class="mb-6 scroll-mt-4">
                   <div class="flex items-center justify-between gap-2 pb-1.5 mb-2.5 border-b">
                     <div class="flex items-center gap-2 font-bold text-[13.5px]">
-                      <span>Called by</span>
+                      <span>
+                        {(ef().called_by?.length ?? 0) > 0 ? "Called by" : "Triggered by"}
+                      </span>
                       <span class="mono text-[11px] font-medium text-[var(--subtle)]">
-                        {ef().called_by!.length}
+                        {(ef().called_by?.length ?? 0) + (ef().triggered_by?.length ?? 0)}
                       </span>
                     </div>
                     <button
@@ -4117,52 +4194,54 @@ export function AtlasIde(props: {
                       <span>Call Graph</span>
                     </button>
                   </div>
-                  <div class="flex flex-wrap gap-1.5 mono text-[11px] mb-2">
-                    <For each={ef().called_by}>
-                      {(u) => {
-                        const target = () => resolveCallerTarget(u);
-                        return (
-                          <span class="caller-chip">
-                            <span class="text-[var(--subtle)] text-[10px]">{u.caller_kind}</span>
-                            <span class="text-[var(--subtle)]">{u.caller_crate}::</span>
-                            <Show
-                              when={target()}
-                              fallback={<span class="font-medium">{u.caller_name}</span>}
-                            >
-                              {(tgt) => (
-                                <button
-                                  type="button"
-                                  class="font-medium hover:underline cursor-pointer text-left"
-                                  style={{
-                                    color:
+                  <Show when={(ef().called_by?.length ?? 0) > 0}>
+                    <div class="flex flex-wrap gap-1.5 mono text-[11px] mb-2">
+                      <For each={ef().called_by}>
+                        {(u) => {
+                          const target = () => resolveCallerTarget(u);
+                          return (
+                            <span class="caller-chip">
+                              <span class="text-[var(--subtle)] text-[10px]">{u.caller_kind}</span>
+                              <span class="text-[var(--subtle)]">{u.caller_crate}::</span>
+                              <Show
+                                when={target()}
+                                fallback={<span class="font-medium">{u.caller_name}</span>}
+                              >
+                                {(tgt) => (
+                                  <button
+                                    type="button"
+                                    class="font-medium hover:underline cursor-pointer text-left"
+                                    style={{
+                                      color:
+                                        tgt().kind === "effect"
+                                          ? "var(--c-effect)"
+                                          : "var(--c-service)",
+                                    }}
+                                    onClick={() =>
                                       tgt().kind === "effect"
-                                        ? "var(--c-effect)"
-                                        : "var(--c-service)",
-                                  }}
-                                  onClick={() =>
-                                    tgt().kind === "effect"
-                                      ? navigate({
-                                          view: "effect",
-                                          crate: tgt().crate,
-                                          name: tgt().name,
-                                        })
-                                      : navigate({
-                                          view: "service",
-                                          crate: tgt().crate,
-                                          name: tgt().name,
-                                          focusFn: tgt().focusFn,
-                                        })
-                                  }
-                                >
-                                  {u.caller_name}
-                                </button>
-                              )}
-                            </Show>
-                          </span>
-                        );
-                      }}
-                    </For>
-                  </div>
+                                        ? navigate({
+                                            view: "effect",
+                                            crate: tgt().crate,
+                                            name: tgt().name,
+                                          })
+                                        : navigate({
+                                            view: "service",
+                                            crate: tgt().crate,
+                                            name: tgt().name,
+                                            focusFn: tgt().focusFn,
+                                          })
+                                    }
+                                  >
+                                    {u.caller_name}
+                                  </button>
+                                )}
+                              </Show>
+                            </span>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </Show>
                   <Show when={revOpen()}>
                     <div class="rounded-md border p-2.5 bg-[var(--background)]">
                       <CallGraphTree nodes={revTree()} direction="up" onNavigate={navigate} />
@@ -4181,6 +4260,200 @@ export function AtlasIde(props: {
           );
         }}
       </Show>
+    );
+  }
+
+  function PlanView(p: { planName: string }) {
+    const plan = createMemo(() => idx().planByName.get(p.planName));
+    const [srcOpen, setSrcOpen] = createSignal(false);
+
+    return (
+      <Show when={plan()} fallback={<div class="mono">Plan not found</div>}>
+        {(pl) => {
+          const smKey = () => `plan::${pl().name}`;
+          const loc = () => sm().plan(pl().name);
+          const planSrc = () => props.payload.sources?.[smKey()] ?? null;
+          const phases = () => pl().phases ?? [];
+          const orch = () =>
+            pl().orchestrator_crate && pl().orchestrator_effect
+              ? idx().effectByKey.get(`${pl().orchestrator_crate}::${pl().orchestrator_effect}`)
+              : undefined;
+
+          return (
+            <div>
+              <div class="pb-3.5 mb-5 border-b">
+                <div class="flex items-start justify-between gap-2 flex-wrap">
+                  <div class="flex items-baseline flex-wrap gap-2 mono">
+                    <span class="text-[15px] font-semibold" style={{ color: "var(--c-kw)" }}>
+                      plan
+                    </span>
+                    <span
+                      class="text-[20px] sm:text-[21px] font-bold tracking-tight break-words"
+                      style={{ color: "var(--c-effect)" }}
+                    >
+                      {pl().name}
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <Show when={planSrc()}>
+                      <button
+                        type="button"
+                        class={`disclosure-btn ${srcOpen() ? "open" : ""}`}
+                        onClick={() => setSrcOpen((v) => !v)}
+                      >
+                        <span>{srcOpen() ? "▾" : "▸"}</span>
+                        <span>Source</span>
+                      </button>
+                    </Show>
+                    <SourceLinks payload={props.payload} loc={loc()} />
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 mt-2 mono text-[11px]">
+                  <span class="d-badge">{pl().crate_name}</span>
+                  <span class="d-badge">{phases().length} phases</span>
+                  <Show when={orch()}>
+                    {(o) => (
+                      <button
+                        type="button"
+                        class="d-badge effect cursor-pointer hover:border-[var(--accent)]"
+                        onClick={() =>
+                          navigate({ view: "effect", crate: o().crateName, name: o().model.name })
+                        }
+                      >
+                        orchestrator: {o().crateName}::{o().model.name}
+                      </button>
+                    )}
+                  </Show>
+                </div>
+              </div>
+
+              <section class="mb-6">
+                <div class="flex flex-col gap-2">
+                  <For each={phases()}>
+                    {(ph, i) => {
+                      const targetEff = () =>
+                        ph.effect_crate && ph.effect
+                          ? idx().effectByKey.get(`${ph.effect_crate}::${ph.effect}`)
+                          : undefined;
+                      return (
+                        <div class="rounded-md border bg-[var(--background)] px-3 py-2.5 flex flex-col gap-1.5 mono text-[11.5px]">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex flex-wrap items-center gap-2 min-w-0">
+                              <span class="text-[10.5px] text-[var(--subtle)] w-5 shrink-0">
+                                {i() + 1}.
+                              </span>
+                              <span class="font-semibold break-words">{ph.name}</span>
+                              <span class="d-badge">
+                                {ph.blocking ? "blocking" : "non-blocking"}
+                              </span>
+                            </div>
+                            <Show
+                              when={targetEff()}
+                              fallback={
+                                <Show when={ph.effect}>
+                                  <span class="text-[var(--muted-foreground)]">
+                                    → {ph.effect_crate ? `${ph.effect_crate}::` : ""}
+                                    {ph.effect}
+                                  </span>
+                                </Show>
+                              }
+                            >
+                              {(ef) => (
+                                <button
+                                  type="button"
+                                  class="inline-flex items-center gap-1 hover:underline cursor-pointer text-left"
+                                  style={{ color: "var(--c-effect)" }}
+                                  onClick={() =>
+                                    navigate({
+                                      view: "effect",
+                                      crate: ef().crateName,
+                                      name: ef().model.name,
+                                    })
+                                  }
+                                >
+                                  <span>→</span>
+                                  <span class="text-[var(--subtle)]">{ef().crateName}::</span>
+                                  <span class="font-semibold">{ef().model.name}</span>
+                                  <span class="d-badge text-[10px]">
+                                    {effectHostLabel(ef().model.host)}
+                                  </span>
+                                </button>
+                              )}
+                            </Show>
+                          </div>
+                          <Show when={(ph.after?.length ?? 0) > 0}>
+                            <div class="flex flex-wrap items-center gap-1 pl-7 text-[10.5px] text-[var(--subtle)]">
+                              <span>after:</span>
+                              <For each={ph.after}>
+                                {(dep) => <span class="d-badge text-[10px]">{dep}</span>}
+                              </For>
+                            </div>
+                          </Show>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </section>
+
+              <Show when={srcOpen() && planSrc()}>
+                <section class="mb-6">
+                  <SourceCodeViewer code={planSrc()!} startLine={loc()?.start_line ?? 1} />
+                </section>
+              </Show>
+            </div>
+          );
+        }}
+      </Show>
+    );
+  }
+
+  function PlansCatalogue() {
+    return (
+      <div>
+        <div class="pb-3 mb-4 border-b flex items-baseline justify-between gap-2">
+          <h1 class="text-[19px] font-bold tracking-tight">Process Plans</h1>
+          <span class="mono text-[11.5px] text-[var(--subtle)]">
+            {idx().plans.length} plan{idx().plans.length === 1 ? "" : "s"}
+          </span>
+        </div>
+        <div class="flex flex-col gap-3">
+          <For each={idx().plans}>
+            {(pl) => {
+              const phases = () => pl.phases ?? [];
+              const blockingCount = () => phases().filter((ph) => ph.blocking).length;
+              const edgeCount = () =>
+                phases().reduce((acc, ph) => acc + (ph.after?.length ?? 0), 0);
+              return (
+                <button
+                  type="button"
+                  onClick={() => navigate({ view: "plan", name: pl.name })}
+                  class="rounded-md border bg-[var(--background)] hover:border-[var(--accent)] p-3.5 text-left cursor-pointer flex flex-col gap-2"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2 mono">
+                    <span class="text-[15px] font-bold" style={{ color: "var(--c-effect)" }}>
+                      {pl.name}
+                    </span>
+                    <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span class="d-badge">{pl.crate_name}</span>
+                      <span class="d-badge">{phases().length} phases</span>
+                      <span class="d-badge">{blockingCount()} blocking</span>
+                      <span class="d-badge">{edgeCount()} deps</span>
+                    </div>
+                  </div>
+                  <Show when={pl.orchestrator_effect}>
+                    <div class="mono text-[11.5px] text-[var(--muted-foreground)]">
+                      orchestrator:{" "}
+                      {pl.orchestrator_crate ? `${pl.orchestrator_crate}::` : ""}
+                      {pl.orchestrator_effect}
+                    </div>
+                  </Show>
+                </button>
+              );
+            }}
+          </For>
+        </div>
+      </div>
     );
   }
 
@@ -5930,6 +6203,8 @@ export function AtlasIde(props: {
                   return <ServiceView crateName={r.crate} serviceName={r.name} />;
                 case "effect":
                   return <EffectView crateName={r.crate} effectName={r.name} />;
+                case "plan":
+                  return <PlanView planName={r.name} />;
                 case "value":
                   return <ValueView crateName={r.crate} valueName={r.name} />;
                 case "table":
@@ -5942,6 +6217,8 @@ export function AtlasIde(props: {
                   return <ServicesCatalogue />;
                 case "effects":
                   return <EffectsCatalogue />;
+                case "plans":
+                  return <PlansCatalogue />;
                 case "values":
                   return <ValuesCatalogue />;
                 case "events":

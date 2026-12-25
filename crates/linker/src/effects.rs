@@ -4,11 +4,14 @@ use archetype_hooks::callers::{
     ChainStep, FnCallFact, RawCall, RawChain, ReceiverBase, StructTypeFact,
 };
 use archetype_hooks::effects::{
-    EffectImplFact, HandleFieldFact, HostRegFact, JobArgsFact, SweepImplFact,
+    EffectImplFact, FieldCallBindingFact, FieldEffectBindingFact, HandleFieldFact,
+    HandleTypeAliasFact, HostRegFact, JobArgsFact, PhaseDefFact, PlanBuilderFact, PlanCallFact,
+    SweepImplFact, TriggerImplFact, TriggerRegFact,
 };
 use archetype_ir::{
     DomainAtlas, EffectHostKind, EffectHostMeta, EffectIo, EffectModel, EffectPause, EffectStage,
-    EffectStageKind, EntityCaller, ServiceCallStep, ServiceStepKind, SourceMap,
+    EffectStageKind, EffectTrigger, EntityCaller, PlanPhaseModel, ProcessPlanModel,
+    ServiceCallStep, ServiceStepKind, SourceMap,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -25,6 +28,15 @@ pub fn attach_effects(
     job_args: Vec<(String, JobArgsFact)>,
     host_regs: Vec<(String, HostRegFact)>,
     handle_fields: Vec<(String, HandleFieldFact)>,
+    handle_aliases: Vec<(String, HandleTypeAliasFact)>,
+    field_bindings: Vec<(String, FieldEffectBindingFact)>,
+    field_call_bindings: Vec<(String, FieldCallBindingFact)>,
+    str_consts: Vec<(String, String, String)>,
+    trigger_impls: Vec<(String, TriggerImplFact)>,
+    trigger_regs: Vec<(String, TriggerRegFact)>,
+    phase_defs: Vec<(String, PhaseDefFact)>,
+    plan_builders: Vec<(String, PlanBuilderFact)>,
+    plan_calls: Vec<(String, PlanCallFact)>,
 ) {
     // 1. Build global type resolution tables
     let mut struct_fields: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
@@ -182,6 +194,7 @@ pub fn attach_effects(
             .push(cname.clone());
         if let Some(aid) = &ef.args_ident
             && aid != "()"
+            && aid != "EodContext"
         {
             args_by_crate.insert(
                 (cname.clone(), aid.clone()),
@@ -189,6 +202,20 @@ pub fn attach_effects(
             );
             args_by_short
                 .entry(aid.clone())
+                .or_default()
+                .push((cname.clone(), ef.struct_name.clone()));
+        }
+        if let Some(inner_id) = &ef.args_inner_ident
+            && inner_id != "()"
+            && inner_id != "EodContext"
+            && ef.args_ident.as_deref() != Some(inner_id.as_str())
+            && !matches!(inner_id.as_str(), "Iam" | "I" | "E")
+        {
+            args_by_crate
+                .entry((cname.clone(), inner_id.clone()))
+                .or_insert_with(|| (cname.clone(), ef.struct_name.clone()));
+            args_by_short
+                .entry(inner_id.clone())
                 .or_default()
                 .push((cname.clone(), ef.struct_name.clone()));
         }
@@ -240,11 +267,71 @@ pub fn attach_effects(
         None
     };
 
-    let resolve_effect_by_args = |from_crate: &str, args_name: &str| -> Option<(String, String)> {
+    // 3. Build handle-field -> Effect map (SynchronousEffect, JobEffect, InboxEffect, SweepEffect, BatchEffect, KeyedSubscriptions + aliases + *Spawner wrappers!)
+    let mut handle_field_to_effect: BTreeMap<(String, String, String), (String, String)> =
+        BTreeMap::new();
+    let mut spawner_struct_to_effect: BTreeMap<(String, String), (String, String)> =
+        BTreeMap::new();
+
+    // Index Sweep::Args -> ItemEffect via HostRegFact (so SweepEffect<SweepArgs> resolves!)
+    for (reg_crate, reg) in &host_regs {
+        if reg.host_kind == EffectHostKind::Sweep
+            && let Some(sw_name) = &reg.sweep_struct
+            && let Some(eff_key) = resolve_effect_by_name(reg_crate, &reg.effect_struct)
+            && let Some(sf) = sweep_facts
+                .get(&(reg_crate.clone(), sw_name.clone()))
+                .or_else(|| sweep_facts.get(&(eff_key.0.clone(), sw_name.clone())))
+            && let Some(sw_args) = &sf.args
+        {
+            let bare_args = sw_args
+                .split('<')
+                .next()
+                .unwrap_or(sw_args)
+                .rsplit("::")
+                .next()
+                .unwrap_or(sw_args)
+                .trim()
+                .to_string();
+            if !bare_args.is_empty() && bare_args != "()" && bare_args != "EodContext" {
+                args_by_crate
+                    .entry((eff_key.0.clone(), bare_args.clone()))
+                    .or_insert_with(|| eff_key.clone());
+                let entry = args_by_short.entry(bare_args).or_default();
+                if !entry.contains(&eff_key) {
+                    entry.push(eff_key);
+                }
+            }
+        }
+    }
+
+    let resolve_effect_by_args = |from_crate: &str,
+                                  args_name: &str,
+                                  qualifier: Option<&str>|
+     -> Option<(String, String)> {
         if let Some(hit) = args_by_crate.get(&(from_crate.to_string(), args_name.to_string())) {
             return Some(hit.clone());
         }
         if let Some(cands) = args_by_short.get(args_name) {
+            if let Some(q) = qualifier {
+                let q_kebab = q.replace('_', "-");
+                let by_q: Vec<&(String, String)> = cands
+                    .iter()
+                    .filter(|(c, e)| {
+                        c == q
+                            || c.ends_with(&format!("-{q_kebab}"))
+                            || c.contains(&q_kebab)
+                            || eff_facts
+                                .get(&(c.clone(), e.clone()))
+                                .is_some_and(|ef| {
+                                    ef.loc.file.contains(&format!("/{q}/"))
+                                        || ef.loc.file.contains(&format!("/{q}.rs"))
+                                })
+                    })
+                    .collect();
+                if by_q.len() == 1 {
+                    return Some(by_q[0].clone());
+                }
+            }
             if let Some(deps) = crate_deps.get(from_crate) {
                 let matched: Vec<&(String, String)> =
                     cands.iter().filter(|(c, _)| deps.contains(c)).collect();
@@ -259,28 +346,218 @@ pub fn attach_effects(
         None
     };
 
-    // 3. Build handle-field -> Effect map (both SynchronousEffect<E> and JobEffect<Args> + *Spawner wrappers!)
-    let mut handle_field_to_effect: BTreeMap<(String, String, String), (String, String)> =
-        BTreeMap::new();
-    let mut spawner_struct_to_effect: BTreeMap<(String, String), (String, String)> =
-        BTreeMap::new();
+    // Index cross-crate handle type aliases (e.g. `type FetchProviderStatementEffect = JobEffect<FetchProviderStatementArgs, ...>`)
+    let mut handle_alias_map: BTreeMap<
+        (String, String),
+        (String, String, Option<String>, Option<(String, String)>),
+    > = BTreeMap::new();
+    let mut handle_alias_short: BTreeMap<
+        String,
+        (String, String, Option<String>, Option<(String, String)>),
+    > = BTreeMap::new();
+    for (cname, ha) in &handle_aliases {
+        let direct_eff = ha
+            .alias_name
+            .strip_suffix("Effect")
+            .and_then(|stem| resolve_effect_by_name(cname, stem));
+        let val = (
+            ha.handle_kind.clone(),
+            ha.inner_type.clone(),
+            ha.qualifier.clone(),
+            direct_eff,
+        );
+        handle_alias_map.insert((cname.clone(), ha.alias_name.clone()), val.clone());
+        handle_alias_short
+            .entry(ha.alias_name.clone())
+            .or_insert(val);
+    }
 
-    for (cname, hf) in &handle_fields {
+    let mut all_handle_fields = handle_fields;
+    for (cname, st) in struct_types {
+        for (fname, fty) in &st.fields {
+            let bare = fty.rsplit("::").next().unwrap_or(fty);
+            if let Some((hk, inner, qual, direct_eff)) = handle_alias_map
+                .get(&(cname.clone(), bare.to_string()))
+                .or_else(|| handle_alias_short.get(bare))
+            {
+                if let Some(eff_key) = direct_eff {
+                    handle_field_to_effect.insert(
+                        (cname.clone(), st.struct_name.clone(), fname.clone()),
+                        eff_key.clone(),
+                    );
+                } else {
+                    all_handle_fields.push((
+                        cname.clone(),
+                        HandleFieldFact {
+                            owner_struct: st.struct_name.clone(),
+                            field_name: fname.clone(),
+                            handle_kind: hk.clone(),
+                            inner_type: inner.clone(),
+                            qualifier: qual.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    // Index trigger_struct -> target_effect from TriggerRegFact so KeyedSubscriptions<Sub, P> resolves!
+    let mut trigger_to_effect: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut trigger_short_to_effect: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (cname, treg) in &trigger_regs {
+        if let Some(te) = &treg.target_effect
+            && let Some(eff_key) = resolve_effect_by_name(cname, te)
+        {
+            trigger_to_effect.insert((cname.clone(), treg.trigger_struct.clone()), eff_key.clone());
+            trigger_short_to_effect
+                .entry(treg.trigger_struct.clone())
+                .or_insert(eff_key);
+        }
+    }
+
+    for (cname, hf) in &all_handle_fields {
         let target = if hf.handle_kind == "sync" {
             resolve_effect_by_name(cname, &hf.inner_type)
+        } else if hf.handle_kind == "keyed_sub" {
+            trigger_to_effect
+                .get(&(cname.clone(), hf.inner_type.clone()))
+                .or_else(|| trigger_short_to_effect.get(&hf.inner_type))
+                .cloned()
+                .or_else(|| resolve_effect_by_name(cname, &hf.inner_type))
         } else {
-            resolve_effect_by_args(cname, &hf.inner_type)
+            resolve_effect_by_args(cname, &hf.inner_type, hf.qualifier.as_deref())
                 .or_else(|| resolve_effect_by_name(cname, &hf.inner_type))
         };
         if let Some(tgt) = target {
-            handle_field_to_effect.insert(
-                (cname.clone(), hf.owner_struct.clone(), hf.field_name.clone()),
-                tgt.clone(),
-            );
+            handle_field_to_effect
+                .entry((cname.clone(), hf.owner_struct.clone(), hf.field_name.clone()))
+                .or_insert_with(|| tgt.clone());
             // If the owner struct itself is a thin `*Spawner` wrapper, record it too!
             if hf.owner_struct.ends_with("Spawner") {
                 spawner_struct_to_effect.insert((cname.clone(), hf.owner_struct.clone()), tgt);
             }
+        }
+    }
+
+    // Helper: resolve Effect OR standalone Sweep name
+    let resolve_effect_or_sweep = |from_crate: &str, name: &str| -> Option<(String, String)> {
+        if let Some(hit) = resolve_effect_by_name(from_crate, name) {
+            return Some(hit);
+        }
+        if sweep_facts.contains_key(&(from_crate.to_string(), name.to_string())) {
+            return Some((from_crate.to_string(), name.to_string()));
+        }
+        if let Some(cs) = sweep_by_short.get(name) {
+            if let Some(deps) = crate_deps.get(from_crate) {
+                let matched: Vec<&String> = cs.iter().filter(|c| deps.contains(*c)).collect();
+                if matched.len() == 1 {
+                    return Some((matched[0].clone(), name.to_string()));
+                }
+            }
+            if cs.len() == 1 {
+                return Some((cs[0].clone(), name.to_string()));
+            }
+        }
+        None
+    };
+
+    // Explicit struct-literal field bindings (disambiguates multiple SweepEffect<SameArgs> fields like ProcessInterestEod::{capture, calculator}!)
+    for (cname, fb) in &field_bindings {
+        if let Some(tgt) = resolve_effect_or_sweep(cname, &fb.effect_struct) {
+            handle_field_to_effect.insert(
+                (cname.clone(), fb.owner_struct.clone(), fb.field_name.clone()),
+                tgt,
+            );
+        }
+    }
+
+    // Indirect `register*()` return bindings (e.g. `let catch_up = effects::register_catch_up_sweep(...)`)
+    let mut reg_by_stem_fn: BTreeMap<(String, String, String), (String, String)> = BTreeMap::new();
+    let mut reg_by_fn: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut reg_by_fn_global: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (rc, reg) in &host_regs {
+        if let Some(ekey) = resolve_effect_or_sweep(rc, &reg.effect_struct) {
+            reg_by_stem_fn
+                .entry((rc.clone(), reg.file_stem.clone(), reg.fn_name.clone()))
+                .or_insert_with(|| ekey.clone());
+            if reg.fn_name != "register" && reg.fn_name != "init" && reg.fn_name != "new" {
+                reg_by_fn
+                    .entry((rc.clone(), reg.fn_name.clone()))
+                    .or_insert_with(|| ekey.clone());
+                let g = reg_by_fn_global.entry(reg.fn_name.clone()).or_default();
+                if !g.contains(&ekey) {
+                    g.push(ekey);
+                }
+            }
+        }
+    }
+    for (cname, fcb) in &field_call_bindings {
+        if handle_field_to_effect.contains_key(&(
+            cname.clone(),
+            fcb.owner_struct.clone(),
+            fcb.field_name.clone(),
+        )) {
+            continue;
+        }
+        let mut resolved = None;
+        if let Some(cmod) = &fcb.callee_mod {
+            resolved = reg_by_stem_fn
+                .get(&(cname.clone(), cmod.clone(), fcb.callee_fn.clone()))
+                .cloned();
+            if resolved.is_none()
+                && let Some(deps) = crate_deps.get(cname)
+            {
+                for d in deps {
+                    if let Some(hit) =
+                        reg_by_stem_fn.get(&(d.clone(), cmod.clone(), fcb.callee_fn.clone()))
+                    {
+                        resolved = Some(hit.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if resolved.is_none() {
+            resolved = reg_by_fn
+                .get(&(cname.clone(), fcb.callee_fn.clone()))
+                .cloned();
+        }
+        if resolved.is_none()
+            && let Some(g) = reg_by_fn_global.get(&fcb.callee_fn)
+            && g.len() == 1
+        {
+            resolved = Some(g[0].clone());
+        }
+        if let Some(tgt) = resolved {
+            handle_field_to_effect.insert(
+                (cname.clone(), fcb.owner_struct.clone(), fcb.field_name.clone()),
+                tgt,
+            );
+        }
+    }
+    // Second pass for field_call_bindings: inherit from sub-component getter in same crate (e.g. `let interest_accruals = facilities.interest_accruals().clone()`)
+    for (cname, fcb) in &field_call_bindings {
+        if handle_field_to_effect.contains_key(&(
+            cname.clone(),
+            fcb.owner_struct.clone(),
+            fcb.field_name.clone(),
+        )) {
+            continue;
+        }
+        let mut cands: Vec<(String, String)> = handle_field_to_effect
+            .iter()
+            .filter(|((c, owner, f), _)| {
+                c == cname && owner != &fcb.owner_struct && f == &fcb.callee_fn
+            })
+            .map(|(_, v)| v.clone())
+            .collect();
+        cands.sort();
+        cands.dedup();
+        if cands.len() == 1 {
+            handle_field_to_effect.insert(
+                (cname.clone(), fcb.owner_struct.clone(), fcb.field_name.clone()),
+                cands[0].clone(),
+            );
         }
     }
     // Second pass: resolve fields whose type is a thin `*Spawner` struct (e.g. `ProviderReconciliationSpawner`)
@@ -559,6 +836,7 @@ pub fn attach_effects(
                 rejection: ef.rejection.clone(),
                 scope_bounds: ef.scope_bounds.clone(),
                 stages: final_stages,
+                triggered_by: Vec::new(),
                 called_by: Vec::new(),
             },
         );
@@ -608,6 +886,7 @@ pub fn attach_effects(
                     authz: sf.authz.clone(),
                     steps,
                 }],
+                triggered_by: Vec::new(),
                 called_by: Vec::new(),
             },
         );
@@ -743,7 +1022,17 @@ pub fn attach_effects(
                     ChainStep::Method(m)
                         if matches!(
                             m.as_str(),
-                            "execute" | "run" | "spawn" | "spawn_in_op" | "spawn_all" | "call"
+                            "execute"
+                                | "run"
+                                | "spawn"
+                                | "spawn_in_op"
+                                | "spawn_all"
+                                | "spawn_all_in_op"
+                                | "persist_and_queue"
+                                | "persist_and_queue_in_op"
+                                | "subscribe"
+                                | "subscribe_in_op"
+                                | "call"
                         ) || m.starts_with("spawn_") =>
                     {
                         Some(m.clone())
@@ -766,6 +1055,240 @@ pub fn attach_effects(
                 }
             }
         }
+    }
+
+    // 8d. Attach Event Triggers (`OutboxTrigger` / `EphemeralTrigger` / `KeyedSubscription`) onto target Effects
+    let mut subscriber_to_effect: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (ekey, eff) in &built_effects {
+        if let Some(en) = &eff.effect_name {
+            subscriber_to_effect.insert(en.clone(), ekey.clone());
+        }
+    }
+
+    for (tcrate, trig) in &trigger_impls {
+        let target_eff = trigger_to_effect
+            .get(&(tcrate.clone(), trig.trigger_struct.clone()))
+            .or_else(|| trigger_short_to_effect.get(&trig.trigger_struct))
+            .cloned()
+            .or_else(|| {
+                trig.args_ident
+                    .as_deref()
+                    .and_then(|aid| resolve_effect_by_args(tcrate, aid, None))
+            })
+            .or_else(|| {
+                trig.subscriber
+                    .as_deref()
+                    .and_then(|sub| subscriber_to_effect.get(sub).cloned())
+            });
+        if let Some(ekey) = target_eff
+            && let Some(eff) = built_effects.get_mut(&ekey)
+        {
+            let et = EffectTrigger {
+                trigger_struct: trig.trigger_struct.clone(),
+                subscriber: trig.subscriber.clone(),
+                events: trig.events.clone(),
+            };
+            if !eff.triggered_by.contains(&et) {
+                eff.triggered_by.push(et);
+            }
+            sourcemap.record(
+                format!("trigger:{}::{}::{}", ekey.0, ekey.1, trig.trigger_struct),
+                trig.loc.clone(),
+            );
+        }
+    }
+
+    // 8e. Build Process Plans (`EodPlan`, `PiiErasurePlan`) and link phase Effects back to their orchestrator!
+    let mut crate_str_consts: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (sc, k, v) in str_consts {
+        crate_str_consts.insert((sc, k), v);
+    }
+
+    let mut phase_def_by_fn: BTreeMap<String, Vec<(String, PhaseDefFact)>> = BTreeMap::new();
+    let mut phase_def_by_name: BTreeMap<String, (String, PhaseDefFact)> = BTreeMap::new();
+    for (pcrate, mut pd) in phase_defs {
+        let tail = pd
+            .phase_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&pd.phase_name)
+            .to_string();
+        if let Some(resolved_const) = crate_str_consts.get(&(pcrate.clone(), tail)) {
+            pd.phase_name = resolved_const.clone();
+        }
+        phase_def_by_fn
+            .entry(pd.fn_name.clone())
+            .or_default()
+            .push((pcrate.clone(), pd.clone()));
+        phase_def_by_name.insert(pd.phase_name.clone(), (pcrate, pd));
+    }
+
+    let plan_call_by_fn: BTreeMap<String, Vec<String>> = plan_calls
+        .into_iter()
+        .map(|(_, pc)| (pc.fn_name, pc.arg_methods))
+        .collect();
+
+    let resolve_phase_handle = |pcrate: &str, pd: &PhaseDefFact| -> Option<(String, String)> {
+        if let Some(owner) = &pd.owner_struct {
+            let mut cur_crate = pcrate.to_string();
+            let mut cur_ty = owner.clone();
+            for seg in pd.handle_chain.iter().skip(1) {
+                if let Some(eff) =
+                    handle_field_to_effect.get(&(cur_crate.clone(), cur_ty.clone(), seg.clone()))
+                {
+                    return Some(eff.clone());
+                }
+                if let Some(ft) = rctx.lookup_field(&cur_crate, &cur_ty, seg) {
+                    if let Some((nc, nt)) = rctx.resolve_type(&cur_crate, &ft, &BTreeMap::new()) {
+                        cur_crate = nc;
+                        cur_ty = nt;
+                        continue;
+                    }
+                }
+                if let Some(ret) = method_ret.get(&(cur_crate.clone(), cur_ty.clone(), seg.clone()))
+                {
+                    if let Some(eff) = resolve_effect_by_name(&cur_crate, ret) {
+                        return Some(eff);
+                    }
+                    if let Some((nc, nt)) = rctx.resolve_type(&cur_crate, ret, &BTreeMap::new()) {
+                        cur_crate = nc;
+                        cur_ty = nt;
+                        continue;
+                    }
+                }
+                // Check if getter method on cur_ty directly returns a handle field of cur_ty
+                if let Some(hfact) = helper_fn_facts.get(&(cur_crate.clone(), cur_ty.clone(), seg.clone())) {
+                    for call in &hfact.calls {
+                        if let RawCall::Chain(ch, _) = call
+                            && matches!(ch.base, ReceiverBase::SelfRef)
+                            && let Some(ChainStep::Field(f)) = ch.steps.first()
+                            && let Some(eff) =
+                                handle_field_to_effect.get(&(cur_crate.clone(), cur_ty.clone(), f.clone()))
+                        {
+                            return Some(eff.clone());
+                        }
+                    }
+                }
+            }
+            // Fallback: check if phase_name matches any effect's `effect_name` suffix
+            let snake = pd.phase_name.replace('-', "_");
+            for ((ec, en), eff) in &built_effects {
+                if ec == pcrate
+                    && eff
+                        .effect_name
+                        .as_deref()
+                        .is_some_and(|n| n.ends_with(&pd.phase_name) || n.ends_with(&snake))
+                {
+                    return Some((ec.clone(), en.clone()));
+                }
+            }
+        }
+        None
+    };
+
+    for (pl_crate, pb) in &plan_builders {
+        sourcemap.record(format!("plan::{}", pb.plan_name), pb.loc.clone());
+        let call_args = plan_call_by_fn.get(&pb.fn_name);
+        let mut var_to_phase_name: BTreeMap<String, String> = BTreeMap::new();
+        let mut raw_resolved: Vec<(String, bool, Option<(String, String)>, Vec<String>)> =
+            Vec::new();
+
+        for (idx, ph) in pb.phases.iter().enumerate() {
+            let mut canonical_name = ph
+                .phase_name
+                .clone()
+                .unwrap_or_else(|| ph.var_name.replace('_', "-"));
+            let mut blocking = true;
+            let mut target_eff: Option<(String, String)> = None;
+
+            if let Some(aid) = &ph.args_ident {
+                target_eff = resolve_effect_by_args(pl_crate, aid, None);
+            } else {
+                // Match via build_eod_plan positional arg method name or kebab-case phase_name
+                let matched_pd = call_args
+                    .and_then(|args| args.get(idx))
+                    .and_then(|mname| {
+                        let list = phase_def_by_fn.get(mname)?;
+                        if list.len() == 1 {
+                            Some(list[0].clone())
+                        } else {
+                            // Disambiguate credit vs alt-credit by var_name prefix
+                            let want_alt = ph.var_name.contains("alt_credit");
+                            list.iter()
+                                .find(|(c, _)| c.contains("alt-credit") == want_alt)
+                                .cloned()
+                                .or_else(|| list.first().cloned())
+                        }
+                    })
+                    .or_else(|| phase_def_by_name.get(&canonical_name).cloned());
+
+                if let Some((pcrate, pd)) = matched_pd {
+                    canonical_name = pd.phase_name.clone();
+                    blocking = pd.blocking;
+                    target_eff = resolve_phase_handle(&pcrate, &pd);
+                }
+            }
+
+            var_to_phase_name.insert(ph.var_name.clone(), canonical_name.clone());
+            raw_resolved.push((canonical_name, blocking, target_eff, ph.after_vars.clone()));
+        }
+
+        let (orch_crate, orch_effect) = if pb.plan_name == "EodPlan" {
+            let hit = resolve_effect_by_name(pl_crate, "EodProcessManager");
+            (hit.as_ref().map(|(c, _)| c.clone()), hit.map(|(_, e)| e))
+        } else if pb.plan_name == "PiiErasurePlan" {
+            let hit = resolve_effect_by_name(pl_crate, "PiiErasureProcessManager");
+            (hit.as_ref().map(|(c, _)| c.clone()), hit.map(|(_, e)| e))
+        } else {
+            (None, None)
+        };
+
+        let mut phases = Vec::new();
+        for (pname, blocking, target_eff, after_vars) in raw_resolved {
+            let after: Vec<String> = after_vars
+                .iter()
+                .map(|v| {
+                    var_to_phase_name
+                        .get(v)
+                        .cloned()
+                        .unwrap_or_else(|| v.replace('_', "-"))
+                })
+                .collect();
+
+            if let (Some((ec, en)), Some(oc), Some(oe)) =
+                (&target_eff, &orch_crate, &orch_effect)
+                && built_effects.contains_key(&(ec.clone(), en.clone()))
+            {
+                callers_by_effect
+                    .entry((ec.clone(), en.clone()))
+                    .or_default()
+                    .insert(EntityCaller {
+                        caller_crate: oc.clone(),
+                        caller_kind: "effect".to_string(),
+                        caller_name: oe.clone(),
+                        method: pname.clone(),
+                    });
+            }
+
+            phases.push(PlanPhaseModel {
+                name: pname,
+                blocking,
+                effect_crate: target_eff.as_ref().map(|(c, _)| c.clone()),
+                effect: target_eff.map(|(_, e)| e),
+                after,
+            });
+        }
+
+        atlas.plans.insert(
+            pb.plan_name.clone(),
+            ProcessPlanModel {
+                name: pb.plan_name.clone(),
+                crate_name: pl_crate.clone(),
+                orchestrator_crate: orch_crate,
+                orchestrator_effect: orch_effect,
+                phases,
+            },
+        );
     }
 
     // 9. Attach built effects onto CrateModel.effects
@@ -1099,7 +1622,7 @@ impl EffResolveCtx<'_> {
         visited: &mut BTreeSet<String>,
         out: &mut Vec<(usize, ServiceCallStep)>,
     ) {
-        // Direct check: `self.<handle_field>.spawn*` / `.execute`
+        // Direct check: `self.<handle_field>.spawn*` / `.persist_and_queue*` / `.subscribe*` / `.execute`
         if matches!(chain.base, ReceiverBase::SelfRef)
             && let Some(ChainStep::Field(f)) = chain.steps.first()
             && let Some((ec, en)) = self.handle_field_to_effect.get(&(
@@ -1111,6 +1634,10 @@ impl EffResolveCtx<'_> {
                 ChainStep::Method(m)
                     if m == "spawn"
                         || m.starts_with("spawn_")
+                        || m == "persist_and_queue"
+                        || m == "persist_and_queue_in_op"
+                        || m == "subscribe"
+                        || m == "subscribe_in_op"
                         || m == "execute"
                         || m == "call" =>
                 {
@@ -1119,7 +1646,13 @@ impl EffResolveCtx<'_> {
                 _ => None,
             })
         {
-            let kind = if m == "spawn" || m.starts_with("spawn_") {
+            let kind = if m == "spawn"
+                || m.starts_with("spawn_")
+                || m == "persist_and_queue"
+                || m == "persist_and_queue_in_op"
+                || m == "subscribe"
+                || m == "subscribe_in_op"
+            {
                 ServiceStepKind::JobSpawn
             } else {
                 ServiceStepKind::SubEffectCall
@@ -1167,9 +1700,21 @@ impl EffResolveCtx<'_> {
                         None
                     };
 
-                    // Spawner / JobEffect
-                    if (cur_ty == "JobEffect" || cur_ty.ends_with("Spawner"))
-                        && (name == "spawn" || name.starts_with("spawn_"))
+                    // Spawner / JobEffect / InboxEffect / SweepEffect / BatchEffect
+                    if (matches!(
+                        cur_ty.as_str(),
+                        "JobEffect"
+                            | "InboxEffect"
+                            | "SweepEffect"
+                            | "BatchEffect"
+                            | "KeyedSubscriptions"
+                    ) || cur_ty.ends_with("Spawner"))
+                        && (name == "spawn"
+                            || name.starts_with("spawn_")
+                            || name == "persist_and_queue"
+                            || name == "persist_and_queue_in_op"
+                            || name == "subscribe"
+                            || name == "subscribe_in_op")
                     {
                         let (tc, tgt) = self
                             .spawner_struct_to_effect

@@ -26,6 +26,7 @@ export interface DomainAtlas {
   repo_name: string;
   git_ref: string;
   crates: Record<string, CrateModel>;
+  plans?: Record<string, ProcessPlanModel>;
   migrations?: MigrationSchema;
   warnings: ParserWarning[];
 }
@@ -337,6 +338,28 @@ export interface EffectStage {
   steps?: ServiceCallStep[];
 }
 
+export interface EffectTrigger {
+  trigger_struct: string;
+  subscriber?: string | null;
+  events?: string[];
+}
+
+export interface PlanPhaseModel {
+  name: string;
+  blocking: boolean;
+  effect_crate?: string | null;
+  effect?: string | null;
+  after?: string[];
+}
+
+export interface ProcessPlanModel {
+  name: string;
+  crate_name: string;
+  orchestrator_crate?: string | null;
+  orchestrator_effect?: string | null;
+  phases?: PlanPhaseModel[];
+}
+
 export interface EffectModel {
   name: string;
   effect_name?: string | null;
@@ -351,6 +374,7 @@ export interface EffectModel {
   rejection?: string | null;
   scope_bounds?: string[];
   stages?: EffectStage[];
+  triggered_by?: EffectTrigger[];
   called_by?: EntityCaller[];
 }
 
@@ -423,6 +447,7 @@ export interface DomainDiff {
   values?: DiffItem[];
   services?: DiffItem[];
   effects?: DiffItem[];
+  plans?: DiffItem[];
   migrations?: DiffItem[];
   warnings: string[];
 }

@@ -2,6 +2,7 @@ import type {
   CrateModel,
   DomainAtlas,
   EffectModel,
+  EffectTrigger,
   EmittedEvent,
   EntityCaller,
   EntityMethodModel,
@@ -9,6 +10,7 @@ import type {
   EntityPublicEvent,
   EventVariantModel,
   FieldChange,
+  ProcessPlanModel,
   ServiceMethodModel,
   ServiceModel,
   SqlTableModel,
@@ -81,11 +83,13 @@ export type Route =
   | { view: "value"; crate: string; name: string }
   | { view: "service"; crate: string; name: string; focusFn?: string }
   | { view: "effect"; crate: string; name: string }
+  | { view: "plan"; name: string }
   | { view: "table"; name: string }
   | { view: "caller"; crate: string }
   | { view: "entities" }
   | { view: "services" }
   | { view: "effects" }
+  | { view: "plans" }
   | { view: "values" }
   | { view: "events" }
   | { view: "commands" }
@@ -100,6 +104,7 @@ export interface SearchEntry {
     | "service"
     | "svc_op"
     | "effect"
+    | "plan"
     | "value"
     | "event"
     | "cmd"
@@ -128,6 +133,14 @@ export interface AtlasIndex {
   effects: IndexedEffect[];
   effectByKey: Map<string, IndexedEffect>;
   effectsByShort: Map<string, IndexedEffect[]>;
+  plans: ProcessPlanModel[];
+  planByName: Map<string, ProcessPlanModel>;
+  planByOrchestrator: Map<string, ProcessPlanModel>;
+  effectsByPublicEvent: Map<string, Array<{ effect: IndexedEffect; trigger: EffectTrigger }>>;
+  publishersByPublicEvent: Map<
+    string,
+    Array<{ entity: IndexedEntity; sourceEvent: string; pubEvent: EntityPublicEvent }>
+  >;
   tables: SqlTableModel[];
   tableByName: Map<string, SqlTableModel>;
   tableEntities: Map<string, IndexedEntity[]>;
@@ -142,6 +155,7 @@ export interface AtlasIndex {
     entities: number;
     services: number;
     effects: number;
+    plans: number;
     values: number;
     events: number;
     commands: number;
@@ -386,6 +400,65 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     }
   }
 
+  const plans = Object.values(atlas.plans ?? {}).sort((a, b) => a.name.localeCompare(b.name));
+  const planByName = new Map<string, ProcessPlanModel>();
+  const planByOrchestrator = new Map<string, ProcessPlanModel>();
+  for (const pl of plans) {
+    planByName.set(pl.name, pl);
+    if (pl.orchestrator_crate && pl.orchestrator_effect) {
+      planByOrchestrator.set(`${pl.orchestrator_crate}::${pl.orchestrator_effect}`, pl);
+    }
+  }
+
+  // Index PublicEvent <-> Triggered Effects and Publishing Entities
+  const effectsByPublicEvent = new Map<
+    string,
+    Array<{ effect: IndexedEffect; trigger: EffectTrigger }>
+  >();
+  const addEffForEv = (evKey: string, effect: IndexedEffect, trigger: EffectTrigger) => {
+    const arr = effectsByPublicEvent.get(evKey) ?? [];
+    if (!arr.some((x) => x.effect.key === effect.key && x.trigger.trigger_struct === trigger.trigger_struct)) {
+      arr.push({ effect, trigger });
+      effectsByPublicEvent.set(evKey, arr);
+    }
+  };
+  for (const ief of effects) {
+    for (const tr of ief.model.triggered_by ?? []) {
+      for (const ev of tr.events ?? []) {
+        if (!ev || ev.endsWith("::*") || ev === "*") continue;
+        addEffForEv(ev, ief, tr);
+        const tail = ev.split("::").pop();
+        if (tail && tail !== ev) addEffForEv(tail, ief, tr);
+      }
+    }
+  }
+
+  const publishersByPublicEvent = new Map<
+    string,
+    Array<{ entity: IndexedEntity; sourceEvent: string; pubEvent: EntityPublicEvent }>
+  >();
+  const addPubForEv = (
+    evKey: string,
+    entity: IndexedEntity,
+    sourceEvent: string,
+    pubEvent: EntityPublicEvent,
+  ) => {
+    const arr = publishersByPublicEvent.get(evKey) ?? [];
+    if (!arr.some((x) => x.entity.key === entity.key && x.sourceEvent === sourceEvent)) {
+      arr.push({ entity, sourceEvent, pubEvent });
+      publishersByPublicEvent.set(evKey, arr);
+    }
+  };
+  for (const ie of entities) {
+    for (const pe of ie.model.public_events) {
+      addPubForEv(pe.target_event, ie, pe.source_event, pe);
+      const tail = pe.target_event.split("::").pop();
+      if (tail && tail !== pe.target_event) {
+        addPubForEv(tail, ie, pe.source_event, pe);
+      }
+    }
+  }
+
   // Cross-crate edges & external callers
   const crateEdgeMap = new Map<string, CrateEdge>();
   const externalCallers = new Map<string, ExternalCallerInvocation[]>();
@@ -553,6 +626,18 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       search: `${ef.name} ${ef.effect_name ?? ""} ${ief.crateName} ${ef.host} ${ef.io} ${ef.rejection ?? ""} ${authzText}`.toLowerCase(),
     });
   }
+  for (const pl of plans) {
+    const phaseText = (pl.phases ?? [])
+      .map((ph) => `${ph.name} ${ph.effect ?? ""}`)
+      .join(" ");
+    searchCorpus.push({
+      kind: "plan",
+      name: pl.name,
+      sub: `${pl.crate_name} · ${(pl.phases ?? []).length} phases`,
+      route: { view: "plan", name: pl.name },
+      search: `${pl.name} ${pl.crate_name} ${pl.orchestrator_effect ?? ""} ${phaseText}`.toLowerCase(),
+    });
+  }
   for (const t of tables) {
     searchCorpus.push({
       kind: "table",
@@ -589,6 +674,11 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     effects,
     effectByKey,
     effectsByShort,
+    plans,
+    planByName,
+    planByOrchestrator,
+    effectsByPublicEvent,
+    publishersByPublicEvent,
     tables,
     tableByName,
     tableEntities,
@@ -603,6 +693,7 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       entities: entities.length,
       services: services.length,
       effects: effects.length,
+      plans: plans.length,
       values: values.length,
       events: allEvents.length,
       commands: allCommands.length,

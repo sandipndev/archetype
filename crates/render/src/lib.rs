@@ -85,6 +85,8 @@ fn should_embed_source_key(key: &str) -> bool {
         || key.starts_with("svc_op:")
         || key.starts_with("svc_query:")
         || key.starts_with("effect:")
+        || key.starts_with("trigger:")
+        || key.starts_with("plan::")
 }
 
 fn extract_source_snippets(
@@ -173,6 +175,11 @@ fn prune_atlas_against(target: &DomainAtlas, other: &DomainAtlas) -> DomainAtlas
             out.migrations.objects.insert(oname.clone(), t_obj.clone());
         }
     }
+    for (pname, t_plan) in &target.plans {
+        if other.plans.get(pname) != Some(t_plan) {
+            out.plans.insert(pname.clone(), t_plan.clone());
+        }
+    }
     out
 }
 
@@ -250,6 +257,16 @@ fn collect_pruned_sourcemap(
                     end_line: v.end_line,
                 });
             }
+        }
+    }
+    for pname in pruned.plans.keys() {
+        let exact = format!("plan::{pname}");
+        if let Some(v) = full_sm.entries.get(&exact) {
+            out.entry(exact).or_insert_with(|| SourceLoc {
+                file: v.file.clone(),
+                start_line: v.start_line,
+                end_line: v.end_line,
+            });
         }
     }
     out
@@ -863,6 +880,34 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
         w.blank();
     }
 
+    if !atlas.plans.is_empty() {
+        w.writeln("plans:");
+        for (pname, plan) in &atlas.plans {
+            let orch = match (&plan.orchestrator_crate, &plan.orchestrator_effect) {
+                (Some(c), Some(e)) => format!(" (orchestrator: {c}::{e})"),
+                (None, Some(e)) => format!(" (orchestrator: {e})"),
+                _ => String::new(),
+            };
+            let pln = w.writeln(&format!("  plan {pname}{orch}"));
+            sourcemap.set_output_line(&format!("plan::{pname}"), pln);
+            for ph in &plan.phases {
+                let mode = if ph.blocking { "blocking" } else { "non_blocking" };
+                let eff = match (&ph.effect_crate, &ph.effect) {
+                    (Some(c), Some(e)) => format!(" -> {c}::{e}"),
+                    (None, Some(e)) => format!(" -> {e}"),
+                    _ => String::new(),
+                };
+                let after = if ph.after.is_empty() {
+                    String::new()
+                } else {
+                    format!(" after [{}]", ph.after.join(", "))
+                };
+                w.writeln(&format!("    phase {} [{mode}]{eff}{after}", ph.name));
+            }
+        }
+        w.blank();
+    }
+
     if !atlas.migrations.is_empty() {
         w.writeln("migrations:");
         for (tname, t) in &atlas.migrations.tables {
@@ -1261,11 +1306,12 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
         diff.repo_name, diff.base_ref, diff.head_ref
     ));
     w.writeln(&format!(
-        "# summary: entity_changes={} value_changes={} service_changes={} effect_changes={} migration_changes={}",
+        "# summary: entity_changes={} value_changes={} service_changes={} effect_changes={} plan_changes={} migration_changes={}",
         diff.entities.len(),
         diff.values.len(),
         diff.services.len(),
         diff.effects.len(),
+        diff.plans.len(),
         diff.migrations.len()
     ));
     w.blank();
@@ -1279,6 +1325,7 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
     render_diff_bucket(&mut w, dmap, "values", &diff.values);
     render_diff_bucket(&mut w, dmap, "services", &diff.services);
     render_diff_bucket(&mut w, dmap, "effects", &diff.effects);
+    render_diff_bucket(&mut w, dmap, "plans", &diff.plans);
     render_diff_bucket(&mut w, dmap, "migrations", &diff.migrations);
 
     if !diff.warnings.is_empty() {
@@ -1488,6 +1535,26 @@ fn render_effect(
     }
     if !eff.scope_bounds.is_empty() {
         w.writeln(&format!("    scope: {}", eff.scope_bounds.join(" + ")));
+    }
+    for tr in &eff.triggered_by {
+        let evs = if tr.events.is_empty() {
+            "*".to_string()
+        } else {
+            tr.events.join(", ")
+        };
+        let sub = tr
+            .subscriber
+            .as_deref()
+            .map(|s| format!(" \"{s}\""))
+            .unwrap_or_default();
+        let tln = w.writeln(&format!(
+            "    on: {evs} (via {}{sub})",
+            tr.trigger_struct
+        ));
+        sourcemap.set_output_line(
+            &format!("trigger:{crate_name}::{ename}::{}", tr.trigger_struct),
+            tln,
+        );
     }
     for stage in &eff.stages {
         let authz_str = if stage.authz.is_empty() {

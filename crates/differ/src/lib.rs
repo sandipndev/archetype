@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use archetype_ir::{
     ChangeKind, CreationModel, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainAtlas,
-    DomainDiff, EffectAuthz, EffectModel, EmittedEvent, EntityMethodModel, EntityModel,
-    EntityPersistenceModel, EntityQueryModel, EventVariantModel, FieldChange, GuardRule,
-    IdempotencyRule, MigrationSchema, RepoCustomFnModel, RepoSqlQuery, ServiceCallStep,
-    ServiceMethodModel, ServiceModel, SourceLoc, SourceMap, SqlIndexModel, SqlTableModel,
-    ValueMethodModel, ValueObjectModel,
+    DomainDiff, EffectAuthz, EffectModel, EffectTrigger, EmittedEvent, EntityMethodModel,
+    EntityModel, EntityPersistenceModel, EntityQueryModel, EventVariantModel, FieldChange,
+    GuardRule, IdempotencyRule, MigrationSchema, PlanPhaseModel, ProcessPlanModel,
+    RepoCustomFnModel, RepoSqlQuery, ServiceCallStep, ServiceMethodModel, ServiceModel, SourceLoc,
+    SourceMap, SqlIndexModel, SqlTableModel, ValueMethodModel, ValueObjectModel,
 };
 
 pub fn diff(
@@ -23,6 +23,7 @@ pub fn diff(
         values: Vec::new(),
         services: Vec::new(),
         effects: Vec::new(),
+        plans: Vec::new(),
         migrations: Vec::new(),
         warnings: Vec::new(),
     };
@@ -144,6 +145,7 @@ pub fn diff(
         }
     }
 
+    diff_plans(&base.plans, &head.plans, &mut out);
     diff_migrations(&base.migrations, &head.migrations, &mut out);
 
     for item in out
@@ -152,6 +154,7 @@ pub fn diff(
         .chain(out.values.iter())
         .chain(out.services.iter())
         .chain(out.effects.iter())
+        .chain(out.plans.iter())
         .chain(out.migrations.iter())
     {
         let mut ids_to_map = vec![item.node_id.clone()];
@@ -159,7 +162,14 @@ pub fn diff(
         if let Some((prefix, rest)) = item.node_id.split_once(':')
             && !matches!(
                 prefix,
-                "entity" | "value" | "service" | "effect" | "table" | "sql_enum" | "sql_obj"
+                "entity"
+                    | "value"
+                    | "service"
+                    | "effect"
+                    | "plan"
+                    | "table"
+                    | "sql_enum"
+                    | "sql_obj"
             )
         {
             let parts: Vec<&str> = rest.split("::").collect();
@@ -2224,6 +2234,15 @@ fn diff_effect(
                 }
             }
 
+            let b_trigs: BTreeSet<String> = b.triggered_by.iter().map(format_trigger).collect();
+            let h_trigs: BTreeSet<String> = h.triggered_by.iter().map(format_trigger).collect();
+            for t in h_trigs.difference(&b_trigs) {
+                details.push(format!("+ trigger {t}"));
+            }
+            for t in b_trigs.difference(&h_trigs) {
+                details.push(format!("- trigger {t}"));
+            }
+
             if !details.is_empty() {
                 out.effects.push(DiffItem {
                     kind: ChangeKind::Modified,
@@ -2235,5 +2254,98 @@ fn diff_effect(
             }
         }
         (None, None) => {}
+    }
+}
+
+fn format_trigger(t: &EffectTrigger) -> String {
+    let evs = if t.events.is_empty() {
+        "*".to_string()
+    } else {
+        t.events.join(", ")
+    };
+    format!("{evs} (via {})", t.trigger_struct)
+}
+
+fn format_plan_phase(p: &PlanPhaseModel) -> String {
+    let eff = match (&p.effect_crate, &p.effect) {
+        (Some(c), Some(e)) => format!(" -> {c}::{e}"),
+        (None, Some(e)) => format!(" -> {e}"),
+        _ => String::new(),
+    };
+    let after = if p.after.is_empty() {
+        String::new()
+    } else {
+        format!(" after [{}]", p.after.join(", "))
+    };
+    let mode = if p.blocking { "blocking" } else { "non_blocking" };
+    format!("{} [{mode}]{eff}{after}", p.name)
+}
+
+fn diff_plans(
+    base: &BTreeMap<String, ProcessPlanModel>,
+    head: &BTreeMap<String, ProcessPlanModel>,
+    out: &mut DomainDiff,
+) {
+    for name in base.keys().chain(head.keys()).cloned().collect::<BTreeSet<_>>() {
+        match (base.get(&name), head.get(&name)) {
+            (None, Some(h)) => {
+                out.plans.push(DiffItem {
+                    kind: ChangeKind::Added,
+                    node_id: format!("plan::{name}"),
+                    crate_name: h.crate_name.clone(),
+                    summary: format!("plan {name} added ({} phases)", h.phases.len()),
+                    details: h
+                        .phases
+                        .iter()
+                        .map(|p| format!("+ phase {}", format_plan_phase(p)))
+                        .collect(),
+                });
+            }
+            (Some(b), None) => {
+                out.plans.push(DiffItem {
+                    kind: ChangeKind::Removed,
+                    node_id: format!("plan::{name}"),
+                    crate_name: b.crate_name.clone(),
+                    summary: format!("plan {name} removed"),
+                    details: Vec::new(),
+                });
+            }
+            (Some(b), Some(h)) => {
+                let b_map: BTreeMap<&str, &PlanPhaseModel> =
+                    b.phases.iter().map(|p| (p.name.as_str(), p)).collect();
+                let h_map: BTreeMap<&str, &PlanPhaseModel> =
+                    h.phases.iter().map(|p| (p.name.as_str(), p)).collect();
+                let mut details = Vec::new();
+                for pname in b_map
+                    .keys()
+                    .chain(h_map.keys())
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                {
+                    match (b_map.get(pname), h_map.get(pname)) {
+                        (None, Some(hp)) => details.push(format!("+ phase {}", format_plan_phase(hp))),
+                        (Some(bp), None) => details.push(format!("- phase {}", format_plan_phase(bp))),
+                        (Some(bp), Some(hp)) if bp != hp => {
+                            details.push(format!(
+                                "~ phase {pname}: {} -> {}",
+                                format_plan_phase(bp),
+                                format_plan_phase(hp)
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if !details.is_empty() {
+                    out.plans.push(DiffItem {
+                        kind: ChangeKind::Modified,
+                        node_id: format!("plan::{name}"),
+                        crate_name: h.crate_name.clone(),
+                        summary: format!("plan {name} changed"),
+                        details,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
     }
 }

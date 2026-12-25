@@ -1724,3 +1724,236 @@ impl CorePay {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn triggers_plans_and_extra_effect_handles_work() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-step3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core/pay\", \"core/eod\"]\n",
+    );
+    write(
+        &tmp,
+        "core/pay/Cargo.toml",
+        "[package]\nname = \"core-pay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &tmp,
+        "core/eod/Cargo.toml",
+        "[package]\nname = \"core-eod\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncore-pay = { path = \"../pay\" }\n",
+    );
+
+    write(
+        &tmp,
+        "core/pay/src/lib.rs",
+        r#"
+pub const RECON_PHASE: &str = "pay-recon";
+
+pub struct WebhookPayload;
+pub struct ProcessProviderWebhook;
+impl Effect for ProcessProviderWebhook {
+    const NAME: &'static str = "command.pay.process-webhook";
+    type Capabilities = Caps<WithIo>;
+    type Args = WebhookPayload;
+    type Done = ();
+    type Error = PayFault;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, _args: WebhookPayload) -> Result<EffectOutcome<Self, S>, PayFault> {
+        let tx = run.begin_transactional(async move |_op| Ok(self.use_case.mint_write_for_system(ACTOR))).await?;
+        Ok(tx.done(()))
+    }
+}
+
+pub struct HandleWebhook {
+    webhooks: InboxEffect<WebhookPayload>,
+}
+impl Effect for HandleWebhook {
+    const NAME: &'static str = "command.pay.handle-webhook";
+    type Capabilities = Caps<WithIo>;
+    type Args = HandleWebhookArgs;
+    type Done = ();
+    type Error = PayFault;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, _args: HandleWebhookArgs) -> Result<EffectOutcome<Self, S>, PayFault> {
+        let _ = self.webhooks.persist_and_queue(WebhookPayload).await?;
+        Ok(run.done(()))
+    }
+}
+
+pub struct ReconcileItemArgs;
+pub struct ReconcileItem;
+impl Effect for ReconcileItem {
+    const NAME: &'static str = "worker.pay.reconcile-item";
+    type Capabilities = Caps<DbOnly>;
+    type Args = Vec<ReconcileItemArgs>;
+    type Done = ();
+    type Error = PayFault;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, _args: Vec<ReconcileItemArgs>) -> Result<EffectOutcome<Self, S>, PayFault> {
+        Ok(run.done(()))
+    }
+}
+
+pub struct RunRecon {
+    batch: BatchEffect<ReconcileItemArgs>,
+}
+impl Effect for RunRecon {
+    const NAME: &'static str = "process.pay.recon";
+    type Capabilities = Caps<DbOnly>;
+    type Args = EodContext;
+    type Done = PhaseOutcome;
+    type Error = PayFault;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, _args: EodContext) -> Result<EffectOutcome<Self, S>, PayFault> {
+        let tx = run.begin_transactional(async move |_op| Ok(())).await?;
+        let _ = self.batch.spawn_all_in_op(tx.op(), vec![]).await?;
+        Ok(tx.done(PhaseOutcome))
+    }
+}
+
+pub struct RecordPaymentArgs;
+pub struct RecordPayment;
+impl Effect for RecordPayment {
+    const NAME: &'static str = "command.pay.record-payment";
+    type Capabilities = Caps<DbOnly>;
+    type Args = RecordPaymentArgs;
+    type Done = ();
+    type Error = PayFault;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, _args: RecordPaymentArgs) -> Result<EffectOutcome<Self, S>, PayFault> {
+        Ok(run.done(()))
+    }
+}
+
+pub struct RecordPaymentTrigger;
+impl<E> OutboxTrigger<E> for RecordPaymentTrigger {
+    type Args = RecordPaymentArgs;
+    const SUBSCRIBER: &'static str = "outbox.record-payment";
+    fn from_event(&self, event: &PersistentOutboxEvent<E>) -> Option<RecordPaymentArgs> {
+        let e = event.as_event::<CorePayEvent>()?;
+        match e {
+            CorePayEvent::ReceiptCleared { .. } => Some(RecordPaymentArgs),
+            CorePayEvent::PayoutSubmitted { .. } | CorePayEvent::PayoutFailed { .. } => None,
+        }
+    }
+}
+
+pub struct CorePay {
+    recon: JobEffect<EodContext>,
+}
+impl CorePay {
+    pub fn init(jobs: &mut Jobs) -> Self {
+        let _inbox = InboxHost::new(pool, jobs).register(ProcessProviderWebhook, InboxConfig);
+        let _batch = IsolatedBatchHost::new(jobs).register(ReconcileItem, BatchConfig);
+        let recon = JobHost::new(jobs).register(RunRecon, JobConfig);
+        let record_payment = JobHost::new(jobs).register(RecordPayment, JobConfig);
+        OutboxTriggers::new(outbox).register(RecordPaymentTrigger, &record_payment);
+        Self { recon }
+    }
+    pub fn recon_phase(&self) -> EodPhase {
+        EodPhase::blocking(RECON_PHASE, self.recon.clone())
+    }
+}
+"#,
+    );
+
+    write(
+        &tmp,
+        "core/eod/src/lib.rs",
+        r#"
+pub struct EodProcessManager;
+impl Effect for EodProcessManager {
+    const NAME: &'static str = "process.eod.manager";
+    type Capabilities = Caps<WithIo, MayPause>;
+    type Args = EodArgs;
+    type Done = ();
+    type Error = EodFault;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, _args: EodArgs) -> Result<EffectOutcome<Self, S>, EodFault> {
+        Ok(run.done(()))
+    }
+}
+
+pub fn build_eod_plan(recon: EodPhase) -> EodPhases {
+    EodPhases::try_new([recon]).unwrap()
+}
+
+pub fn wire(core_pay: &CorePay) {
+    let _plan = build_eod_plan(core_pay.recon_phase());
+}
+"#,
+    );
+
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "base step3"]);
+
+    // Add a second trigger event variant
+    write(
+        &tmp,
+        "core/pay/src/lib.rs",
+        &std::fs::read_to_string(tmp.join("core/pay/src/lib.rs"))
+            .unwrap()
+            .replace(
+                "CorePayEvent::ReceiptCleared { .. } => Some(RecordPaymentArgs),",
+                "CorePayEvent::ReceiptCleared { .. } | CorePayEvent::ReceiptSettled { .. } => Some(RecordPaymentArgs),",
+            ),
+    );
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "add ReceiptSettled trigger"]);
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+    let atlas_out = tmp.join("atlas.archetype");
+    let status = Command::new(bin)
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&atlas_out)
+        .status()
+        .expect("run archetype atlas");
+    assert!(status.success());
+
+    let atlas_txt = std::fs::read_to_string(&atlas_out).unwrap();
+    assert!(
+        atlas_txt.contains("-> [spawn] ProcessProviderWebhook::persist_and_queue"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("-> [spawn] ReconcileItem::spawn_all_in_op"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains(
+            "on: CorePayEvent::ReceiptCleared, CorePayEvent::ReceiptSettled (via RecordPaymentTrigger \"outbox.record-payment\")"
+        ),
+        "{atlas_txt}"
+    );
+    assert!(
+        !atlas_txt.contains("PayoutSubmitted"),
+        "expected `=> None` arms to be excluded from trigger events: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("plan EodPlan (orchestrator: core-eod::EodProcessManager)")
+            && atlas_txt.contains("phase pay-recon [blocking] -> core-pay::RunRecon"),
+        "{atlas_txt}"
+    );
+
+    let diff_out = tmp.join("diff.archetype");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD"])
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&diff_out)
+        .status()
+        .expect("run archetype diff");
+    assert!(status.success());
+    let diff_txt = std::fs::read_to_string(&diff_out).unwrap();
+    assert!(
+        diff_txt.contains("effect RecordPayment changed [job]")
+            && diff_txt.contains("+ trigger CorePayEvent::ReceiptCleared, CorePayEvent::ReceiptSettled (via RecordPaymentTrigger)")
+            && diff_txt.contains("- trigger CorePayEvent::ReceiptCleared (via RecordPaymentTrigger)"),
+        "{diff_txt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

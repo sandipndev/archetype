@@ -95,6 +95,8 @@ pub struct DomainAtlas {
     pub repo_name: String,
     pub git_ref: String,
     pub crates: BTreeMap<String, CrateModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plans: BTreeMap<String, ProcessPlanModel>,
     #[serde(default, skip_serializing_if = "MigrationSchema::is_empty")]
     pub migrations: MigrationSchema,
     pub warnings: Vec<ParserWarning>,
@@ -106,6 +108,7 @@ impl DomainAtlas {
             repo_name,
             git_ref,
             crates: BTreeMap::new(),
+            plans: BTreeMap::new(),
             migrations: MigrationSchema::default(),
             warnings: Vec::new(),
         }
@@ -796,7 +799,42 @@ pub struct EffectModel {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<EffectStage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggered_by: Vec<EffectTrigger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub called_by: Vec<EntityCaller>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EffectTrigger {
+    pub trigger_struct: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscriber: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessPlanModel {
+    pub name: String,
+    pub crate_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_crate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<PlanPhaseModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PlanPhaseModel {
+    pub name: String,
+    pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_crate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

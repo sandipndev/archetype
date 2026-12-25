@@ -36,6 +36,7 @@ import {
   type GuardRule,
   type IdempotencyRule,
   type ParamModel,
+  type ProcessPlanModel,
   type RepoCustomFnModel,
   type ServiceCallStep,
   type ServiceMethodModel,
@@ -180,6 +181,13 @@ interface ChangedEffectEntry {
   key: string;
   before: EffectModel | null;
   after: EffectModel | null;
+}
+
+interface ChangedPlanEntry {
+  kind: ChangeKind;
+  name: string;
+  before: ProcessPlanModel | null;
+  after: ProcessPlanModel | null;
 }
 
 interface ChangedTableEntry {
@@ -343,6 +351,23 @@ function computeChangedEntries(
           : (head.crates[info.crateName]?.effects?.[info.name] ?? null),
     }));
 
+  const planMap = new Map<string, ChangeKind>();
+  for (const item of diff.plans ?? []) {
+    if (item.node_id.startsWith("plan::")) {
+      const pname = item.node_id.slice("plan::".length);
+      planMap.set(pname, item.kind);
+    }
+  }
+
+  const plans: ChangedPlanEntry[] = Array.from(planMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([name, kind]) => ({
+      kind,
+      name,
+      before: kind === "added" ? null : (base.plans?.[name] ?? null),
+      after: kind === "removed" ? null : (head.plans?.[name] ?? null),
+    }));
+
   const tblMap = new Map<string, ChangeKind>();
   for (const item of diff.migrations ?? []) {
     if (item.node_id.startsWith("table::")) {
@@ -360,7 +385,7 @@ function computeChangedEntries(
       after: kind === "removed" ? null : (head.migrations?.tables?.[name] ?? null),
     }));
 
-  return { entities, values, services, effects, tables };
+  return { entities, values, services, effects, plans, tables };
 }
 
 function keyGuard(g: GuardRule): string {
@@ -404,6 +429,7 @@ export function DiffIde(props: {
       changed().entities.length +
       changed().services.length +
       changed().effects.length +
+      changed().plans.length +
       changed().values.length +
       changed().tables.length,
   );
@@ -2357,6 +2383,19 @@ export function DiffIde(props: {
       return out;
     });
 
+    const triggerDiff = createMemo(() => {
+      const fmt = (t: { trigger_struct: string; subscriber?: string | null; events?: string[] }) =>
+        `${(t.events && t.events.length > 0 ? t.events.join(", ") : "*")} (via ${t.trigger_struct})`;
+      const bList = (p.entry.before?.triggered_by ?? []).map(fmt);
+      const aList = (p.entry.after?.triggered_by ?? []).map(fmt);
+      const bSet = new Set(bList);
+      const aSet = new Set(aList);
+      const out: Array<{ st: "add" | "del" | "same"; text: string }> = [];
+      for (const x of bList) if (!aSet.has(x)) out.push({ st: "del", text: x });
+      for (const x of aList) out.push({ st: bSet.has(x) ? "same" : "add", text: x });
+      return out;
+    });
+
     const stepDiff = createMemo(() => {
       const bList = (p.entry.before?.stages ?? []).flatMap((st) =>
         (st.steps ?? []).map((s) => ({ stage: st.kind, step: s })),
@@ -2448,6 +2487,33 @@ export function DiffIde(props: {
               </For>
             </div>
           </Show>
+          <Show when={triggerDiff().length > 0}>
+            <div class="flex flex-col gap-1 mono text-[11px]">
+              <div class="text-[10.5px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Triggered by
+              </div>
+              <For each={triggerDiff().filter((r) => showUnchanged() || r.st !== "same" || p.entry.kind !== "modified")}>
+                {(r) => (
+                  <div
+                    class="px-2 py-1 rounded border break-words"
+                    style={{
+                      background:
+                        r.st === "add"
+                          ? "var(--add-bg)"
+                          : r.st === "del"
+                            ? "var(--del-bg)"
+                            : "var(--surface)",
+                    }}
+                  >
+                    <span class="font-bold mr-1.5">
+                      {r.st === "add" ? "+" : r.st === "del" ? "−" : "·"}
+                    </span>
+                    {r.text}
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
           <Show when={stepDiff().length > 0}>
             <div class="flex flex-col gap-1 mono text-[11.5px]">
               <div class="text-[10.5px] font-bold uppercase tracking-wider text-[var(--subtle)]">
@@ -2492,6 +2558,111 @@ export function DiffIde(props: {
                     (p.entry.kind === "removed"
                       ? baseSm().effect(p.entry.crateName, p.entry.name)
                       : headSm().effect(p.entry.crateName, p.entry.name)
+                    )?.start_line ?? 1
+                  }
+                />
+              }
+            >
+              <SourceDiffViewer before={baseSrc()!} after={headSrc()!} />
+            </Show>
+          </Show>
+        </div>
+      </article>
+    );
+  }
+
+  function PlanDiffSection(p: { entry: ChangedPlanEntry }) {
+    const [srcOpen, setSrcOpen] = createSignal(false);
+    const pl = () => (p.entry.after ?? p.entry.before)!;
+    const smKey = () => `plan::${p.entry.name}`;
+    const baseSrc = () => props.payload.base_sources?.[smKey()] ?? null;
+    const headSrc = () => props.payload.sources?.[smKey()] ?? null;
+    const hasSrc = () => Boolean(baseSrc() || headSrc());
+
+    const phaseRows = createMemo(() => {
+      const fmt = (ph: {
+        name: string;
+        blocking: boolean;
+        effect_crate?: string | null;
+        effect?: string | null;
+        after?: string[];
+      }) => {
+        const eff = ph.effect ? ` -> ${ph.effect_crate ? `${ph.effect_crate}::` : ""}${ph.effect}` : "";
+        const aft = ph.after && ph.after.length > 0 ? ` after [${ph.after.join(", ")}]` : "";
+        return `${ph.name} [${ph.blocking ? "blocking" : "non-blocking"}]${eff}${aft}`;
+      };
+      const bList = (p.entry.before?.phases ?? []).map(fmt);
+      const aList = (p.entry.after?.phases ?? []).map(fmt);
+      const bSet = new Set(bList);
+      const aSet = new Set(aList);
+      const out: Array<{ st: "add" | "del" | "same"; text: string }> = [];
+      for (const x of bList) if (!aSet.has(x)) out.push({ st: "del", text: x });
+      for (const x of aList) out.push({ st: bSet.has(x) ? "same" : "add", text: x });
+      return out;
+    });
+
+    return (
+      <article class="rounded-lg border bg-[var(--background)] overflow-hidden mb-6">
+        <header class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3 bg-[var(--surface)] border-b">
+          <div class="flex items-center gap-2 mono flex-wrap min-w-0">
+            <ChangeBadge kind={p.entry.kind} />
+            <span class="text-[12px]" style={{ color: "var(--c-kw)" }}>
+              plan
+            </span>
+            <span class="text-[15px] sm:text-[16px] font-bold" style={{ color: "var(--c-effect)" }}>
+              {p.entry.name}
+            </span>
+            <span class="d-badge">{pl().crate_name}</span>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <Show when={hasSrc()}>
+              <button
+                type="button"
+                class={`disclosure-btn ${srcOpen() ? "open" : ""}`}
+                onClick={() => setSrcOpen((v) => !v)}
+              >
+                <span>{srcOpen() ? "▾" : "▸"}</span>
+                <span>{baseSrc() && headSrc() ? "Source diff" : "Source"}</span>
+              </button>
+            </Show>
+            <GithubSourceLink
+              payload={props.payload}
+              loc={p.entry.kind === "removed" ? baseSm().plan(p.entry.name) : headSm().plan(p.entry.name)}
+              isBase={p.entry.kind === "removed"}
+            />
+          </div>
+        </header>
+        <div class="p-2.5 sm:p-4 flex flex-col gap-2 mono text-[11.5px]">
+          <For each={phaseRows().filter((r) => showUnchanged() || r.st !== "same" || p.entry.kind !== "modified")}>
+            {(r) => (
+              <div
+                class="px-2 py-1 rounded border break-words"
+                style={{
+                  background:
+                    r.st === "add"
+                      ? "var(--add-bg)"
+                      : r.st === "del"
+                        ? "var(--del-bg)"
+                        : "var(--surface)",
+                }}
+              >
+                <span class="font-bold mr-1.5">
+                  {r.st === "add" ? "+" : r.st === "del" ? "−" : "·"}
+                </span>
+                {r.text}
+              </div>
+            )}
+          </For>
+          <Show when={srcOpen() && hasSrc()}>
+            <Show
+              when={baseSrc() && headSrc()}
+              fallback={
+                <SourceCodeViewer
+                  code={(headSrc() ?? baseSrc())!}
+                  startLine={
+                    (p.entry.kind === "removed"
+                      ? baseSm().plan(p.entry.name)
+                      : headSm().plan(p.entry.name)
                     )?.start_line ?? 1
                   }
                 />
@@ -2713,6 +2884,35 @@ export function DiffIde(props: {
               </For>
             </Show>
 
+            <Show when={changed().plans.length > 0}>
+              <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Plans ({changed().plans.length})
+              </div>
+              <For each={changed().plans}>
+                {(pl) => {
+                  const id = `plan:${pl.name}`;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("diff");
+                        setSelectedId(id);
+                        setMobileMenuOpen(false);
+                      }}
+                      class={`flex items-center gap-1.5 px-2 py-1.5 rounded text-left mono text-[11.5px] cursor-pointer ${
+                        selectedId() === id
+                          ? "bg-[var(--accent-bg)] text-[var(--accent)] font-semibold"
+                          : "hover:bg-[var(--hover-bg)]"
+                      }`}
+                    >
+                      <ChangeBadge kind={pl.kind} />
+                      <span class="truncate">{pl.name}</span>
+                    </button>
+                  );
+                }}
+              </For>
+            </Show>
+
             <Show when={changed().values.length > 0}>
               <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
                 Values ({changed().values.length})
@@ -2824,6 +3024,9 @@ export function DiffIde(props: {
                 <Show when={changed().effects.length > 0}>
                   <span class="d-badge effect">{changed().effects.length} effects</span>
                 </Show>
+                <Show when={changed().plans.length > 0}>
+                  <span class="d-badge effect">{changed().plans.length} plans</span>
+                </Show>
                 <span class="d-badge">{changed().values.length} values</span>
                 <span class="d-badge">{changed().tables.length} tables</span>
                 <button
@@ -2870,6 +3073,14 @@ export function DiffIde(props: {
                   )}
                 >
                   {(entry) => <EffectDiffSection entry={entry} />}
+                </For>
+
+                <For
+                  each={changed().plans.filter(
+                    (pl) => selectedId() === "all" || selectedId() === `plan:${pl.name}`,
+                  )}
+                >
+                  {(entry) => <PlanDiffSection entry={entry} />}
                 </For>
 
                 <For

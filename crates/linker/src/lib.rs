@@ -108,6 +108,20 @@ fn link_internal(
     let mut all_host_regs: Vec<(String, archetype_hooks::effects::HostRegFact)> = Vec::new();
     let mut all_effect_handles: Vec<(String, archetype_hooks::effects::HandleFieldFact)> =
         Vec::new();
+    let mut all_handle_aliases: Vec<(String, archetype_hooks::effects::HandleTypeAliasFact)> =
+        Vec::new();
+    let mut all_field_bindings: Vec<(String, archetype_hooks::effects::FieldEffectBindingFact)> =
+        Vec::new();
+    let mut all_field_call_bindings: Vec<(String, archetype_hooks::effects::FieldCallBindingFact)> =
+        Vec::new();
+    let mut all_str_consts: Vec<(String, String, String)> = Vec::new();
+    let mut all_trigger_impls: Vec<(String, archetype_hooks::effects::TriggerImplFact)> =
+        Vec::new();
+    let mut all_trigger_regs: Vec<(String, archetype_hooks::effects::TriggerRegFact)> = Vec::new();
+    let mut all_phase_defs: Vec<(String, archetype_hooks::effects::PhaseDefFact)> = Vec::new();
+    let mut all_plan_builders: Vec<(String, archetype_hooks::effects::PlanBuilderFact)> =
+        Vec::new();
+    let mut all_plan_calls: Vec<(String, archetype_hooks::effects::PlanCallFact)> = Vec::new();
 
     for f in facts {
         for (node_id, loc) in f.source_locs {
@@ -214,6 +228,33 @@ fn link_internal(
         }
         for eh in f.effect_handle_fields {
             all_effect_handles.push((f.crate_name.clone(), eh));
+        }
+        for ha in f.effect_handle_aliases {
+            all_handle_aliases.push((f.crate_name.clone(), ha));
+        }
+        for fb in f.field_effect_bindings {
+            all_field_bindings.push((f.crate_name.clone(), fb));
+        }
+        for fcb in f.field_call_bindings {
+            all_field_call_bindings.push((f.crate_name.clone(), fcb));
+        }
+        for (k, v) in f.str_consts {
+            all_str_consts.push((f.crate_name.clone(), k, v));
+        }
+        for ti in f.trigger_impls {
+            all_trigger_impls.push((f.crate_name.clone(), ti));
+        }
+        for tr in f.trigger_regs {
+            all_trigger_regs.push((f.crate_name.clone(), tr));
+        }
+        for pd in f.phase_defs {
+            all_phase_defs.push((f.crate_name.clone(), pd));
+        }
+        for pb in f.plan_builders {
+            all_plan_builders.push((f.crate_name.clone(), pb));
+        }
+        for pc in f.plan_calls {
+            all_plan_calls.push((f.crate_name.clone(), pc));
         }
 
         if let Some(cm) = atlas.crates.get_mut(&f.crate_name) {
@@ -1246,7 +1287,7 @@ fn link_internal(
         all_service_impls,
     );
 
-    // 9d. Attach Effects & Sweeps (Host, Capabilities, UseCase Authz, Tx/Io Stages, Args->Effect spawn resolution, `called_by`)
+    // 9d. Attach Effects, Sweeps, Event Triggers, and Process Plans (`EodPlan`, `PiiErasurePlan`)
     effects::attach_effects(
         &mut atlas,
         &mut sourcemap,
@@ -1260,6 +1301,15 @@ fn link_internal(
         all_job_args,
         all_host_regs,
         all_effect_handles,
+        all_handle_aliases,
+        all_field_bindings,
+        all_field_call_bindings,
+        all_str_consts,
+        all_trigger_impls,
+        all_trigger_regs,
+        all_phase_defs,
+        all_plan_builders,
+        all_plan_calls,
     );
 
     // 10. Parse SQL migration schema (`*/migrations/*.sql`)

@@ -1,5 +1,11 @@
 import type { AtlasIndex, IndexedEffect, Route } from "./atlasIndex";
-import type { EffectAuthz, EffectHostKind, EntityCaller, ServiceCallStep } from "./types";
+import type {
+  EffectAuthz,
+  EffectHostKind,
+  EffectTrigger,
+  EntityCaller,
+  ServiceCallStep,
+} from "./types";
 
 export function formatEffectAuthz(a: EffectAuthz): string {
   if (a.actor) return `${a.kind}(${a.actor})`;
@@ -61,7 +67,99 @@ export function buildReverseCalledByTree(
   idx: AtlasIndex,
   directCallers: EntityCaller[],
   maxDepth = 5,
+  directTriggers?: EffectTrigger[],
 ): CallGraphNode[] {
+  const walkTriggers = (
+    triggers: EffectTrigger[],
+    depth: number,
+    pathSeen: Set<string>,
+  ): CallGraphNode[] => {
+    if (depth > maxDepth) return [];
+    const out: CallGraphNode[] = [];
+    const seenEv = new Set<string>();
+    for (const tr of triggers) {
+      const evs = (tr.events ?? []).filter((e) => e && e !== "*" && !e.endsWith("::*"));
+      if (evs.length === 0) {
+        const key = `trig|${tr.trigger_struct}`;
+        if (pathSeen.has(key) || seenEv.has(key)) continue;
+        seenEv.add(key);
+        out.push({
+          id: key,
+          kind: "event",
+          badge: "on event",
+          label: (tr.events ?? []).join(", ") || "*",
+          sublabel: `via ${tr.trigger_struct}`,
+          isAsync: true,
+          children: [],
+        });
+        continue;
+      }
+      for (const evName of evs) {
+        const key = `ev|${evName}|${tr.trigger_struct}`;
+        if (pathSeen.has(key) || seenEv.has(key)) continue;
+        seenEv.add(key);
+        const nextPath = new Set(pathSeen);
+        nextPath.add(key);
+
+        const tail = evName.split("::").pop() ?? evName;
+        const pubs =
+          idx.publishersByPublicEvent.get(evName) ??
+          idx.publishersByPublicEvent.get(tail) ??
+          [];
+
+        const pubChildren: CallGraphNode[] = [];
+        for (const pub of pubs) {
+          const pubKey = `pub|${pub.entity.key}|${pub.sourceEvent}`;
+          if (nextPath.has(pubKey)) continue;
+          const pubPath = new Set(nextPath);
+          pubPath.add(pubKey);
+
+          const meta = pub.entity.eventMeta.get(pub.sourceEvent);
+          const emitters = meta?.emittedBy ?? [];
+          const emitterCallers: EntityCaller[] = [];
+          for (const em of emitters) {
+            if (em.kind === "fn") {
+              emitterCallers.push(
+                ...pub.entity.model.used_by.filter((u) => u.method === em.name),
+              );
+            } else {
+              emitterCallers.push(
+                ...pub.entity.model.used_by.filter(
+                  (u) => u.method === "create" || u.method === "create_in_op",
+                ),
+              );
+            }
+          }
+          pubChildren.push({
+            id: pubKey,
+            kind: "entity",
+            badge: "publishes",
+            crateName: pub.entity.crateName,
+            label: `${pub.entity.model.name}::${pub.sourceEvent}`,
+            route: {
+              view: "entity",
+              crate: pub.entity.crateName,
+              name: pub.entity.model.name,
+              focusEvent: pub.sourceEvent,
+            },
+            children: walk(emitterCallers, depth + 2, pubPath),
+          });
+        }
+
+        out.push({
+          id: key,
+          kind: "event",
+          badge: "on event",
+          label: evName,
+          sublabel: `via ${tr.trigger_struct}`,
+          isAsync: true,
+          children: pubChildren,
+        });
+      }
+    }
+    return out;
+  };
+
   const walk = (
     callers: EntityCaller[],
     depth: number,
@@ -91,6 +189,8 @@ export function buildReverseCalledByTree(
           .map(formatEffectAuthz);
         const capParts = [effectHostLabel(ef.host), ef.io];
         if (ef.pause === "may_pause") capParts.push("may_pause");
+        const callerChildren = walk(ef.called_by ?? [], depth + 1, nextPath);
+        const triggerChildren = walkTriggers(ef.triggered_by ?? [], depth + 1, nextPath);
         out.push({
           id: dedupKey,
           kind: "effect",
@@ -99,9 +199,15 @@ export function buildReverseCalledByTree(
           label: ef.name,
           sublabel: ef.effect_name ?? undefined,
           authz: Array.from(new Set(authz)),
-          isAsync: ef.host === "job" || ef.host === "sweep" || ef.host === "subscription" || ef.host === "inbox",
+          isAsync:
+            ef.host === "job" ||
+            ef.host === "sweep" ||
+            ef.host === "subscription" ||
+            ef.host === "keyed_subscription" ||
+            ef.host === "inbox" ||
+            ef.host === "batch",
           route: { view: "effect", crate: ief.crateName, name: ef.name },
-          children: walk(ef.called_by ?? [], depth + 1, nextPath),
+          children: [...callerChildren, ...triggerChildren],
         });
         continue;
       }
@@ -143,7 +249,11 @@ export function buildReverseCalledByTree(
     return out;
   };
 
-  return walk(directCallers, 0, new Set());
+  const base = walk(directCallers, 0, new Set());
+  if (directTriggers && directTriggers.length > 0) {
+    return [...base, ...walkTriggers(directTriggers, 0, new Set())];
+  }
+  return base;
 }
 
 /**
@@ -212,18 +322,54 @@ export function buildForwardExecutionTree(
       ) {
         const ent = idx.entityByKey.get(`${tc}::${st.target}`);
         const eventChildren: CallGraphNode[] = [];
+        const addEmittedEventNode = (variant: string) => {
+          const evNodeId = `${nodeKey}|ev|${variant}`;
+          const triggeredNodes: CallGraphNode[] = [];
+          if (ent) {
+            const pubs = ent.model.public_events.filter((pe) => pe.source_event === variant);
+            const seenEff = new Set<string>();
+            for (const pe of pubs) {
+              const tail = pe.target_event.split("::").pop() ?? pe.target_event;
+              const hits =
+                idx.effectsByPublicEvent.get(pe.target_event) ??
+                idx.effectsByPublicEvent.get(tail) ??
+                [];
+              for (const hit of hits) {
+                const effNodeKey = `trig_eff|${hit.effect.key}`;
+                if (seenEff.has(effNodeKey) || nextPath.has(effNodeKey)) continue;
+                seenEff.add(effNodeKey);
+                triggeredNodes.push({
+                  id: `${evNodeId}|${effNodeKey}`,
+                  kind: "effect",
+                  badge: `async · ${effectHostLabel(hit.effect.model.host)}`,
+                  crateName: hit.effect.crateName,
+                  label: hit.effect.model.name,
+                  sublabel: `on ${pe.target_event}`,
+                  isAsync: true,
+                  route: {
+                    view: "effect",
+                    crate: hit.effect.crateName,
+                    name: hit.effect.model.name,
+                  },
+                  children: [],
+                });
+              }
+            }
+          }
+          eventChildren.push({
+            id: evNodeId,
+            kind: "event",
+            badge: "emit",
+            crateName: tc,
+            label: variant,
+            route: { view: "entity", crate: tc, name: st.target, focusEvent: variant },
+            children: triggeredNodes,
+          });
+        };
         if (ent) {
           if (st.kind === "entity_create" && ent.model.created_by) {
             for (const ev of ent.model.created_by.initial_events) {
-              eventChildren.push({
-                id: `${nodeKey}|ev|${ev.variant}`,
-                kind: "event",
-                badge: "emit",
-                crateName: tc,
-                label: ev.variant,
-                route: { view: "entity", crate: tc, name: st.target, focusEvent: ev.variant },
-                children: [],
-              });
+              addEmittedEventNode(ev.variant);
             }
           } else {
             const fn =
@@ -232,15 +378,7 @@ export function buildForwardExecutionTree(
               ent.model.factories[st.method];
             if (fn) {
               for (const ev of fn.emitted_events) {
-                eventChildren.push({
-                  id: `${nodeKey}|ev|${ev.variant}`,
-                  kind: "event",
-                  badge: "emit",
-                  crateName: tc,
-                  label: ev.variant,
-                  route: { view: "entity", crate: tc, name: st.target, focusEvent: ev.variant },
-                  children: [],
-                });
+                addEmittedEventNode(ev.variant);
               }
             }
           }
@@ -307,9 +445,40 @@ export function buildForwardExecutionTree(
     return out;
   };
 
-  return (ief.model.stages ?? []).map((stage) => ({
+  const rootPath = new Set<string>([`trig_eff|${ief.key}`]);
+  const stages = (ief.model.stages ?? []).map((stage) => ({
     stageKind: stage.kind,
     authz: (stage.authz ?? []).map(formatEffectAuthz),
-    nodes: expandSteps(ief.crateName, stage.steps ?? [], 0, new Set()),
+    nodes: expandSteps(ief.crateName, stage.steps ?? [], 0, rootPath),
   }));
+
+  const plan = idx.planByOrchestrator.get(ief.key);
+  if (plan && (plan.phases?.length ?? 0) > 0) {
+    stages.push({
+      stageKind: "tx",
+      authz: [`plan(${plan.name})`],
+      nodes: (plan.phases ?? []).map((ph) => {
+        const eff =
+          ph.effect_crate && ph.effect
+            ? idx.effectByKey.get(`${ph.effect_crate}::${ph.effect}`)
+            : undefined;
+        return {
+          id: `plan|${plan.name}|${ph.name}`,
+          kind: "spawn" as const,
+          badge: ph.blocking ? "phase · blocking" : "phase · non-blocking",
+          crateName: eff?.crateName ?? ph.effect_crate ?? undefined,
+          label: eff ? `${ph.name} -> ${eff.model.name}` : ph.name,
+          sublabel:
+            (ph.after?.length ?? 0) > 0 ? `after: ${ph.after!.join(", ")}` : undefined,
+          isAsync: true,
+          route: eff
+            ? { view: "effect", crate: eff.crateName, name: eff.model.name }
+            : { view: "plan", name: plan.name },
+          children: [],
+        };
+      }),
+    });
+  }
+
+  return stages;
 }

@@ -210,7 +210,14 @@ pub fn attach_services(
             bare.ends_with("Repo")
                 || bare.ends_with("Service")
                 || bare.ends_with("Ledger")
-                || bare == "JobEffect"
+                || matches!(
+                    bare,
+                    "JobEffect"
+                        | "InboxEffect"
+                        | "SweepEffect"
+                        | "BatchEffect"
+                        | "KeyedSubscriptions"
+                )
                 || bare.ends_with("Spawner")
         });
 
@@ -300,8 +307,13 @@ pub fn attach_services(
             } else if bare.ends_with("Ledger") || bare == "CalaLedger" {
                 orchestrator_dep_count += 1;
                 (ServiceDepKind::Ledger, None)
-            } else if bare == "JobEffect"
-                || field.ty.starts_with("JobEffect<")
+            } else if matches!(
+                bare,
+                "JobEffect" | "InboxEffect" | "SweepEffect" | "BatchEffect" | "KeyedSubscriptions"
+            ) || field.ty.starts_with("JobEffect<")
+                || field.ty.starts_with("InboxEffect<")
+                || field.ty.starts_with("SweepEffect<")
+                || field.ty.starts_with("BatchEffect<")
                 || bare.ends_with("Spawner")
             {
                 orchestrator_dep_count += 1;
@@ -818,12 +830,31 @@ impl SvcResolveCtx<'_> {
                         None
                     };
 
-                    // 1. Job spawn (`JobEffect::spawn` / `spawn_in_op` / `*Spawner::spawn*`)
-                    if (cur_ty == "JobEffect" || cur_ty.ends_with("Spawner"))
-                        && (name == "spawn" || name.starts_with("spawn_"))
+                    // 1. Job / Inbox / Sweep / Batch / KeyedSubscription spawn
+                    if (matches!(
+                        cur_ty.as_str(),
+                        "JobEffect"
+                            | "InboxEffect"
+                            | "SweepEffect"
+                            | "BatchEffect"
+                            | "KeyedSubscriptions"
+                    ) || cur_ty.ends_with("Spawner"))
+                        && (name == "spawn"
+                            || name.starts_with("spawn_")
+                            || name == "persist_and_queue"
+                            || name == "persist_and_queue_in_op"
+                            || name == "subscribe"
+                            || name == "subscribe_in_op")
                     {
-                        let target = if cur_ty == "JobEffect" {
-                            // Try to recover field name from chain
+                        let target = if matches!(
+                            cur_ty.as_str(),
+                            "JobEffect"
+                                | "InboxEffect"
+                                | "SweepEffect"
+                                | "BatchEffect"
+                                | "KeyedSubscriptions"
+                        ) {
+                            // Recover field name from chain
                             chain
                                 .steps
                                 .iter()
