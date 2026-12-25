@@ -3,6 +3,7 @@ import { Check, Copy, Menu, Moon, Sun, X } from "lucide-solid";
 import { formatEmittedFields, formatFieldChanges } from "./atlasIndex";
 import {
   ArchetypeRawLine,
+  FnSignature,
   GithubSourceLink,
   HighlightedSpans,
   SourceCodeViewer,
@@ -35,6 +36,9 @@ import {
   type IdempotencyRule,
   type ParamModel,
   type RepoCustomFnModel,
+  type ServiceCallStep,
+  type ServiceMethodModel,
+  type ServiceModel,
   type SqlTableModel,
   type UiPayload,
   type ValueMethodModel,
@@ -72,45 +76,47 @@ function FormattedCodeDiff(props: {
   });
 
   return (
-    <div class="rounded border overflow-x-auto bg-[var(--code-bg)] mono text-[11.5px] leading-[1.58]">
-      <For each={ops()}>
-        {(op) => {
-          const spans =
-            props.lang === "sql" ? tokenizeSql(op.text) : tokenizeRust(op.text);
-          const bg =
-            op.kind === "add"
-              ? "var(--add-bg)"
-              : op.kind === "del"
-                ? "var(--del-bg)"
-                : undefined;
-          const gutterBg =
-            op.kind === "add"
-              ? "var(--add-gutter)"
-              : op.kind === "del"
-                ? "var(--del-gutter)"
-                : undefined;
-          const sign = op.kind === "add" ? "+" : op.kind === "del" ? "−" : " ";
-          const signColor =
-            op.kind === "add"
-              ? "var(--add-fg)"
-              : op.kind === "del"
-                ? "var(--del-fg)"
-                : "var(--subtle)";
-          return (
-            <div class="flex min-w-fit" style={{ background: bg }}>
-              <span
-                class="select-none w-6 text-center font-bold shrink-0 border-r"
-                style={{ background: gutterBg, color: signColor }}
-              >
-                {sign}
-              </span>
-              <span class="px-2.5 whitespace-pre">
-                <HighlightedSpans spans={spans} />
-              </span>
-            </div>
-          );
-        }}
-      </For>
+    <div class="code-viewer">
+      <div class="code-viewer-scroll is-wrapped">
+        <For each={ops()}>
+          {(op) => {
+            const spans =
+              props.lang === "sql" ? tokenizeSql(op.text) : tokenizeRust(op.text);
+            const bg =
+              op.kind === "add"
+                ? "var(--add-bg)"
+                : op.kind === "del"
+                  ? "var(--del-bg)"
+                  : undefined;
+            const gutterBg =
+              op.kind === "add"
+                ? "var(--add-gutter)"
+                : op.kind === "del"
+                  ? "var(--del-gutter)"
+                  : undefined;
+            const sign = op.kind === "add" ? "+" : op.kind === "del" ? "−" : " ";
+            const signColor =
+              op.kind === "add"
+                ? "var(--add-fg)"
+                : op.kind === "del"
+                  ? "var(--del-fg)"
+                  : "var(--subtle)";
+            return (
+              <div class="code-row" style={{ background: bg }}>
+                <span
+                  class="code-sign border-r"
+                  style={{ background: gutterBg, color: signColor }}
+                >
+                  {sign}
+                </span>
+                <span class="code-text">
+                  <HighlightedSpans spans={spans} />
+                </span>
+              </div>
+            );
+          }}
+        </For>
+      </div>
     </div>
   );
 }
@@ -155,6 +161,15 @@ interface ChangedValueEntry {
   key: string;
   before: ValueObjectModel | null;
   after: ValueObjectModel | null;
+}
+
+interface ChangedServiceEntry {
+  kind: ChangeKind;
+  crateName: string;
+  name: string;
+  key: string;
+  before: ServiceModel | null;
+  after: ServiceModel | null;
 }
 
 interface ChangedTableEntry {
@@ -248,6 +263,41 @@ function computeChangedEntries(
           : (head.crates[info.crateName]?.values?.[info.name] ?? null),
     }));
 
+  const svcMap = new Map<string, { crateName: string; name: string; kind: ChangeKind }>();
+  for (const item of diff.services ?? []) {
+    const parsed = parseEntityOrValueKey(item.node_id);
+    if (!parsed) continue;
+    const key = `${parsed.crateName}::${parsed.name}`;
+    const isWhole = item.node_id === `service:${key}`;
+    const prev = svcMap.get(key);
+    if (!prev) {
+      svcMap.set(key, {
+        crateName: parsed.crateName,
+        name: parsed.name,
+        kind: isWhole ? item.kind : "modified",
+      });
+    } else if (isWhole) {
+      prev.kind = item.kind;
+    }
+  }
+
+  const services: ChangedServiceEntry[] = Array.from(svcMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, info]) => ({
+      kind: info.kind,
+      crateName: info.crateName,
+      name: info.name,
+      key,
+      before:
+        info.kind === "added"
+          ? null
+          : (base.crates[info.crateName]?.services?.[info.name] ?? null),
+      after:
+        info.kind === "removed"
+          ? null
+          : (head.crates[info.crateName]?.services?.[info.name] ?? null),
+    }));
+
   const tblMap = new Map<string, ChangeKind>();
   for (const item of diff.migrations ?? []) {
     if (item.node_id.startsWith("table::")) {
@@ -265,7 +315,7 @@ function computeChangedEntries(
       after: kind === "removed" ? null : (head.migrations?.tables?.[name] ?? null),
     }));
 
-  return { entities, values, tables };
+  return { entities, values, services, tables };
 }
 
 function keyGuard(g: GuardRule): string {
@@ -305,7 +355,11 @@ export function DiffIde(props: {
   const [copied, setCopied] = createSignal(false);
 
   const totalChanged = createMemo(
-    () => changed().entities.length + changed().values.length + changed().tables.length,
+    () =>
+      changed().entities.length +
+      changed().services.length +
+      changed().values.length +
+      changed().tables.length,
   );
 
   function ParamsList(p: { params: ParamModel[] }) {
@@ -592,7 +646,7 @@ export function DiffIde(props: {
 
     return (
       <Show when={visible().length > 0}>
-        <div class="px-3 py-1.5 border-t bg-[var(--surface)]/40 flex flex-wrap items-center gap-1.5 mono text-[11px]">
+        <div class="px-2.5 sm:px-3 py-1.5 border-t bg-[var(--surface)]/40 flex flex-wrap items-center gap-1.5 mono text-[11px]">
           <span class="text-[var(--subtle)] text-[10.5px] shrink-0">called by</span>
           <For each={visible()}>
             {(row) => {
@@ -602,7 +656,7 @@ export function DiffIde(props: {
                 : headSm().usedBy(p.crateName, p.entityName, row.idx);
               return (
                 <span
-                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border"
+                  class="caller-chip"
                   style={{
                     background:
                       row.st === "add"
@@ -752,29 +806,23 @@ export function DiffIde(props: {
                 : "3px solid var(--border-strong)",
         }}
       >
-        {/* Signature Row (Calm) */}
-        <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--code-bg)] border-b mono text-[12px]">
-          <div class="flex items-baseline flex-wrap gap-1.5 min-w-0 flex-1 break-words">
-            <ChangeBadge kind={kind()} />
-            <span class="text-[var(--subtle)] text-[11px]">{p.roleLabel}</span>
-            <span style={{ color: "var(--c-kw)", "font-weight": 500 }}>{visStr(m().vis)} fn</span>
-            <span
-              class="font-bold"
-              style={{
-                color: kind() === "removed" ? "var(--del-fg)" : "var(--foreground)",
-                "text-decoration": kind() === "removed" ? "line-through" : undefined,
-              }}
-            >
-              {m().name}
-            </span>
-            <span>
-              (<ParamsList params={m().params} />) -&gt;{" "}
-              <span class="text-[var(--muted-foreground)]">
-                {normalizeRustSpacing(m().return_type)}
-              </span>
-            </span>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
+        {/* Signature Row (Calm, stacked on mobile) */}
+        <div class="fn-card-head">
+          <FnSignature
+            prefix={
+              <>
+                <ChangeBadge kind={kind()} />
+                <span class="text-[var(--subtle)] text-[11px]">{p.roleLabel}</span>
+              </>
+            }
+            vis={visStr(m().vis)}
+            name={m().name}
+            nameColor={kind() === "removed" ? "var(--del-fg)" : "var(--foreground)"}
+            nameStrike={kind() === "removed"}
+            params={m().params}
+            returnType={m().return_type}
+          />
+          <div class="fn-card-actions">
             <Show when={kind() === "removed"}>
               <GithubSourceLink payload={props.payload} loc={baseLoc()} isBase />
             </Show>
@@ -1025,19 +1073,15 @@ export function DiffIde(props: {
                 : "3px solid var(--border-strong)",
         }}
       >
-        <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b bg-[var(--code-bg)] mono text-[12px]">
-          <div class="flex items-baseline flex-wrap gap-1.5 min-w-0 flex-1">
-            <ChangeBadge kind={kind()} />
-            <span style={{ color: "var(--c-kw)" }}>{visStr(q().vis)} fn</span>
-            <span class="font-bold">{q().name}</span>
-            <span>
-              (<ParamsList params={q().params} />) -&gt;{" "}
-              <span class="text-[var(--muted-foreground)]">
-                {normalizeRustSpacing(q().return_type)}
-              </span>
-            </span>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
+        <div class="fn-card-head">
+          <FnSignature
+            prefix={<ChangeBadge kind={kind()} />}
+            vis={visStr(q().vis)}
+            name={q().name}
+            params={q().params}
+            returnType={q().return_type}
+          />
+          <div class="fn-card-actions">
             <Show when={baseSrc() || headSrc()}>
               <button
                 type="button"
@@ -1133,20 +1177,20 @@ export function DiffIde(props: {
                 : "3px solid var(--border-strong)",
         }}
       >
-        <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b bg-[var(--code-bg)] mono text-[12px]">
-          <div class="flex items-baseline flex-wrap gap-1.5 min-w-0 flex-1">
-            <ChangeBadge kind={kind()} />
-            <span class="text-[var(--subtle)] text-[11px]">repo fn</span>
-            <span style={{ color: "var(--c-kw)" }}>{visStr(fn().vis)} fn</span>
-            <span class="font-bold">{fn().name}</span>
-            <span>
-              (<ParamsList params={fn().params} />) -&gt;{" "}
-              <span class="text-[var(--muted-foreground)]">
-                {normalizeRustSpacing(fn().return_type)}
-              </span>
-            </span>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
+        <div class="fn-card-head">
+          <FnSignature
+            prefix={
+              <>
+                <ChangeBadge kind={kind()} />
+                <span class="text-[var(--subtle)] text-[11px]">repo fn</span>
+              </>
+            }
+            vis={visStr(fn().vis)}
+            name={fn().name}
+            params={fn().params}
+            returnType={fn().return_type}
+          />
+          <div class="fn-card-actions">
             <Show when={baseSrc() || headSrc()}>
               <button
                 type="button"
@@ -1400,8 +1444,8 @@ export function DiffIde(props: {
       !deepEq(b()?.persistence?.columns ?? [], a()?.persistence?.columns ?? []);
 
     return (
-      <article class="mb-7 rounded-lg border bg-[var(--background)] overflow-hidden">
-        <header class="flex flex-wrap items-start justify-between gap-3 px-4 py-3 bg-[var(--surface)] border-b">
+      <article class="mb-6 rounded-lg border bg-[var(--background)] overflow-hidden">
+        <header class="flex flex-wrap items-start justify-between gap-2 sm:gap-3 px-3 py-2.5 sm:px-4 sm:py-3 bg-[var(--surface)] border-b">
           <div class="min-w-0">
             <div class="flex items-center flex-wrap gap-2 mono">
               <ChangeBadge kind={p.entry.kind} />
@@ -1428,7 +1472,7 @@ export function DiffIde(props: {
           <GithubSourceLink payload={props.payload} loc={entLoc()} isBase={isBaseOnly()} />
         </header>
 
-        <div class="p-4 flex flex-col gap-5">
+        <div class="p-2.5 sm:p-4 flex flex-col gap-4 sm:gap-5">
           <Show when={hasFieldDiff() || showUnchanged()}>
             <section>
               <div class="font-bold text-[13px] pb-1 mb-2 border-b">State</div>
@@ -1765,7 +1809,7 @@ export function DiffIde(props: {
 
     return (
       <article class="mb-6 rounded-lg border bg-[var(--background)] overflow-hidden">
-        <header class="flex flex-wrap items-start justify-between gap-3 px-4 py-3 bg-[var(--surface)] border-b">
+        <header class="flex flex-wrap items-start justify-between gap-2 sm:gap-3 px-3 py-2.5 sm:px-4 sm:py-3 bg-[var(--surface)] border-b">
           <div>
             <div class="flex items-center flex-wrap gap-2 mono">
               <ChangeBadge kind={p.entry.kind} />
@@ -1786,7 +1830,7 @@ export function DiffIde(props: {
           <GithubSourceLink payload={props.payload} loc={loc()} isBase={isBaseOnly()} />
         </header>
 
-        <div class="p-4 flex flex-col gap-4">
+        <div class="p-2.5 sm:p-4 flex flex-col gap-3 sm:gap-4">
           <div class="sig-block">
             <div>
               <span style={{ color: "var(--c-kw)" }}>
@@ -1865,11 +1909,14 @@ export function DiffIde(props: {
                   const m = (md.a ?? md.b)!;
                   return (
                     <div class="rounded border overflow-hidden">
-                      <div class="px-3 py-1.5 bg-[var(--code-bg)] border-b mono text-[12px] flex items-center gap-1.5 flex-wrap">
-                        <ChangeBadge kind={kind} />
-                        <span style={{ color: "var(--c-kw)" }}>{visStr(m.vis)} fn</span>
-                        <span class="font-bold">{m.name}</span>(<ParamsList params={m.params} />)
-                        -&gt; <span class="text-[var(--muted-foreground)]">{m.return_type}</span>
+                      <div class="fn-card-head">
+                        <FnSignature
+                          prefix={<ChangeBadge kind={kind} />}
+                          vis={visStr(m.vis)}
+                          name={m.name}
+                          params={m.params}
+                          returnType={m.return_type}
+                        />
                       </div>
                       <Show when={md.b?.body && md.a?.body}>
                         <div class="p-2">
@@ -1960,6 +2007,279 @@ export function DiffIde(props: {
               </tbody>
             </table>
           </div>
+        </div>
+      </article>
+    );
+  }
+
+  function formatStepKey(st: ServiceCallStep): string {
+    return `${st.kind}|${st.target_crate ?? ""}|${st.target}|${st.method}`;
+  }
+
+  function ServiceMethodDiffCard(p: {
+    crateName: string;
+    serviceName: string;
+    nodeKind: "svc_op" | "svc_query";
+    name: string;
+    before: ServiceMethodModel | null;
+    after: ServiceMethodModel | null;
+  }) {
+    const [srcOpen, setSrcOpen] = createSignal(false);
+    const kind = (): ChangeKind =>
+      !p.before ? "added" : !p.after ? "removed" : "modified";
+    const cur = () => p.after ?? p.before!;
+    const smKey = () => `${p.nodeKind}:${p.crateName}::${p.serviceName}::${p.name}`;
+    const baseSrc = () => props.payload.base_sources?.[smKey()] ?? null;
+    const headSrc = () => props.payload.sources?.[smKey()] ?? null;
+    const hasSrc = () => Boolean(baseSrc() || headSrc());
+
+    const stepDiff = createMemo(() => {
+      const bSteps = p.before?.steps ?? [];
+      const aSteps = p.after?.steps ?? [];
+      const bSet = new Set(bSteps.map(formatStepKey));
+      const aSet = new Set(aSteps.map(formatStepKey));
+      const out: Array<{ st: "add" | "del" | "same"; step: ServiceCallStep }> = [];
+      for (const s of bSteps) {
+        if (!aSet.has(formatStepKey(s))) out.push({ st: "del", step: s });
+      }
+      for (const s of aSteps) {
+        out.push({ st: bSet.has(formatStepKey(s)) ? "same" : "add", step: s });
+      }
+      return out;
+    });
+
+    const sigChanged = () =>
+      Boolean(
+        p.before &&
+          p.after &&
+          (p.before.ctx_kind !== p.after.ctx_kind ||
+            p.before.return_type !== p.after.return_type ||
+            !deepEq(p.before.params ?? [], p.after.params ?? [])),
+      );
+
+    return (
+      <div class="rounded-md border bg-[var(--background)] overflow-hidden">
+        <div class="fn-card-head">
+          <FnSignature
+            prefix={<ChangeBadge kind={kind()} />}
+            vis={visStr(cur().vis)}
+            name={p.name}
+            nameColor={kind() === "removed" ? "var(--del-fg)" : "var(--c-service)"}
+            nameStrike={kind() === "removed"}
+            params={cur().params ?? []}
+            returnType={cur().return_type}
+          />
+          <div class="fn-card-actions">
+            <span class="d-badge">{cur().ctx_kind}</span>
+            <Show when={hasSrc()}>
+              <button
+                type="button"
+                class={`disclosure-btn ${srcOpen() ? "open" : ""}`}
+                onClick={() => setSrcOpen((v) => !v)}
+              >
+                <span>{srcOpen() ? "▾" : "▸"}</span>
+                <span>{p.before && p.after ? "Source diff" : "Source"}</span>
+              </button>
+            </Show>
+            <GithubSourceLink
+              payload={props.payload}
+              loc={
+                kind() === "removed"
+                  ? baseSm().serviceMethod(p.nodeKind, p.crateName, p.serviceName, p.name)
+                  : headSm().serviceMethod(p.nodeKind, p.crateName, p.serviceName, p.name)
+              }
+              isBase={kind() === "removed"}
+            />
+          </div>
+        </div>
+
+        <div class="px-3 py-2 flex flex-col gap-1.5">
+          <Show when={sigChanged()}>
+            <div class="mono text-[11px] rounded border px-2 py-1" style={{ background: "var(--del-bg)" }}>
+              − ({(p.before?.params ?? []).map((x) => `${x.name}: ${x.ty}`).join(", ")}) -&gt;{" "}
+              {p.before?.return_type} [{p.before?.ctx_kind}]
+            </div>
+          </Show>
+          <Show when={(p.before?.rejection ?? null) !== (p.after?.rejection ?? null)}>
+            <div class="flex flex-wrap items-center gap-2 mono text-[11.5px]">
+              <span class="rule-tag">reject</span>
+              <Show when={p.before?.rejection}>
+                <span class="px-1.5 py-0.5 rounded" style={{ background: "var(--del-bg)" }}>
+                  − {p.before!.rejection}
+                </span>
+              </Show>
+              <Show when={p.after?.rejection}>
+                <span class="px-1.5 py-0.5 rounded" style={{ background: "var(--add-bg)" }}>
+                  + {p.after!.rejection}
+                </span>
+              </Show>
+            </div>
+          </Show>
+          <Show when={stepDiff().length > 0}>
+            <div class="flex flex-col gap-0.5 mono text-[11.5px]">
+              <For each={stepDiff().filter((r) => showUnchanged() || r.st !== "same" || kind() !== "modified")}>
+                {(r) => (
+                  <div
+                    class="flex items-baseline gap-2 px-1.5 py-0.5 rounded"
+                    style={{
+                      background:
+                        r.st === "add"
+                          ? "var(--add-bg)"
+                          : r.st === "del"
+                            ? "var(--del-bg)"
+                            : undefined,
+                    }}
+                  >
+                    <span class="w-3 font-bold text-center shrink-0">
+                      {r.st === "add" ? "+" : r.st === "del" ? "−" : "·"}
+                    </span>
+                    <span class="rule-tag shrink-0">{r.step.kind.replace(/_/g, " ")}</span>
+                    <span class="min-w-0 break-words">
+                      <Show when={r.step.target_crate}>
+                        <span class="text-[var(--subtle)]">{r.step.target_crate}::</span>
+                      </Show>
+                      <strong>{r.step.target}</strong>::{r.step.method}
+                    </span>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
+
+        <Show when={(cur().called_by?.length ?? 0) > 0}>
+          <div class="px-2.5 sm:px-3 py-1.5 border-t bg-[var(--surface)]/40 flex flex-wrap items-center gap-1.5 mono text-[11px]">
+            <span class="text-[var(--subtle)] text-[10.5px]">called by</span>
+            <For each={cur().called_by}>
+              {(u) => (
+                <span class="caller-chip">
+                  {u.caller_crate}::{u.caller_name}
+                </span>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={srcOpen() && hasSrc()}>
+          <div class="px-3 py-2.5 border-t bg-[var(--background)]">
+            <Show
+              when={baseSrc() && headSrc()}
+              fallback={
+                <SourceCodeViewer
+                  code={(headSrc() ?? baseSrc())!}
+                  startLine={
+                    (kind() === "removed"
+                      ? baseSm().serviceMethod(p.nodeKind, p.crateName, p.serviceName, p.name)
+                      : headSm().serviceMethod(p.nodeKind, p.crateName, p.serviceName, p.name)
+                    )?.start_line ?? 1
+                  }
+                />
+              }
+            >
+              <SourceDiffViewer before={baseSrc()!} after={headSrc()!} />
+            </Show>
+          </div>
+        </Show>
+      </div>
+    );
+  }
+
+  function ServiceDiffSection(p: { entry: ChangedServiceEntry }) {
+    const s = () => p.entry.after ?? p.entry.before!;
+    const opNames = createMemo(() => {
+      const set = new Set<string>([
+        ...Object.keys(p.entry.before?.operations ?? {}),
+        ...Object.keys(p.entry.after?.operations ?? {}),
+      ]);
+      return Array.from(set)
+        .sort()
+        .filter((n) => {
+          if (showUnchanged() || p.entry.kind !== "modified") return true;
+          return !deepEq(
+            p.entry.before?.operations?.[n] ?? null,
+            p.entry.after?.operations?.[n] ?? null,
+          );
+        });
+    });
+    const queryNames = createMemo(() => {
+      const set = new Set<string>([
+        ...Object.keys(p.entry.before?.queries ?? {}),
+        ...Object.keys(p.entry.after?.queries ?? {}),
+      ]);
+      return Array.from(set)
+        .sort()
+        .filter((n) => {
+          if (showUnchanged() || p.entry.kind !== "modified") return true;
+          return !deepEq(
+            p.entry.before?.queries?.[n] ?? null,
+            p.entry.after?.queries?.[n] ?? null,
+          );
+        });
+    });
+
+    return (
+      <article class="rounded-lg border bg-[var(--background)] overflow-hidden mb-6">
+        <header class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3 bg-[var(--surface)] border-b">
+          <div class="flex items-center gap-2 mono flex-wrap min-w-0">
+            <ChangeBadge kind={p.entry.kind} />
+            <span class="text-[12px]" style={{ color: "var(--c-kw)" }}>
+              service
+            </span>
+            <span class="text-[16px] font-bold" style={{ color: "var(--c-service)" }}>
+              {p.entry.name}
+            </span>
+            <span class="d-badge">{s().kind}</span>
+            <span class="d-badge">{p.entry.crateName}</span>
+          </div>
+          <GithubSourceLink
+            payload={props.payload}
+            loc={
+              p.entry.kind === "removed"
+                ? baseSm().service(p.entry.crateName, p.entry.name)
+                : headSm().service(p.entry.crateName, p.entry.name)
+            }
+            isBase={p.entry.kind === "removed"}
+          />
+        </header>
+        <div class="p-2.5 sm:p-4 flex flex-col gap-3 sm:gap-4">
+          <Show when={opNames().length > 0}>
+            <div class="flex flex-col gap-2">
+              <div class="mono text-[11px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Operations ({opNames().length})
+              </div>
+              <For each={opNames()}>
+                {(n) => (
+                  <ServiceMethodDiffCard
+                    crateName={p.entry.crateName}
+                    serviceName={p.entry.name}
+                    nodeKind="svc_op"
+                    name={n}
+                    before={p.entry.before?.operations?.[n] ?? null}
+                    after={p.entry.after?.operations?.[n] ?? null}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={queryNames().length > 0}>
+            <div class="flex flex-col gap-2">
+              <div class="mono text-[11px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Queries ({queryNames().length})
+              </div>
+              <For each={queryNames()}>
+                {(n) => (
+                  <ServiceMethodDiffCard
+                    crateName={p.entry.crateName}
+                    serviceName={p.entry.name}
+                    nodeKind="svc_query"
+                    name={n}
+                    before={p.entry.before?.queries?.[n] ?? null}
+                    after={p.entry.after?.queries?.[n] ?? null}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
         </div>
       </article>
     );
@@ -2109,6 +2429,38 @@ export function DiffIde(props: {
               </For>
             </Show>
 
+            <Show when={changed().services.length > 0}>
+              <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Services ({changed().services.length})
+              </div>
+              <For each={changed().services}>
+                {(s) => {
+                  const id = `service:${s.key}`;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("diff");
+                        setSelectedId(id);
+                        setMobileMenuOpen(false);
+                      }}
+                      class={`flex items-center gap-1.5 px-2 py-1.5 rounded text-left mono text-[11.5px] cursor-pointer ${
+                        selectedId() === id
+                          ? "bg-[var(--accent-bg)] text-[var(--accent)] font-semibold"
+                          : "hover:bg-[var(--hover-bg)]"
+                      }`}
+                    >
+                      <ChangeBadge kind={s.kind} />
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate">{s.name}</div>
+                        <div class="text-[10px] text-[var(--subtle)] truncate">{s.crateName}</div>
+                      </div>
+                    </button>
+                  );
+                }}
+              </For>
+            </Show>
+
             <Show when={changed().values.length > 0}>
               <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
                 Values ({changed().values.length})
@@ -2212,12 +2564,22 @@ export function DiffIde(props: {
                 </div>
               }
             >
-              <div class="flex flex-wrap items-center gap-2 mb-5 pb-3 border-b mono text-[12px]">
+              <div class="flex flex-wrap items-center gap-1.5 sm:gap-2 mb-4 pb-3 border-b mono text-[11.5px] sm:text-[12px]">
                 <span class="d-badge">{changed().entities.length} entities</span>
+                <Show when={changed().services.length > 0}>
+                  <span class="d-badge service">{changed().services.length} services</span>
+                </Show>
                 <span class="d-badge">{changed().values.length} values</span>
                 <span class="d-badge">{changed().tables.length} tables</span>
+                <button
+                  type="button"
+                  onClick={() => setShowUnchanged((v) => !v)}
+                  class={`md:hidden inline-flex items-center px-2 py-0.5 rounded border mono text-[10.5px] cursor-pointer ${showUnchanged() ? "bg-[var(--accent-bg)] border-[var(--accent-border)] text-[var(--accent)] font-semibold" : "bg-[var(--background)] text-[var(--muted-foreground)]"}`}
+                >
+                  {showUnchanged() ? "Full context" : "Changes only"}
+                </button>
                 <Show when={props.payload.base_ref}>
-                  <span class="text-[var(--subtle)] text-[11px] ml-auto">
+                  <span class="text-[var(--subtle)] text-[10.5px] sm:text-[11px] sm:ml-auto break-all">
                     {props.payload.base_ref} → {props.payload.head_ref}
                   </span>
                 </Show>
@@ -2237,6 +2599,14 @@ export function DiffIde(props: {
                   )}
                 >
                   {(entry) => <EntityDiffSection entry={entry} />}
+                </For>
+
+                <For
+                  each={changed().services.filter(
+                    (s) => selectedId() === "all" || selectedId() === `service:${s.key}`,
+                  )}
+                >
+                  {(entry) => <ServiceDiffSection entry={entry} />}
                 </For>
 
                 <For

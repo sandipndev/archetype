@@ -120,6 +120,8 @@ pub struct CrateModel {
     pub entities: BTreeMap<String, EntityModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, ValueObjectModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, ServiceModel>,
 }
 
 impl CrateModel {
@@ -130,11 +132,12 @@ impl CrateModel {
             layer,
             entities: BTreeMap::new(),
             values: BTreeMap::new(),
+            services: BTreeMap::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entities.is_empty() && self.values.is_empty()
+        self.entities.is_empty() && self.values.is_empty() && self.services.is_empty()
     }
 }
 
@@ -486,6 +489,149 @@ pub struct SqlObjectModel {
     pub crate_name: String,
     pub file: String,
     pub definition: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceKind {
+    Orchestrator,
+    Aggregate,
+}
+
+impl ServiceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Aggregate => "aggregate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceDepKind {
+    Repo,
+    Service,
+    Ledger,
+    JobSpawner,
+    Other,
+}
+
+impl ServiceDepKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Service => "service",
+            Self::Ledger => "ledger",
+            Self::JobSpawner => "job",
+            Self::Other => "dep",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ServiceDepModel {
+    pub field: String,
+    pub ty: String,
+    pub kind: ServiceDepKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_crate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceCtxKind {
+    Write,
+    Query,
+    Io,
+    Caller,
+    None,
+}
+
+impl ServiceCtxKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Query => "query",
+            Self::Io => "io",
+            Self::Caller => "caller",
+            Self::None => "fn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceStepKind {
+    EntityCreate,
+    EntityCommand,
+    EntityGuard,
+    EntityQuery,
+    RepoOp,
+    ServiceCall,
+    LedgerCall,
+    JobSpawn,
+    SubEffectCall,
+}
+
+impl ServiceStepKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EntityCreate => "create",
+            Self::EntityCommand => "cmd",
+            Self::EntityGuard => "guard",
+            Self::EntityQuery => "query",
+            Self::RepoOp => "repo",
+            Self::ServiceCall => "service",
+            Self::LedgerCall => "ledger",
+            Self::JobSpawn => "spawn",
+            Self::SubEffectCall => "effect",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ServiceCallStep {
+    pub kind: ServiceStepKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_crate: Option<String>,
+    pub target: String,
+    pub method: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceModel {
+    pub name: String,
+    pub vis: Visibility,
+    pub kind: ServiceKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<ServiceDepModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operations: BTreeMap<String, ServiceMethodModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub queries: BTreeMap<String, ServiceMethodModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceMethodModel {
+    pub name: String,
+    pub vis: Visibility,
+    pub ctx_kind: ServiceCtxKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamModel>,
+    pub return_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_bounds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ServiceCallStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub called_by: Vec<EntityCaller>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

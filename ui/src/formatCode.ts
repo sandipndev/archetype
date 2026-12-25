@@ -112,6 +112,36 @@ function isCharLiteral(src: string, idx: number): boolean {
   return src[idx + 2] === "'";
 }
 
+/**
+ * Split a long `Result<Ok, Err>` return type into readable multi-line form
+ * for docs.rs-style function signature headers.
+ */
+export function splitResultReturnType(raw: string): { head: string; args: string[] } | null {
+  const clean = normalizeRustSpacing(raw);
+  if (clean.length <= 42) return null;
+  const open = clean.indexOf("<");
+  if (open === -1 || !clean.endsWith(">")) return null;
+  const head = clean.slice(0, open).trim();
+  const inner = clean.slice(open + 1, -1).trim();
+  const args: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "<" || ch === "(" || ch === "[") depth++;
+    else if (ch === ">" || ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      const part = inner.slice(start, i).trim();
+      if (part) args.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) args.push(tail);
+  if (args.length < 2) return null;
+  return { head, args };
+}
+
 /** Fix token-stream spacing artifacts left by syn/quote. */
 export function normalizeRustSpacing(raw: string): string {
   const segs = splitLiterals(raw.trim());
@@ -119,10 +149,13 @@ export function normalizeRustSpacing(raw: string): string {
     .map((seg) => {
       if (seg.literal) return seg.text;
       let s = seg.text;
-      // Spaces before punctuation
+      // Spaces before punctuation & generic angle brackets
       s = s.replace(/\s+;/g, ";");
       s = s.replace(/\s+!/g, "!");
       s = s.replace(/([A-Za-z0-9_)\]])\s+\[/g, "$1[");
+      s = s.replace(/\b([A-Z][A-Za-z0-9_]*)\s+<\s*/g, "$1<");
+      s = s.replace(/,\s*>/g, ">");
+      s = s.replace(/&\s+\[/g, "&[");
       // Macro / keyword parens
       s = s.replace(/\b(match|if|while|for)\(/g, "$1 (");
       s = s.replace(/,\(/g, ", (");

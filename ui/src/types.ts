@@ -36,6 +36,7 @@ export interface CrateModel {
   layer: Layer;
   entities: Record<string, EntityModel>;
   values?: Record<string, ValueObjectModel>;
+  services?: Record<string, ServiceModel>;
 }
 
 export interface EntityModel {
@@ -244,6 +245,57 @@ export interface ValueMethodModel {
   body?: string | null;
 }
 
+export type ServiceKind = "orchestrator" | "aggregate";
+export type ServiceDepKind = "repo" | "service" | "ledger" | "job_spawner" | "other";
+export type ServiceCtxKind = "write" | "query" | "io" | "caller" | "none";
+export type ServiceStepKind =
+  | "entity_create"
+  | "entity_command"
+  | "entity_guard"
+  | "entity_query"
+  | "repo_op"
+  | "service_call"
+  | "ledger_call"
+  | "job_spawn"
+  | "sub_effect_call";
+
+export interface ServiceDepModel {
+  field: string;
+  ty: string;
+  kind: ServiceDepKind;
+  target_crate?: string | null;
+  target_entity?: string | null;
+}
+
+export interface ServiceCallStep {
+  kind: ServiceStepKind;
+  target_crate?: string | null;
+  target: string;
+  method: string;
+}
+
+export interface ServiceMethodModel {
+  name: string;
+  vis: Visibility;
+  ctx_kind: ServiceCtxKind;
+  params?: ParamModel[];
+  return_type: string;
+  rejection?: string | null;
+  scope_bounds?: string[];
+  grants?: string[];
+  steps?: ServiceCallStep[];
+  called_by?: EntityCaller[];
+}
+
+export interface ServiceModel {
+  name: string;
+  vis: Visibility;
+  kind: ServiceKind;
+  dependencies?: ServiceDepModel[];
+  operations?: Record<string, ServiceMethodModel>;
+  queries?: Record<string, ServiceMethodModel>;
+}
+
 export interface MigrationSchema {
   tables?: Record<string, SqlTableModel>;
   enums?: Record<string, SqlEnumModel>;
@@ -311,6 +363,7 @@ export interface DomainDiff {
   head_ref: string;
   entities: DiffItem[];
   values?: DiffItem[];
+  services?: DiffItem[];
   migrations?: DiffItem[];
   warnings: string[];
 }

@@ -20,6 +20,7 @@ import {
 } from "lucide-solid";
 import {
   ArchetypeRawLine,
+  FnSignature,
   GithubFileLink,
   GithubSourceLink,
   HighlightedSpans,
@@ -30,6 +31,7 @@ import {
 import {
   type AtlasIndex,
   type IndexedEntity,
+  type IndexedService,
   type IndexedValue,
   type Route,
   buildAtlasIndex,
@@ -46,10 +48,13 @@ import {
 import { SourceMapIndex } from "./sourceLinks";
 import {
   type DomainAtlas,
+  type EntityCaller,
   type EntityMethodModel,
   type GuardRule,
   type ParamModel,
   type RepoCustomFnModel,
+  type ServiceCallStep,
+  type ServiceMethodModel,
   type SourceLoc,
   type UiPayload,
   type ValueMethodModel,
@@ -113,6 +118,8 @@ function routeToHash(r: Route): string {
   if (r.view === "crate") return `#/crate/${encodeURIComponent(r.crate)}`;
   if (r.view === "entity")
     return `#/entity/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
+  if (r.view === "service")
+    return `#/service/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
   if (r.view === "value")
     return `#/value/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
   if (r.view === "table") return `#/table/${encodeURIComponent(r.name)}`;
@@ -133,14 +140,24 @@ function parseHash(): Route | null {
   if (parts[0] === "crate" && parts[1]) return { view: "crate", crate: parts[1] };
   if (parts[0] === "entity" && parts[1] && parts[2])
     return { view: "entity", crate: parts[1], name: parts[2] };
+  if (parts[0] === "service" && parts[1] && parts[2])
+    return { view: "service", crate: parts[1], name: parts[2] };
   if (parts[0] === "value" && parts[1] && parts[2])
     return { view: "value", crate: parts[1], name: parts[2] };
   if (parts[0] === "table" && parts[1]) return { view: "table", name: parts[1] };
   if (parts[0] === "caller" && parts[1]) return { view: "caller", crate: parts[1] };
   if (
-    ["landscape", "entities", "values", "events", "commands", "schema", "warnings", "raw"].includes(
-      parts[0],
-    )
+    [
+      "landscape",
+      "entities",
+      "services",
+      "values",
+      "events",
+      "commands",
+      "schema",
+      "warnings",
+      "raw",
+    ].includes(parts[0])
   ) {
     return { view: parts[0] as "landscape" };
   }
@@ -288,6 +305,10 @@ export function AtlasIde(props: {
         document
           .getElementById(`fn-${next.focusFn}`)
           ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      } else if (next.view === "service" && next.focusFn) {
+        document
+          .getElementById(`svc-fn-${next.focusFn}`)
+          ?.scrollIntoView({ behavior: "smooth", block: "center" });
       } else if (next.view === "entity" && next.focusEvent) {
         document
           .getElementById("sec-lifecycle")
@@ -384,18 +405,23 @@ export function AtlasIde(props: {
     });
   });
 
-  // ── Type Linkifier (clickable entities & values inside Rust types) ──────
+  // ── Type Linkifier (clickable entities, services & values inside Rust types) ─
   const resolveTypeTarget = (ident: string, currentCrate?: string) => {
     const i = idx();
     if (currentCrate) {
       const e = i.entityByKey.get(`${currentCrate}::${ident}`);
       if (e) return { kind: "entity" as const, crate: e.crateName, name: e.model.name };
+      const s = i.serviceByKey.get(`${currentCrate}::${ident}`);
+      if (s) return { kind: "service" as const, crate: s.crateName, name: s.model.name };
       const v = i.valueByKey.get(`${currentCrate}::${ident}`);
       if (v) return { kind: "value" as const, crate: v.crateName, name: v.model.name };
     }
     const es = i.entitiesByShort.get(ident);
     if (es && es.length > 0)
       return { kind: "entity" as const, crate: es[0].crateName, name: es[0].model.name };
+    const ss = i.servicesByShort.get(ident);
+    if (ss && ss.length > 0)
+      return { kind: "service" as const, crate: ss[0].crateName, name: ss[0].model.name };
     const vs = i.valuesByShort.get(ident);
     if (vs && vs.length > 0)
       return { kind: "value" as const, crate: vs[0].crateName, name: vs[0].model.name };
@@ -407,7 +433,10 @@ export function AtlasIde(props: {
       const raw = normalizeRustSpacing(p.ty);
       const out: Array<
         | { text: string; target: null }
-        | { text: string; target: { kind: "entity" | "value"; crate: string; name: string } }
+        | {
+            text: string;
+            target: { kind: "entity" | "service" | "value"; crate: string; name: string };
+          }
       > = [];
       const re = /\b([A-Z][A-Za-z0-9_]*)\b/g;
       let last = 0;
@@ -429,7 +458,12 @@ export function AtlasIde(props: {
             <span
               class="ty-link"
               style={{
-                color: part.target.kind === "entity" ? "var(--c-entity)" : "var(--c-value)",
+                color:
+                  part.target.kind === "entity"
+                    ? "var(--c-entity)"
+                    : part.target.kind === "service"
+                      ? "var(--c-service)"
+                      : "var(--c-value)",
                 "font-weight": 500,
               }}
               title={`${part.target.crate}::${part.target.name}`}
@@ -438,7 +472,9 @@ export function AtlasIde(props: {
                 navigate(
                   part.target!.kind === "entity"
                     ? { view: "entity", crate: part.target!.crate, name: part.target!.name }
-                    : { view: "value", crate: part.target!.crate, name: part.target!.name },
+                    : part.target!.kind === "service"
+                      ? { view: "service", crate: part.target!.crate, name: part.target!.name }
+                      : { view: "value", crate: part.target!.crate, name: part.target!.name },
                 );
               }}
             >
@@ -508,6 +544,9 @@ export function AtlasIde(props: {
   const navTabs = createMemo(() => [
     { id: "landscape" as const, label: "Landscape", cnt: idx().summary.crates },
     { id: "entities" as const, label: "Entities", cnt: idx().summary.entities },
+    ...(idx().summary.services > 0
+      ? [{ id: "services" as const, label: "Services", cnt: idx().summary.services }]
+      : []),
     { id: "values" as const, label: "Values", cnt: idx().summary.values },
     { id: "events" as const, label: "Events", cnt: idx().summary.events },
     { id: "commands" as const, label: "Commands", cnt: idx().summary.commands },
@@ -537,37 +576,71 @@ export function AtlasIde(props: {
     );
   }
 
+  function resolveServiceCallerTarget(u: EntityCaller): { crate: string; name: string; focusFn?: string } | null {
+    const sep = u.caller_name.indexOf("::");
+    const svcName = sep >= 0 ? u.caller_name.slice(0, sep) : u.caller_name;
+    const fnName = sep >= 0 ? u.caller_name.slice(sep + 2) : undefined;
+    if (idx().serviceByKey.has(`${u.caller_crate}::${svcName}`)) {
+      return { crate: u.caller_crate, name: svcName, focusFn: fnName };
+    }
+    return null;
+  }
+
   function InlineCallersStrip(p: {
     entity: IndexedEntity;
     callers: Array<{ u: IndexedEntity["model"]["used_by"][number]; idx: number }>;
   }) {
     return (
       <Show when={p.callers.length > 0}>
-        <div class="px-3 py-1.5 border-t bg-[var(--surface)]/40 flex flex-wrap items-center gap-1.5 mono text-[11px]">
+        <div class="px-2.5 sm:px-3 py-1.5 border-t bg-[var(--surface)]/40 flex flex-wrap items-center gap-1.5 mono text-[11px]">
           <span class="text-[var(--subtle)] text-[10.5px] shrink-0">called by</span>
           <For each={p.callers}>
-            {({ u, idx: uIdx }) => (
-              <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border bg-[var(--background)]">
-                <button
-                  type="button"
-                  class="text-[var(--subtle)] hover:text-[var(--accent)] cursor-pointer"
-                  onClick={() =>
-                    idx().crateByName.has(u.caller_crate)
-                      ? navigate({ view: "crate", crate: u.caller_crate })
-                      : navigate({ view: "caller", crate: u.caller_crate })
-                  }
-                >
-                  {u.caller_crate}
-                </button>
-                <span class="text-[var(--subtle)]">::</span>
-                <span class="font-medium text-[var(--foreground)]">{u.caller_name}</span>
-                <SourceLinks
-                  payload={props.payload}
-                  loc={sm().usedBy(p.entity.crateName, p.entity.model.name, uIdx)}
-                  compact
-                />
-              </span>
-            )}
+            {({ u, idx: uIdx }) => {
+              const svcTarget = () => resolveServiceCallerTarget(u);
+              return (
+                <span class="caller-chip">
+                  <button
+                    type="button"
+                    class="text-[var(--subtle)] hover:text-[var(--accent)] cursor-pointer text-left"
+                    onClick={() =>
+                      idx().crateByName.has(u.caller_crate)
+                        ? navigate({ view: "crate", crate: u.caller_crate })
+                        : navigate({ view: "caller", crate: u.caller_crate })
+                    }
+                  >
+                    {u.caller_crate}
+                  </button>
+                  <span class="text-[var(--subtle)]">::</span>
+                  <Show
+                    when={svcTarget()}
+                    fallback={<span class="font-medium text-[var(--foreground)]">{u.caller_name}</span>}
+                  >
+                    {(tgt) => (
+                      <button
+                        type="button"
+                        class="font-medium hover:underline cursor-pointer text-left"
+                        style={{ color: "var(--c-service)" }}
+                        onClick={() =>
+                          navigate({
+                            view: "service",
+                            crate: tgt().crate,
+                            name: tgt().name,
+                            focusFn: tgt().focusFn,
+                          })
+                        }
+                      >
+                        {u.caller_name}
+                      </button>
+                    )}
+                  </Show>
+                  <SourceLinks
+                    payload={props.payload}
+                    loc={sm().usedBy(p.entity.crateName, p.entity.model.name, uIdx)}
+                    compact
+                  />
+                </span>
+              );
+            }}
           </For>
         </div>
       </Show>
@@ -608,16 +681,16 @@ export function AtlasIde(props: {
         class="rounded-md border bg-[var(--background)] overflow-hidden scroll-mt-4"
       >
         {/* Signature Row */}
-        <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--code-bg)] border-b mono text-[12px]">
-          <div class="min-w-0 flex-1 break-words">
-            <span style={{ color: "var(--c-kw)", "font-weight": 500 }}>{visStr(p.m.vis)} fn</span>{" "}
-            <span class="font-bold" style={{ color: p.accentColor }}>
-              {p.m.name}
-            </span>
-            (<ParamsList params={p.m.params} crateName={p.entity.crateName} />) -&gt;{" "}
-            <TypeRef ty={p.m.return_type} crateName={p.entity.crateName} />
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
+        <div class="fn-card-head">
+          <FnSignature
+            vis={visStr(p.m.vis)}
+            name={p.m.name}
+            nameColor={p.accentColor}
+            params={p.m.params}
+            returnType={p.m.return_type}
+            renderType={(ty) => <TypeRef ty={ty} crateName={p.entity.crateName} />}
+          />
+          <div class="fn-card-actions">
             <SourceLinks payload={props.payload} loc={fnLoc()} />
             <button
               type="button"
@@ -1555,6 +1628,9 @@ export function AtlasIde(props: {
     const ents = createMemo(() =>
       idx().entities.filter((e) => e.crateName === p.crateName),
     );
+    const svcs = createMemo(() =>
+      idx().services.filter((s) => s.crateName === p.crateName),
+    );
     const vals = createMemo(() =>
       idx().values.filter((v) => v.crateName === p.crateName),
     );
@@ -1597,6 +1673,9 @@ export function AtlasIde(props: {
                 <span class="d-badge">{c().layer}</span>
                 <span class="d-badge">{c().path}</span>
                 <span class="d-badge entity">{ents().length} entities</span>
+                <Show when={svcs().length > 0}>
+                  <span class="d-badge service">{svcs().length} services</span>
+                </Show>
                 <span class="d-badge value">{vals().length} values</span>
                 <Show when={crateTables().length > 0}>
                   <span class="d-badge sql">{crateTables().length} tables</span>
@@ -1662,6 +1741,62 @@ export function AtlasIde(props: {
                               <SourceLinks
                                 payload={props.payload}
                                 loc={sm().entity(e.crateName, e.model.name)}
+                              />
+                            </td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </Show>
+
+            <Show when={svcs().length > 0}>
+              <section class="mb-6">
+                <div class="flex items-center gap-2 pb-1.5 mb-2.5 border-b font-bold text-[13.5px]">
+                  <span>Services</span>
+                  <span class="mono text-[11px] font-medium text-[var(--subtle)]">
+                    {svcs().length}
+                  </span>
+                </div>
+                <div class="d-table-wrap">
+                  <table class="d-table">
+                    <thead>
+                      <tr>
+                        <th>Service</th>
+                        <th>Kind</th>
+                        <th>Deps</th>
+                        <th>Ops</th>
+                        <th>Queries</th>
+                        <th>Source</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={svcs()}>
+                        {(s) => (
+                          <tr
+                            class="cursor-pointer"
+                            onClick={() =>
+                              navigate({ view: "service", crate: s.crateName, name: s.model.name })
+                            }
+                          >
+                            <td class="mono whitespace-nowrap">
+                              <span style={{ color: "var(--c-kw)" }}>{visStr(s.model.vis)}</span>{" "}
+                              <span class="font-bold" style={{ color: "var(--c-service)" }}>
+                                {s.model.name}
+                              </span>
+                            </td>
+                            <td>
+                              <span class="d-badge">{s.model.kind}</span>
+                            </td>
+                            <td class="mono text-right">{s.model.dependencies?.length ?? 0}</td>
+                            <td class="mono text-right">{s.operations.length}</td>
+                            <td class="mono text-right">{s.queries.length}</td>
+                            <td>
+                              <SourceLinks
+                                payload={props.payload}
+                                loc={sm().service(s.crateName, s.model.name)}
                               />
                             </td>
                           </tr>
@@ -2389,16 +2524,15 @@ export function AtlasIde(props: {
                             id={`fn-${q.name}`}
                             class="rounded-md border bg-[var(--background)] overflow-hidden scroll-mt-4"
                           >
-                            <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--code-bg)] border-b mono text-[12px]">
-                              <div class="min-w-0 flex-1 break-words">
-                                <span style={{ color: "var(--c-kw)", "font-weight": 500 }}>
-                                  {visStr(q.vis)} fn
-                                </span>{" "}
-                                <span class="font-bold">{q.name}</span>(
-                                <ParamsList params={q.params} crateName={entity().crateName} />)
-                                -&gt; <TypeRef ty={q.return_type} crateName={entity().crateName} />
-                              </div>
-                              <div class="flex items-center gap-1.5 shrink-0">
+                            <div class="fn-card-head">
+                              <FnSignature
+                                vis={visStr(q.vis)}
+                                name={q.name}
+                                params={q.params}
+                                returnType={q.return_type}
+                                renderType={(ty) => <TypeRef ty={ty} crateName={entity().crateName} />}
+                              />
+                              <div class="fn-card-actions">
                                 <SourceLinks
                                   payload={props.payload}
                                   loc={sm().method(
@@ -2630,22 +2764,23 @@ export function AtlasIde(props: {
                         <For each={customFns()}>
                           {(f: RepoCustomFnModel) => (
                             <div class="rounded-md border bg-[var(--background)] overflow-hidden">
-                              <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--code-bg)] border-b mono text-[12px]">
-                                <div class="min-w-0 flex-1 break-words">
-                                  <span style={{ color: "var(--c-kw)", "font-weight": 500 }}>
-                                    {visStr(f.vis)} fn
-                                  </span>{" "}
-                                  <span class="font-bold" style={{ color: "var(--c-sql)" }}>
-                                    {f.name}
-                                  </span>
-                                  (<ParamsList params={f.params} crateName={entity().crateName} />)
-                                  -&gt;{" "}
-                                  <TypeRef ty={f.return_type} crateName={entity().crateName} />
-                                </div>
-                                <SourceLinks
-                                  payload={props.payload}
-                                  loc={sm().repoFn(entity().crateName, e().name, f.name)}
+                              <div class="fn-card-head">
+                                <FnSignature
+                                  vis={visStr(f.vis)}
+                                  name={f.name}
+                                  nameColor="var(--c-sql)"
+                                  params={f.params}
+                                  returnType={f.return_type}
+                                  renderType={(ty) => (
+                                    <TypeRef ty={ty} crateName={entity().crateName} />
+                                  )}
                                 />
+                                <div class="fn-card-actions">
+                                  <SourceLinks
+                                    payload={props.payload}
+                                    loc={sm().repoFn(entity().crateName, e().name, f.name)}
+                                  />
+                                </div>
                               </div>
                               <div class="px-3 py-2 flex flex-col gap-2">
                                 <Show when={f.sql_queries && f.sql_queries.length > 0}>
@@ -2876,18 +3011,16 @@ export function AtlasIde(props: {
                     <For each={allMethods()}>
                       {({ nodeKind, role, color, m }) => (
                         <div class="rounded-md border bg-[var(--background)] overflow-hidden">
-                          <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--code-bg)] border-b mono text-[12px]">
-                            <div class="min-w-0 flex-1 break-words">
-                              <span style={{ color: "var(--c-kw)", "font-weight": 500 }}>
-                                {visStr(m.vis)} fn
-                              </span>{" "}
-                              <span class="font-bold" style={{ color }}>
-                                {m.name}
-                              </span>
-                              (<ParamsList params={m.params} crateName={val().crateName} />) -&gt;{" "}
-                              <TypeRef ty={m.return_type} crateName={val().crateName} />
-                            </div>
-                            <div class="flex items-center gap-1.5 shrink-0">
+                          <div class="fn-card-head">
+                            <FnSignature
+                              vis={visStr(m.vis)}
+                              name={m.name}
+                              nameColor={color}
+                              params={m.params}
+                              returnType={m.return_type}
+                              renderType={(ty) => <TypeRef ty={ty} crateName={val().crateName} />}
+                            />
+                            <div class="fn-card-actions">
                               <span class="d-badge">{role}</span>
                               <SourceLinks
                                 payload={props.payload}
@@ -3013,6 +3146,539 @@ export function AtlasIde(props: {
           );
         }}
       </Show>
+    );
+  }
+
+  function ServiceStepRow(p: { step: ServiceCallStep; currentCrate: string; index: number }) {
+    const targetCrate = () => p.step.target_crate ?? p.currentCrate;
+    const stepTarget = createMemo(() => {
+      const c = targetCrate();
+      if (
+        p.step.kind === "entity_create" ||
+        p.step.kind === "entity_command" ||
+        p.step.kind === "entity_guard" ||
+        p.step.kind === "entity_query"
+      ) {
+        if (idx().entityByKey.has(`${c}::${p.step.target}`)) {
+          return {
+            kind: "entity" as const,
+            crate: c,
+            name: p.step.target,
+            focusFn: p.step.kind === "entity_create" ? undefined : p.step.method,
+          };
+        }
+      }
+      if (p.step.kind === "service_call" && idx().serviceByKey.has(`${c}::${p.step.target}`)) {
+        return {
+          kind: "service" as const,
+          crate: c,
+          name: p.step.target,
+          focusFn: p.step.method,
+        };
+      }
+      return null;
+    });
+
+    const kindLabel = () => {
+      switch (p.step.kind) {
+        case "entity_create":
+          return "create";
+        case "entity_command":
+          return "cmd";
+        case "entity_guard":
+          return "guard";
+        case "entity_query":
+          return "query";
+        case "repo_op":
+          return "repo";
+        case "service_call":
+          return "service";
+        case "ledger_call":
+          return "ledger";
+        case "job_spawn":
+          return "spawn";
+        case "sub_effect_call":
+          return "effect";
+      }
+    };
+
+    return (
+      <div class="flex items-baseline gap-1.5 sm:gap-2 mono text-[11px] sm:text-[11.5px] leading-snug py-0.5 min-w-0">
+        <span class="text-[var(--subtle)] text-[10px] w-4 text-right shrink-0 select-none">
+          {p.index + 1}.
+        </span>
+        <span class="rule-tag shrink-0">{kindLabel()}</span>
+        <div class="sig-wrap flex-1">
+          <Show when={p.step.target_crate}>
+            <span class="text-[var(--subtle)]">{p.step.target_crate}::</span>
+          </Show>
+          <Show
+            when={stepTarget()}
+            fallback={
+              <span>
+                <span class="font-medium text-[var(--foreground)]">{p.step.target}</span>
+                <span class="text-[var(--subtle)]">::</span>
+                <span>{p.step.method}</span>
+              </span>
+            }
+          >
+            {(tgt) => (
+              <button
+                type="button"
+                class="text-left hover:underline cursor-pointer"
+                onClick={() =>
+                  tgt().kind === "entity"
+                    ? navigate({
+                        view: "entity",
+                        crate: tgt().crate,
+                        name: tgt().name,
+                        focusFn: tgt().focusFn,
+                      })
+                    : navigate({
+                        view: "service",
+                        crate: tgt().crate,
+                        name: tgt().name,
+                        focusFn: tgt().focusFn,
+                      })
+                }
+              >
+                <span
+                  class="font-semibold"
+                  style={{
+                    color: tgt().kind === "entity" ? "var(--c-entity)" : "var(--c-service)",
+                  }}
+                >
+                  {p.step.target}
+                </span>
+                <span class="text-[var(--subtle)]">::</span>
+                <span class="font-medium text-[var(--foreground)]">{p.step.method}</span>
+              </button>
+            )}
+          </Show>
+        </div>
+      </div>
+    );
+  }
+
+  function ServiceMethodCard(p: {
+    svc: IndexedService;
+    m: ServiceMethodModel;
+    nodeKind: "svc_op" | "svc_query";
+  }) {
+    const [metaOpen, setMetaOpen] = createSignal(false);
+    const [srcOpen, setSrcOpen] = createSignal(false);
+    const smKey = () => `${p.nodeKind}:${p.svc.crateName}::${p.svc.model.name}::${p.m.name}`;
+    const fnLoc = () => sm().get(smKey());
+    const fnSource = () => props.payload.sources?.[smKey()] ?? null;
+    const steps = () => p.m.steps ?? [];
+    const scopes = () => p.m.scope_bounds ?? [];
+    const grants = () => p.m.grants ?? [];
+    const callers = () => p.m.called_by ?? [];
+    const hasMeta = () => Boolean(p.m.rejection) || scopes().length > 0 || grants().length > 0;
+    const metaSummary = createMemo(() => {
+      const parts: string[] = [];
+      if (scopes().length > 0) parts.push(`${scopes().length} scope`);
+      if (grants().length > 0) parts.push(`${grants().length} grant`);
+      if (p.m.rejection) parts.push(`reject ${p.m.rejection}`);
+      return parts.join(" · ");
+    });
+
+    return (
+      <div
+        id={`svc-fn-${p.m.name}`}
+        class="rounded-md border bg-[var(--background)] overflow-hidden scroll-mt-4"
+      >
+        <div class="fn-card-head">
+          <FnSignature
+            vis={visStr(p.m.vis)}
+            name={p.m.name}
+            nameColor="var(--c-service)"
+            params={p.m.params ?? []}
+            returnType={p.m.return_type}
+            renderType={(ty) => <TypeRef ty={ty} crateName={p.svc.crateName} />}
+          />
+          <div class="fn-card-actions">
+            <span class="d-badge">{p.m.ctx_kind}</span>
+            <SourceLinks payload={props.payload} loc={fnLoc()} />
+          </div>
+        </div>
+
+        <div class="px-2.5 sm:px-3 py-2 flex flex-col gap-1.5">
+          <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div class="flex flex-col gap-0.5 min-w-0 flex-1">
+              <For
+                each={steps()}
+                fallback={
+                  <span class="mono text-[11px] text-[var(--subtle)]">no resolved domain steps</span>
+                }
+              >
+                {(st, i) => (
+                  <ServiceStepRow step={st} currentCrate={p.svc.crateName} index={i()} />
+                )}
+              </For>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <Show when={hasMeta()}>
+                <button
+                  type="button"
+                  class={`disclosure-btn ${metaOpen() ? "open" : ""}`}
+                  onClick={() => setMetaOpen((v) => !v)}
+                >
+                  <span>{metaOpen() ? "▾" : "▸"}</span>
+                  <span>{metaSummary()}</span>
+                </button>
+              </Show>
+              <Show when={fnSource()}>
+                <button
+                  type="button"
+                  class={`disclosure-btn ${srcOpen() ? "open" : ""}`}
+                  onClick={() => setSrcOpen((v) => !v)}
+                >
+                  <span>{srcOpen() ? "▾" : "▸"}</span>
+                  <span>Source</span>
+                </button>
+              </Show>
+            </div>
+          </div>
+        </div>
+
+        <Show when={callers().length > 0}>
+          <div class="px-2.5 sm:px-3 py-1.5 border-t bg-[var(--surface)]/40 flex flex-wrap items-center gap-1.5 mono text-[11px]">
+            <span class="text-[var(--subtle)] text-[10.5px] shrink-0">called by</span>
+            <For each={callers()}>
+              {(u) => {
+                const svcTgt = () => resolveServiceCallerTarget(u);
+                return (
+                  <span class="caller-chip">
+                    <span class="text-[var(--subtle)] text-[10px]">{u.caller_kind}</span>
+                    <button
+                      type="button"
+                      class="text-[var(--subtle)] hover:text-[var(--accent)] cursor-pointer text-left"
+                      onClick={() =>
+                        idx().crateByName.has(u.caller_crate)
+                          ? navigate({ view: "crate", crate: u.caller_crate })
+                          : navigate({ view: "caller", crate: u.caller_crate })
+                      }
+                    >
+                      {u.caller_crate}
+                    </button>
+                    <span class="text-[var(--subtle)]">::</span>
+                    <Show
+                      when={svcTgt()}
+                      fallback={<span class="font-medium text-[var(--foreground)]">{u.caller_name}</span>}
+                    >
+                      {(tgt) => (
+                        <button
+                          type="button"
+                          class="font-medium hover:underline cursor-pointer text-left"
+                          style={{ color: "var(--c-service)" }}
+                          onClick={() =>
+                            navigate({
+                              view: "service",
+                              crate: tgt().crate,
+                              name: tgt().name,
+                              focusFn: tgt().focusFn,
+                            })
+                          }
+                        >
+                          {u.caller_name}
+                        </button>
+                      )}
+                    </Show>
+                  </span>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={metaOpen() && hasMeta()}>
+          <div class="px-3 py-2 border-t bg-[var(--surface)]/50 flex flex-col gap-1.5">
+            <Show when={p.m.rejection}>
+              <div class="rule-row">
+                <span class="rule-tag">reject</span>
+                <div class="min-w-0 break-words">
+                  <TypeRef ty={p.m.rejection!} crateName={p.svc.crateName} />
+                </div>
+              </div>
+            </Show>
+            <Show when={scopes().length > 0}>
+              <div class="rule-row">
+                <span class="rule-tag">scope</span>
+                <div class="min-w-0 break-words flex flex-wrap gap-1.5">
+                  <For each={scopes()}>
+                    {(sc) => <span class="d-badge">{sc}</span>}
+                  </For>
+                </div>
+              </div>
+            </Show>
+            <Show when={grants().length > 0}>
+              <div class="rule-row">
+                <span class="rule-tag">grant</span>
+                <div class="min-w-0 break-words flex flex-wrap gap-1.5">
+                  <For each={grants()}>
+                    {(gr) => <span class="d-badge">{gr}</span>}
+                  </For>
+                </div>
+              </div>
+            </Show>
+          </div>
+        </Show>
+
+        <Show when={srcOpen() && fnSource()}>
+          <div class="px-3 py-2.5 border-t bg-[var(--background)]">
+            <SourceCodeViewer code={fnSource()!} startLine={fnLoc()?.start_line ?? 1} />
+          </div>
+        </Show>
+      </div>
+    );
+  }
+
+  function ServiceView(p: { crateName: string; serviceName: string }) {
+    const svc = createMemo(() => idx().serviceByKey.get(`${p.crateName}::${p.serviceName}`));
+
+    return (
+      <Show when={svc()} fallback={<div class="mono">Service not found</div>}>
+        {(isvc) => {
+          const s = () => isvc().model;
+          const deps = () => s().dependencies ?? [];
+          return (
+            <div>
+              <div class="pb-3.5 mb-5 border-b">
+                <div class="flex items-start justify-between gap-2 flex-wrap">
+                  <div class="flex items-baseline flex-wrap gap-2 mono">
+                    <span class="text-[15px] font-semibold" style={{ color: "var(--c-kw)" }}>
+                      {visStr(s().vis)} service
+                    </span>
+                    <span
+                      class="text-[21px] font-bold tracking-tight"
+                      style={{ color: "var(--c-service)" }}
+                    >
+                      {s().name}
+                    </span>
+                  </div>
+                  <SourceLinks
+                    payload={props.payload}
+                    loc={sm().service(isvc().crateName, s().name)}
+                  />
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 mt-2">
+                  <button
+                    type="button"
+                    class="d-badge cursor-pointer hover:border-[var(--accent)]"
+                    onClick={() => navigate({ view: "crate", crate: isvc().crateName })}
+                  >
+                    {isvc().crateName}
+                  </button>
+                  <span class="d-badge service">{s().kind}</span>
+                  <span class="d-badge">{isvc().operations.length} ops</span>
+                  <span class="d-badge">{isvc().queries.length} queries</span>
+                  <span class="d-badge">{deps().length} deps</span>
+                </div>
+              </div>
+
+              <Show when={deps().length > 0}>
+                <section id="sec-sdeps" class="mb-6 scroll-mt-4">
+                  <div class="flex items-center gap-2 pb-1.5 mb-2.5 border-b font-bold text-[13.5px]">
+                    <span>Dependencies</span>
+                    <span class="mono text-[11px] font-medium text-[var(--subtle)]">
+                      {deps().length}
+                    </span>
+                  </div>
+                  <div class="d-table-wrap">
+                    <table class="d-table">
+                      <thead>
+                        <tr>
+                          <th>Field</th>
+                          <th>Kind</th>
+                          <th>Type</th>
+                          <th>Target</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={deps()}>
+                          {(d) => (
+                            <tr>
+                              <td class="mono font-medium">{d.field}</td>
+                              <td>
+                                <span class="d-badge">{d.kind}</span>
+                              </td>
+                              <td class="mono">
+                                <TypeRef ty={d.ty} crateName={d.target_crate ?? isvc().crateName} />
+                              </td>
+                              <td class="mono text-[11.5px]">
+                                <Show
+                                  when={d.target_entity}
+                                  fallback={
+                                    <Show when={d.target_crate} fallback={<span class="text-[var(--subtle)]">—</span>}>
+                                      <button
+                                        type="button"
+                                        class="text-[var(--muted-foreground)] hover:text-[var(--accent)] cursor-pointer"
+                                        onClick={() => navigate({ view: "crate", crate: d.target_crate! })}
+                                      >
+                                        {d.target_crate}
+                                      </button>
+                                    </Show>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    class="font-semibold hover:underline cursor-pointer"
+                                    style={{ color: "var(--c-entity)" }}
+                                    onClick={() =>
+                                      navigate({
+                                        view: "entity",
+                                        crate: d.target_crate ?? isvc().crateName,
+                                        name: d.target_entity!,
+                                      })
+                                    }
+                                  >
+                                    {d.target_entity}
+                                  </button>
+                                </Show>
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              </Show>
+
+              <Show when={isvc().operations.length > 0}>
+                <section id="sec-sops" class="mb-6 scroll-mt-4">
+                  <div class="flex items-center gap-2 pb-1.5 mb-2.5 border-b font-bold text-[13.5px]">
+                    <span>Operations</span>
+                    <span class="mono text-[11px] font-medium text-[var(--subtle)]">
+                      {isvc().operations.length}
+                    </span>
+                  </div>
+                  <div class="flex flex-col gap-3">
+                    <For each={isvc().operations}>
+                      {(m) => <ServiceMethodCard svc={isvc()} m={m} nodeKind="svc_op" />}
+                    </For>
+                  </div>
+                </section>
+              </Show>
+
+              <Show when={isvc().queries.length > 0}>
+                <section id="sec-squeries" class="mb-6 scroll-mt-4">
+                  <div class="flex items-center gap-2 pb-1.5 mb-2.5 border-b font-bold text-[13.5px]">
+                    <span>Queries</span>
+                    <span class="mono text-[11px] font-medium text-[var(--subtle)]">
+                      {isvc().queries.length}
+                    </span>
+                  </div>
+                  <div class="flex flex-col gap-3">
+                    <For each={isvc().queries}>
+                      {(m) => <ServiceMethodCard svc={isvc()} m={m} nodeKind="svc_query" />}
+                    </For>
+                  </div>
+                </section>
+              </Show>
+            </div>
+          );
+        }}
+      </Show>
+    );
+  }
+
+  function ServicesCatalogue() {
+    const rows = createMemo(() => {
+      const q = catQ().trim().toLowerCase();
+      const cr = catCrate();
+      const ex = catExtra();
+      const sort = catSort();
+      const dir = catDir();
+      const list = idx().services.filter((s) => {
+        if (cr !== "all" && s.crateName !== cr) return false;
+        if (ex !== "all" && s.model.kind !== ex) return false;
+        if (q && !`${s.model.name} ${s.crateName}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return [...list].sort((a, b) => {
+        let c = 0;
+        if (sort === "name") c = a.model.name.localeCompare(b.model.name);
+        else if (sort === "crate") c = a.crateName.localeCompare(b.crateName);
+        else if (sort === "ops") c = a.operations.length - b.operations.length;
+        else if (sort === "queries") c = a.queries.length - b.queries.length;
+        else if (sort === "deps")
+          c = (a.model.dependencies?.length ?? 0) - (b.model.dependencies?.length ?? 0);
+        return c * dir;
+      });
+    });
+
+    return (
+      <div>
+        <div class="pb-3 mb-4 border-b">
+          <h1 class="mono text-[18px] font-bold">Services</h1>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 mb-3">
+          <input
+            type="text"
+            value={catQ()}
+            onInput={(e) => setCatQ(e.currentTarget.value)}
+            placeholder="Filter services..."
+            class="px-2.5 py-1.5 rounded border bg-[var(--background)] mono text-[12px] min-w-[200px] flex-1 max-w-[300px]"
+          />
+          <CrateFilterSelect />
+          <select
+            value={catExtra()}
+            onChange={(e) => setCatExtra(e.currentTarget.value)}
+            class="px-2 py-1.5 rounded border bg-[var(--background)] mono text-[12px]"
+          >
+            <option value="all">all kinds</option>
+            <option value="orchestrator">orchestrator</option>
+            <option value="aggregate">aggregate</option>
+          </select>
+          <span class="mono text-[11px] text-[var(--subtle)] ml-auto">{rows().length}</span>
+        </div>
+        <div class="d-table-wrap">
+          <table class="d-table">
+            <thead>
+              <tr>
+                <th class="cursor-pointer" onClick={() => toggleSort("name")}>Service</th>
+                <th class="cursor-pointer" onClick={() => toggleSort("crate")}>Crate</th>
+                <th>Kind</th>
+                <th class="cursor-pointer" onClick={() => toggleSort("deps")}>Deps</th>
+                <th class="cursor-pointer" onClick={() => toggleSort("ops")}>Ops</th>
+                <th class="cursor-pointer" onClick={() => toggleSort("queries")}>Queries</th>
+                <th>Source</th>
+              </tr>
+            </thead>
+            <tbody>
+              <For each={rows()}>
+                {(s) => (
+                  <tr
+                    class="cursor-pointer"
+                    onClick={() =>
+                      navigate({ view: "service", crate: s.crateName, name: s.model.name })
+                    }
+                  >
+                    <td class="mono font-bold" style={{ color: "var(--c-service)" }}>
+                      {s.model.name}
+                    </td>
+                    <td class="mono">{s.crateName}</td>
+                    <td>
+                      <span class="d-badge">{s.model.kind}</span>
+                    </td>
+                    <td class="mono text-right">{s.model.dependencies?.length ?? 0}</td>
+                    <td class="mono text-right">{s.operations.length}</td>
+                    <td class="mono text-right">{s.queries.length}</td>
+                    <td>
+                      <SourceLinks
+                        payload={props.payload}
+                        loc={sm().service(s.crateName, s.model.name)}
+                      />
+                    </td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </div>
+      </div>
     );
   }
 
@@ -4041,6 +4707,11 @@ export function AtlasIde(props: {
     return r.view === "value" ? idx().valueByKey.get(`${r.crate}::${r.name}`) : undefined;
   });
 
+  const activeServiceForToc = createMemo(() => {
+    const r = route();
+    return r.view === "service" ? idx().serviceByKey.get(`${r.crate}::${r.name}`) : undefined;
+  });
+
   // ── Render Shell ────────────────────────────────────────────────────────
   return (
     <div class="ide-shell">
@@ -4079,7 +4750,7 @@ export function AtlasIde(props: {
                 </>
               );
             }
-            if (r.view === "entity" || r.view === "value") {
+            if (r.view === "entity" || r.view === "value" || r.view === "service") {
               return (
                 <>
                   <span class="text-[var(--subtle)]">/</span>
@@ -4319,6 +4990,53 @@ export function AtlasIde(props: {
               )}
             </Show>
 
+            {/* Service TOC */}
+            <Show when={activeServiceForToc()}>
+              {(svc) => (
+                <div class="pb-2 mb-2 border-b">
+                  <div class="px-2 py-1 text-[10.5px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                    {svc().model.name}
+                  </div>
+                  <Show when={(svc().model.dependencies?.length ?? 0) > 0}>
+                    <button
+                      type="button"
+                      onClick={() => scrollToSection("sec-sdeps")}
+                      class="flex items-center justify-between w-full px-2 py-1 rounded text-[12px] text-[var(--muted-foreground)] hover:bg-[var(--hover-bg)] cursor-pointer"
+                    >
+                      <span>Dependencies</span>
+                      <span class="mono text-[10.5px] text-[var(--subtle)]">
+                        {svc().model.dependencies?.length ?? 0}
+                      </span>
+                    </button>
+                  </Show>
+                  <Show when={svc().operations.length > 0}>
+                    <button
+                      type="button"
+                      onClick={() => scrollToSection("sec-sops")}
+                      class="flex items-center justify-between w-full px-2 py-1 rounded text-[12px] text-[var(--muted-foreground)] hover:bg-[var(--hover-bg)] cursor-pointer"
+                    >
+                      <span>Operations</span>
+                      <span class="mono text-[10.5px] text-[var(--subtle)]">
+                        {svc().operations.length}
+                      </span>
+                    </button>
+                  </Show>
+                  <Show when={svc().queries.length > 0}>
+                    <button
+                      type="button"
+                      onClick={() => scrollToSection("sec-squeries")}
+                      class="flex items-center justify-between w-full px-2 py-1 rounded text-[12px] text-[var(--muted-foreground)] hover:bg-[var(--hover-bg)] cursor-pointer"
+                    >
+                      <span>Queries</span>
+                      <span class="mono text-[10.5px] text-[var(--subtle)]">
+                        {svc().queries.length}
+                      </span>
+                    </button>
+                  </Show>
+                </div>
+              )}
+            </Show>
+
             {/* Crate Tree */}
             <div class="px-2 py-1 text-[10.5px] font-bold uppercase tracking-wider text-[var(--subtle)]">
               Crates ({idx().crates.length})
@@ -4327,20 +5045,33 @@ export function AtlasIde(props: {
               {(c) => {
                 const q = () => sidebarFilter().trim().toLowerCase();
                 const ents = () => Object.values(c.entities);
+                const svcs = () =>
+                  Object.values(c.services ?? {}).sort((a, b) => {
+                    if (a.kind !== b.kind) return a.kind === "orchestrator" ? -1 : 1;
+                    return a.name.localeCompare(b.name);
+                  });
                 const vals = () => Object.values(c.values ?? {});
                 const crateMatch = () => !q() || c.name.toLowerCase().includes(q());
                 const matchingEnts = () =>
                   q() ? ents().filter((e) => e.name.toLowerCase().includes(q())) : ents();
+                const matchingSvcs = () =>
+                  q() ? svcs().filter((s) => s.name.toLowerCase().includes(q())) : svcs();
                 const matchingVals = () =>
                   q() ? vals().filter((v) => v.name.toLowerCase().includes(q())) : [];
                 const visible = () =>
                   !q() ||
                   crateMatch() ||
                   matchingEnts().length > 0 ||
+                  matchingSvcs().length > 0 ||
                   matchingVals().length > 0;
                 const expanded = () =>
                   expandedCrates().has(c.name) ||
-                  Boolean(q() && (matchingEnts().length > 0 || matchingVals().length > 0));
+                  Boolean(
+                    q() &&
+                      (matchingEnts().length > 0 ||
+                        matchingSvcs().length > 0 ||
+                        matchingVals().length > 0),
+                  );
                 const activeCrate = () => route().view === "crate" && (route() as { crate: string }).crate === c.name;
 
                 return (
@@ -4367,7 +5098,7 @@ export function AtlasIde(props: {
                         </span>
                         <span class="flex-1 truncate">{c.name}</span>
                         <span class="text-[10px] text-[var(--subtle)] shrink-0">
-                          {ents().length}E·{vals().length}V
+                          {ents().length}E{svcs().length > 0 ? `·${svcs().length}S` : ""}·{vals().length}V
                         </span>
                       </div>
                       <Show when={expanded()}>
@@ -4399,6 +5130,40 @@ export function AtlasIde(props: {
                                     style={{ background: "var(--c-entity)" }}
                                   />
                                   <span class="truncate">{e.name}</span>
+                                </button>
+                              );
+                            }}
+                          </For>
+                          <For each={q() && !crateMatch() ? matchingSvcs() : svcs()}>
+                            {(s) => {
+                              const isAct = () => {
+                                const r = route();
+                                return (
+                                  r.view === "service" &&
+                                  r.crate === c.name &&
+                                  r.name === s.name
+                                );
+                              };
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    navigate({ view: "service", crate: c.name, name: s.name })
+                                  }
+                                  class={`flex items-center gap-1.5 px-1.5 py-0.5 rounded text-left mono text-[11.5px] cursor-pointer ${
+                                    isAct()
+                                      ? "bg-[var(--accent-bg)] text-[var(--accent)] font-semibold"
+                                      : "text-[var(--muted-foreground)] hover:bg-[var(--hover-bg)] hover:text-[var(--foreground)]"
+                                  }`}
+                                >
+                                  <span
+                                    class="w-1.5 h-1.5 rounded-xs shrink-0"
+                                    style={{ background: "var(--c-service)" }}
+                                  />
+                                  <span class="truncate flex-1">{s.name}</span>
+                                  <Show when={s.kind === "aggregate"}>
+                                    <span class="text-[9.5px] text-[var(--subtle)] shrink-0">agg</span>
+                                  </Show>
                                 </button>
                               );
                             }}
@@ -4451,6 +5216,8 @@ export function AtlasIde(props: {
                   return <CrateView crateName={r.crate} />;
                 case "entity":
                   return <EntityView crateName={r.crate} entityName={r.name} />;
+                case "service":
+                  return <ServiceView crateName={r.crate} serviceName={r.name} />;
                 case "value":
                   return <ValueView crateName={r.crate} valueName={r.name} />;
                 case "table":
@@ -4459,6 +5226,8 @@ export function AtlasIde(props: {
                   return <CallerView crateName={r.crate} />;
                 case "entities":
                   return <EntitiesCatalogue />;
+                case "services":
+                  return <ServicesCatalogue />;
                 case "values":
                   return <ValuesCatalogue />;
                 case "events":
@@ -4883,7 +5652,7 @@ export function AtlasIde(props: {
               </button>
             </div>
             <div class="flex items-center gap-1 px-2.5 py-1.5 border-b bg-[var(--sidebar)] overflow-x-auto">
-              {["all", "crate", "entity", "value", "event", "cmd", "query", "table", "caller"].map(
+              {["all", "crate", "entity", "service", "svc_op", "value", "event", "cmd", "query", "table", "caller"].map(
                 (k) => (
                   <button
                     type="button"
@@ -4926,7 +5695,9 @@ export function AtlasIde(props: {
                       class={`d-badge justify-center min-w-[54px] ${
                         item.kind === "entity"
                           ? "entity"
-                          : item.kind === "value"
+                          : item.kind === "service" || item.kind === "svc_op"
+                            ? "service"
+                            : item.kind === "value"
                             ? "value"
                             : item.kind === "event"
                               ? "event"

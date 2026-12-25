@@ -4,8 +4,9 @@ use archetype_ir::{
     ChangeKind, CreationModel, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainAtlas,
     DomainDiff, EmittedEvent, EntityMethodModel, EntityModel, EntityPersistenceModel,
     EntityQueryModel, EventVariantModel, FieldChange, GuardRule, IdempotencyRule,
-    MigrationSchema, RepoCustomFnModel, RepoSqlQuery, SourceLoc, SourceMap, SqlIndexModel,
-    SqlTableModel, ValueMethodModel, ValueObjectModel,
+    MigrationSchema, RepoCustomFnModel, RepoSqlQuery, ServiceCallStep, ServiceMethodModel,
+    ServiceModel, SourceLoc, SourceMap, SqlIndexModel, SqlTableModel, ValueMethodModel,
+    ValueObjectModel,
 };
 
 pub fn diff(
@@ -20,6 +21,7 @@ pub fn diff(
         head_ref: head.git_ref.clone(),
         entities: Vec::new(),
         values: Vec::new(),
+        services: Vec::new(),
         migrations: Vec::new(),
         warnings: Vec::new(),
     };
@@ -85,6 +87,33 @@ pub fn diff(
                 &mut out,
             );
         }
+
+        let empty_svcs = BTreeMap::new();
+        let b_svcs = base
+            .crates
+            .get(crate_name)
+            .map(|c| &c.services)
+            .unwrap_or(&empty_svcs);
+        let h_svcs = head
+            .crates
+            .get(crate_name)
+            .map(|c| &c.services)
+            .unwrap_or(&empty_svcs);
+
+        for name in b_svcs
+            .keys()
+            .chain(h_svcs.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            diff_service(
+                crate_name,
+                &name,
+                b_svcs.get(&name),
+                h_svcs.get(&name),
+                &mut out,
+            );
+        }
     }
 
     diff_migrations(&base.migrations, &head.migrations, &mut out);
@@ -93,16 +122,22 @@ pub fn diff(
         .entities
         .iter()
         .chain(out.values.iter())
+        .chain(out.services.iter())
         .chain(out.migrations.iter())
     {
         let mut ids_to_map = vec![item.node_id.clone()];
-        // Also ensure parent `entity:{crate}::{name}` or `value:{crate}::{name}` is mapped for HTML SpecDiffBlock!
+        // Also ensure parent `entity:{crate}::{name}`, `value:{crate}::{name}`, or `service:{crate}::{name}` is mapped for HTML SpecDiffBlock!
         if let Some((prefix, rest)) = item.node_id.split_once(':')
-            && !matches!(prefix, "entity" | "value" | "table" | "sql_enum" | "sql_obj")
+            && !matches!(
+                prefix,
+                "entity" | "value" | "service" | "table" | "sql_enum" | "sql_obj"
+            )
         {
             let parts: Vec<&str> = rest.split("::").collect();
             if parts.len() >= 2 {
-                let parent_kind = if prefix.starts_with('v') {
+                let parent_kind = if prefix.starts_with("svc_") {
+                    "service"
+                } else if prefix.starts_with('v') {
                     "value"
                 } else {
                     "entity"
@@ -1745,4 +1780,243 @@ fn format_variant_field_diff(
     } else {
         format!("~ {kind} {vn}: {}", parts.join(", "))
     }
+}
+
+fn diff_service(
+    crate_name: &str,
+    name: &str,
+    base: Option<&ServiceModel>,
+    head: Option<&ServiceModel>,
+    out: &mut DomainDiff,
+) {
+    match (base, head) {
+        (None, Some(h)) => {
+            let mut details = Vec::new();
+            details.push(format!("kind: {}", h.kind.as_str()));
+            for d in &h.dependencies {
+                details.push(format!("+ dep {}: {} [{}]", d.field, d.ty, d.kind.as_str()));
+            }
+            for m in h.operations.values() {
+                details.push(format!(
+                    "+ {} {}({}) -> {}",
+                    m.ctx_kind.as_str(),
+                    m.name,
+                    format_params(&m.params),
+                    m.return_type
+                ));
+            }
+            for m in h.queries.values() {
+                details.push(format!(
+                    "+ query {}({}) -> {}",
+                    m.name,
+                    format_params(&m.params),
+                    m.return_type
+                ));
+            }
+            out.services.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id: format!("service:{crate_name}::{name}"),
+                crate_name: crate_name.to_string(),
+                summary: format!("service {name} added ({})", h.kind.as_str()),
+                details,
+            });
+        }
+        (Some(b), None) => {
+            out.services.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: format!("service:{crate_name}::{name}"),
+                crate_name: crate_name.to_string(),
+                summary: format!("service {name} removed ({})", b.kind.as_str()),
+                details: Vec::new(),
+            });
+        }
+        (Some(b), Some(h)) => {
+            let mut header_details = Vec::new();
+            if b.kind != h.kind {
+                header_details.push(format!(
+                    "~ kind: {} -> {}",
+                    b.kind.as_str(),
+                    h.kind.as_str()
+                ));
+            }
+            let b_deps: BTreeMap<&str, (&str, &str)> = b
+                .dependencies
+                .iter()
+                .map(|d| (d.field.as_str(), (d.ty.as_str(), d.kind.as_str())))
+                .collect();
+            let h_deps: BTreeMap<&str, (&str, &str)> = h
+                .dependencies
+                .iter()
+                .map(|d| (d.field.as_str(), (d.ty.as_str(), d.kind.as_str())))
+                .collect();
+            for f in b_deps
+                .keys()
+                .chain(h_deps.keys())
+                .copied()
+                .collect::<BTreeSet<_>>()
+            {
+                match (b_deps.get(f), h_deps.get(f)) {
+                    (None, Some((ty, k))) => header_details.push(format!("+ dep {f}: {ty} [{k}]")),
+                    (Some((ty, k)), None) => header_details.push(format!("- dep {f}: {ty} [{k}]")),
+                    (Some((bt, _)), Some((ht, _))) if bt != ht => {
+                        header_details.push(format!("~ dep {f}: {bt} -> {ht}"));
+                    }
+                    _ => {}
+                }
+            }
+            if !header_details.is_empty() {
+                out.services.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: format!("service:{crate_name}::{name}"),
+                    crate_name: crate_name.to_string(),
+                    summary: format!("service {name} dependencies changed"),
+                    details: header_details,
+                });
+            }
+
+            diff_service_method_map(
+                crate_name,
+                name,
+                "svc_op",
+                "operation",
+                &b.operations,
+                &h.operations,
+                out,
+            );
+            diff_service_method_map(
+                crate_name,
+                name,
+                "svc_query",
+                "query",
+                &b.queries,
+                &h.queries,
+                out,
+            );
+        }
+        (None, None) => {}
+    }
+}
+
+fn diff_service_method_map(
+    crate_name: &str,
+    svc_name: &str,
+    prefix: &str,
+    label: &str,
+    base: &BTreeMap<String, ServiceMethodModel>,
+    head: &BTreeMap<String, ServiceMethodModel>,
+    out: &mut DomainDiff,
+) {
+    for mname in base
+        .keys()
+        .chain(head.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        match (base.get(&mname), head.get(&mname)) {
+            (None, Some(h)) => {
+                let mut details = Vec::new();
+                for sb in &h.scope_bounds {
+                    details.push(format!("+ scope {sb}"));
+                }
+                for st in &h.steps {
+                    details.push(format!("+ step {}", format_service_step(st)));
+                }
+                out.services.push(DiffItem {
+                    kind: ChangeKind::Added,
+                    node_id: format!("{prefix}:{crate_name}::{svc_name}::{mname}"),
+                    crate_name: crate_name.to_string(),
+                    summary: format!(
+                        "{svc_name}.{mname} ({label}) added: ({}) -> {}",
+                        format_params(&h.params),
+                        h.return_type
+                    ),
+                    details,
+                });
+            }
+            (Some(_), None) => {
+                out.services.push(DiffItem {
+                    kind: ChangeKind::Removed,
+                    node_id: format!("{prefix}:{crate_name}::{svc_name}::{mname}"),
+                    crate_name: crate_name.to_string(),
+                    summary: format!("{svc_name}.{mname} ({label}) removed"),
+                    details: Vec::new(),
+                });
+            }
+            (Some(b), Some(h)) => {
+                let mut details = Vec::new();
+                if b.ctx_kind != h.ctx_kind {
+                    details.push(format!(
+                        "~ ctx: {} -> {}",
+                        b.ctx_kind.as_str(),
+                        h.ctx_kind.as_str()
+                    ));
+                }
+                let bs = format!("({}) -> {}", format_params(&b.params), b.return_type);
+                let hs = format!("({}) -> {}", format_params(&h.params), h.return_type);
+                if bs != hs {
+                    details.push(format!("~ sig: {bs} -> {hs}"));
+                }
+                if b.rejection != h.rejection {
+                    details.push(format!(
+                        "~ rejection: {} -> {}",
+                        b.rejection.as_deref().unwrap_or("none"),
+                        h.rejection.as_deref().unwrap_or("none")
+                    ));
+                }
+                let b_sc: BTreeSet<&str> = b.scope_bounds.iter().map(String::as_str).collect();
+                let h_sc: BTreeSet<&str> = h.scope_bounds.iter().map(String::as_str).collect();
+                for s in h_sc.difference(&b_sc) {
+                    details.push(format!("+ scope {s}"));
+                }
+                for s in b_sc.difference(&h_sc) {
+                    details.push(format!("- scope {s}"));
+                }
+                let b_gr: BTreeSet<&str> = b.grants.iter().map(String::as_str).collect();
+                let h_gr: BTreeSet<&str> = h.grants.iter().map(String::as_str).collect();
+                for g in h_gr.difference(&b_gr) {
+                    details.push(format!("+ grant {g}"));
+                }
+                for g in b_gr.difference(&h_gr) {
+                    details.push(format!("- grant {g}"));
+                }
+                let b_steps: Vec<String> = b.steps.iter().map(format_service_step).collect();
+                let h_steps: Vec<String> = h.steps.iter().map(format_service_step).collect();
+                if b_steps != h_steps {
+                    let b_set: BTreeSet<&str> = b_steps.iter().map(String::as_str).collect();
+                    let h_set: BTreeSet<&str> = h_steps.iter().map(String::as_str).collect();
+                    for s in h_set.difference(&b_set) {
+                        details.push(format!("+ step {s}"));
+                    }
+                    for s in b_set.difference(&h_set) {
+                        details.push(format!("- step {s}"));
+                    }
+                    if b_set == h_set {
+                        details.push(format!(
+                            "~ step order: [{}] -> [{}]",
+                            b_steps.join(" -> "),
+                            h_steps.join(" -> ")
+                        ));
+                    }
+                }
+                if !details.is_empty() {
+                    out.services.push(DiffItem {
+                        kind: ChangeKind::Modified,
+                        node_id: format!("{prefix}:{crate_name}::{svc_name}::{mname}"),
+                        crate_name: crate_name.to_string(),
+                        summary: format!("{svc_name}.{mname} ({label}) changed"),
+                        details,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+fn format_service_step(st: &ServiceCallStep) -> String {
+    let target = match &st.target_crate {
+        Some(c) => format!("{c}::{}", st.target),
+        None => st.target.clone(),
+    };
+    format!("[{}] {target}::{}", st.kind.as_str(), st.method)
 }

@@ -12,9 +12,9 @@ pub fn attach_entity_callers(
     sourcemap: &mut SourceMap,
     crate_deps: &BTreeMap<String, BTreeSet<String>>,
     repo_to_entity: &BTreeMap<(String, String), String>,
-    struct_types: Vec<(String, StructTypeFact)>,
-    type_aliases: Vec<(String, String, String)>,
-    fn_calls: Vec<(String, FnCallFact)>,
+    struct_types: &[(String, StructTypeFact)],
+    type_aliases: &[(String, String, String)],
+    fn_calls: &[(String, FnCallFact)],
 ) {
     let mut struct_fields: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
     let mut deref_targets: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -23,7 +23,7 @@ pub fn attach_entity_callers(
 
     for (cname, alias, target) in type_aliases {
         if alias != target {
-            alias_targets.insert((cname, alias), target);
+            alias_targets.insert((cname.clone(), alias.clone()), target.clone());
         }
     }
 
@@ -32,13 +32,13 @@ pub fn attach_entity_callers(
             .entry(st.struct_name.clone())
             .or_default()
             .insert(cname.clone());
-        if let Some(dt) = st.deref_target {
-            deref_targets.insert((cname.clone(), st.struct_name.clone()), dt);
+        if let Some(dt) = &st.deref_target {
+            deref_targets.insert((cname.clone(), st.struct_name.clone()), dt.clone());
         }
         struct_fields
-            .entry((cname, st.struct_name))
+            .entry((cname.clone(), st.struct_name.clone()))
             .or_default()
-            .extend(st.fields);
+            .extend(st.fields.clone());
     }
 
     let mut entity_set: BTreeSet<(String, String)> = BTreeSet::new();
@@ -89,7 +89,7 @@ pub fn attach_entity_callers(
 
     let mut method_ret: BTreeMap<(String, String, String), String> = BTreeMap::new();
     let mut free_fn_ret: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (cname, fact) in &fn_calls {
+    for (cname, fact) in fn_calls {
         if let Some(owner) = &fact.owner_type {
             type_to_crates
                 .entry(owner.clone())
@@ -121,7 +121,7 @@ pub fn attach_entity_callers(
     let mut callers_by_entity: BTreeMap<(String, String), BTreeMap<EntityCaller, (SourceLoc, String)>> =
         BTreeMap::new();
 
-    for (cname, fact) in &fn_calls {
+    for (cname, fact) in fn_calls {
         let caller_name = match &fact.owner_type {
             Some(owner) => {
                 if matches!(fact.caller_kind.as_str(), "effect" | "job") && fact.fn_name == "run" {

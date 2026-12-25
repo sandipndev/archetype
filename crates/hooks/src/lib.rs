@@ -22,6 +22,7 @@ impl Deref for ParsedFile<'_> {
 pub mod ast_util;
 pub mod callers;
 pub mod es_entity;
+pub mod services;
 
 #[derive(Debug, Default)]
 pub struct FileFacts {
@@ -46,6 +47,8 @@ pub struct FileFacts {
     pub struct_types: Vec<callers::StructTypeFact>,
     pub type_aliases: Vec<(String, String)>,
     pub fn_calls: Vec<callers::FnCallFact>,
+    pub service_defs: Vec<services::ServiceDefFact>,
+    pub service_impls: Vec<services::ServiceImplFact>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,
 }
@@ -59,6 +62,7 @@ pub fn run_all_hooks(repo: &LoadedRepo) -> Vec<FileFacts> {
     let hooks: Vec<Box<dyn Hook>> = vec![
         Box::new(es_entity::EsEntityHook),
         Box::new(callers::CallersAndPublishersHook),
+        Box::new(services::ServiceHook),
     ];
 
     repo.files

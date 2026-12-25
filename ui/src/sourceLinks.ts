@@ -231,6 +231,19 @@ export class SourceMapIndex {
     return this.get(`vord:${crateName}::${valueName}::cmp`);
   }
 
+  service(crateName: string, serviceName: string): SourceLoc | null {
+    return this.get(`service:${crateName}::${serviceName}`);
+  }
+
+  serviceMethod(
+    nodeKind: "svc_op" | "svc_query",
+    crateName: string,
+    serviceName: string,
+    fnName: string,
+  ): SourceLoc | null {
+    return this.get(`${nodeKind}:${crateName}::${serviceName}::${fnName}`);
+  }
+
   table(tableName: string): SourceLoc | null {
     return this.get(`table::${tableName}`);
   }

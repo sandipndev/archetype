@@ -8,6 +8,8 @@ import type {
   EntityPublicEvent,
   EventVariantModel,
   FieldChange,
+  ServiceMethodModel,
+  ServiceModel,
   SqlTableModel,
   ValueObjectModel,
 } from "./types";
@@ -43,6 +45,15 @@ export interface IndexedValue {
   methodCount: number;
 }
 
+export interface IndexedService {
+  crateName: string;
+  key: string;
+  model: ServiceModel;
+  operations: ServiceMethodModel[];
+  queries: ServiceMethodModel[];
+  methodCount: number;
+}
+
 export interface CrateEdge {
   from: string;
   to: string;
@@ -59,9 +70,11 @@ export type Route =
   | { view: "crate"; crate: string }
   | { view: "entity"; crate: string; name: string; focusEvent?: string; focusFn?: string }
   | { view: "value"; crate: string; name: string }
+  | { view: "service"; crate: string; name: string; focusFn?: string }
   | { view: "table"; name: string }
   | { view: "caller"; crate: string }
   | { view: "entities" }
+  | { view: "services" }
   | { view: "values" }
   | { view: "events" }
   | { view: "commands" }
@@ -70,7 +83,18 @@ export type Route =
   | { view: "raw" };
 
 export interface SearchEntry {
-  kind: "crate" | "entity" | "value" | "event" | "cmd" | "query" | "fn" | "table" | "caller";
+  kind:
+    | "crate"
+    | "entity"
+    | "service"
+    | "svc_op"
+    | "value"
+    | "event"
+    | "cmd"
+    | "query"
+    | "fn"
+    | "table"
+    | "caller";
   name: string;
   sub: string;
   route: Route;
@@ -86,6 +110,9 @@ export interface AtlasIndex {
   values: IndexedValue[];
   valueByKey: Map<string, IndexedValue>;
   valuesByShort: Map<string, IndexedValue[]>;
+  services: IndexedService[];
+  serviceByKey: Map<string, IndexedService>;
+  servicesByShort: Map<string, IndexedService[]>;
   tables: SqlTableModel[];
   tableByName: Map<string, SqlTableModel>;
   tableEntities: Map<string, IndexedEntity[]>;
@@ -98,6 +125,7 @@ export interface AtlasIndex {
   summary: {
     crates: number;
     entities: number;
+    services: number;
     values: number;
     events: number;
     commands: number;
@@ -151,6 +179,9 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
   const values: IndexedValue[] = [];
   const valueByKey = new Map<string, IndexedValue>();
   const valuesByShort = new Map<string, IndexedValue[]>();
+  const services: IndexedService[] = [];
+  const serviceByKey = new Map<string, IndexedService>();
+  const servicesByShort = new Map<string, IndexedService[]>();
 
   const tables = Object.values(atlas.migrations?.tables ?? {}).sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -290,6 +321,31 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       shortArr.push(iv);
       valuesByShort.set(v.name, shortArr);
     }
+
+    const svcList = Object.values(c.services ?? {}).sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === "orchestrator" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const s of svcList) {
+      const key = `${c.name}::${s.name}`;
+      const operations = Object.values(s.operations ?? {}).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+      const queries = Object.values(s.queries ?? {}).sort((a, b) => a.name.localeCompare(b.name));
+      const isvc: IndexedService = {
+        crateName: c.name,
+        key,
+        model: s,
+        operations,
+        queries,
+        methodCount: operations.length + queries.length,
+      };
+      services.push(isvc);
+      serviceByKey.set(key, isvc);
+      const shortArr = servicesByShort.get(s.name) ?? [];
+      shortArr.push(isvc);
+      servicesByShort.set(s.name, shortArr);
+    }
   }
 
   // Cross-crate edges & external callers
@@ -323,6 +379,24 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     for (const ref of iv.model.used_by ?? []) {
       const uc = ref.split("::")[0];
       if (uc) addEdge(uc, iv.crateName, `${ref} uses ${iv.model.name}`);
+    }
+  }
+  for (const isvc of services) {
+    for (const dep of isvc.model.dependencies ?? []) {
+      if (dep.target_crate) {
+        addEdge(isvc.crateName, dep.target_crate, `${isvc.model.name} uses ${dep.ty}`);
+      }
+    }
+    for (const m of [...isvc.operations, ...isvc.queries]) {
+      for (const st of m.steps ?? []) {
+        if (st.target_crate) {
+          addEdge(
+            isvc.crateName,
+            st.target_crate,
+            `${isvc.model.name}::${m.name} -> ${st.target}::${st.method}()`,
+          );
+        }
+      }
     }
   }
   const crateEdges = Array.from(crateEdgeMap.values()).sort((a, b) =>
@@ -395,6 +469,25 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       search: `${iv.model.name} ${iv.crateName}`.toLowerCase(),
     });
   }
+  for (const isvc of services) {
+    const s = isvc.model;
+    searchCorpus.push({
+      kind: "service",
+      name: s.name,
+      sub: `${isvc.crateName} · ${s.kind}`,
+      route: { view: "service", crate: isvc.crateName, name: s.name },
+      search: `${s.name} ${isvc.crateName} ${s.kind}`.toLowerCase(),
+    });
+    for (const m of [...isvc.operations, ...isvc.queries]) {
+      searchCorpus.push({
+        kind: "svc_op",
+        name: `${s.name}::${m.name}`,
+        sub: `${isvc.crateName} · ${m.ctx_kind}`,
+        route: { view: "service", crate: isvc.crateName, name: s.name, focusFn: m.name },
+        search: `${m.name} ${s.name} ${isvc.crateName} ${m.rejection ?? ""}`.toLowerCase(),
+      });
+    }
+  }
   for (const t of tables) {
     searchCorpus.push({
       kind: "table",
@@ -425,6 +518,9 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     values,
     valueByKey,
     valuesByShort,
+    services,
+    serviceByKey,
+    servicesByShort,
     tables,
     tableByName,
     tableEntities,
@@ -437,6 +533,7 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     summary: {
       crates: crates.length,
       entities: entities.length,
+      services: services.length,
       values: values.length,
       events: allEvents.length,
       commands: allCommands.length,

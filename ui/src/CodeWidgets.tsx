@@ -1,6 +1,12 @@
-import { For, Show, createMemo } from "solid-js";
-import { ExternalLink, FileCode2 } from "lucide-solid";
-import { type CodeSpan, tokenizeRust, tokenizeSql } from "./formatCode";
+import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
+import { ExternalLink, FileCode2, WrapText } from "lucide-solid";
+import {
+  type CodeSpan,
+  normalizeRustSpacing,
+  splitResultReturnType,
+  tokenizeRust,
+  tokenizeSql,
+} from "./formatCode";
 import { computeLineDiff } from "./lcsDiff";
 import {
   buildGithubFileUrl,
@@ -8,7 +14,122 @@ import {
   buildVscodeUrl,
   formatLocShort,
 } from "./sourceLinks";
-import type { EntityMethodModel, EventTransition, SourceLoc, UiPayload } from "./types";
+import type {
+  EntityMethodModel,
+  EventTransition,
+  ParamModel,
+  SourceLoc,
+  UiPayload,
+} from "./types";
+
+/**
+ * Clean docs.rs / rustfmt-style function signature block.
+ * Breaks parameters and long `Result<Ok, Err>` return types onto clean
+ * indented lines so identifiers NEVER split mid-word on mobile screens.
+ */
+export function FnSignature(props: {
+  prefix?: JSX.Element;
+  vis: string;
+  name: string;
+  nameColor?: string;
+  nameStrike?: boolean;
+  params: ParamModel[];
+  returnType: string;
+  renderType?: (ty: string) => JSX.Element;
+}) {
+  const cleanRet = createMemo(() => normalizeRustSpacing(props.returnType));
+  const splitRet = createMemo(() => splitResultReturnType(cleanRet()));
+  const multiLineParams = createMemo(() => {
+    if (props.params.length === 0) return false;
+    if (props.params.length >= 2) return true;
+    const p = props.params[0];
+    const singleLen =
+      props.vis.length +
+      4 +
+      props.name.length +
+      p.name.length +
+      p.ty.length +
+      cleanRet().length +
+      8;
+    return singleLen > 48;
+  });
+
+  const renderTy = (ty: string) =>
+    props.renderType ? (
+      props.renderType(ty)
+    ) : (
+      <span class="text-[var(--muted-foreground)]">{normalizeRustSpacing(ty)}</span>
+    );
+
+  return (
+    <div class="fn-card-sig">
+      <div class="fn-sig-pre">
+        <Show when={props.prefix}>
+          <span class="inline-flex items-center gap-1.5 mr-1.5 align-middle">{props.prefix}</span>
+        </Show>
+        <span style={{ color: "var(--c-kw)", "font-weight": 500 }}>{props.vis} fn</span>{" "}
+        <span
+          class="font-bold"
+          style={{
+            color: props.nameColor,
+            "text-decoration": props.nameStrike ? "line-through" : undefined,
+          }}
+        >
+          {props.name}
+        </span>
+        <Show
+          when={multiLineParams()}
+          fallback={
+            <>
+              (
+              <For each={props.params}>
+                {(p, i) => (
+                  <>
+                    <Show when={i() > 0}>, </Show>
+                    <span class="font-medium">{p.name}</span>
+                    <Show when={p.ty}>: {renderTy(p.ty)}</Show>
+                  </>
+                )}
+              </For>
+              )
+            </>
+          }
+        >
+          {"(\n"}
+          <For each={props.params}>
+            {(p) => (
+              <>
+                {"  "}
+                <span class="font-medium">{p.name}</span>
+                <Show when={p.ty}>: {renderTy(p.ty)}</Show>
+                {",\n"}
+              </>
+            )}
+          </For>
+          {")"}
+        </Show>
+        {" -> "}
+        <Show when={splitRet()} fallback={renderTy(cleanRet())}>
+          {(sr) => (
+            <>
+              <span class="text-[var(--muted-foreground)]">{sr().head}&lt;{"\n"}</span>
+              <For each={sr().args}>
+                {(arg) => (
+                  <>
+                    {"  "}
+                    {renderTy(arg)}
+                    {",\n"}
+                  </>
+                )}
+              </For>
+              <span class="text-[var(--muted-foreground)]">&gt;</span>
+            </>
+          )}
+        </Show>
+      </div>
+    </div>
+  );
+}
 
 export function spanColor(tone: CodeSpan["tone"]): string | undefined {
   switch (tone) {
@@ -179,33 +300,67 @@ export function ArchetypeRawLine(props: { payload: UiPayload; line: string }) {
   );
 }
 
+/**
+ * Strip common leading indentation from a Rust/SQL snippet so methods inside
+ * `impl` blocks don't waste 4-8 columns of dead whitespace on narrow screens.
+ */
+export function dedentCode(code: string): string {
+  const lines = code.split(/\r?\n/);
+  let minIndent = Infinity;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const m = line.match(/^[ \t]*/);
+    const len = m ? m[0].length : 0;
+    if (len < minIndent) minIndent = len;
+  }
+  if (!Number.isFinite(minIndent) || minIndent === 0) return code;
+  return lines.map((l) => (l.trim() ? l.slice(minIndent) : "")).join("\n");
+}
+
 /** Line-numbered original Rust source code block (for Atlas collapsible `Source`). */
 export function SourceCodeViewer(props: {
   code: string;
   startLine?: number;
   lang?: "rust" | "sql";
 }) {
-  const lines = createMemo(() => props.code.split(/\r?\n/));
+  const [wrap, setWrap] = createSignal(
+    typeof window !== "undefined" ? window.innerWidth <= 768 : true,
+  );
+  const lines = createMemo(() => dedentCode(props.code).split(/\r?\n/));
   const start = () => props.startLine ?? 1;
 
   return (
-    <div class="rounded border overflow-x-auto bg-[var(--code-bg)] mono text-[11.5px] leading-[1.58]">
-      <For each={lines()}>
-        {(line, i) => {
-          const spans =
-            props.lang === "sql" ? tokenizeSql(line) : tokenizeRust(line);
-          return (
-            <div class="flex min-w-fit hover:bg-[var(--hover-bg)]/40">
-              <span class="select-none w-11 text-right pr-2.5 pl-1.5 text-[10.5px] text-[var(--subtle)] border-r shrink-0">
-                {start() + i()}
-              </span>
-              <span class="px-2.5 whitespace-pre">
-                <HighlightedSpans spans={spans} />
-              </span>
-            </div>
-          );
-        }}
-      </For>
+    <div class="code-viewer">
+      <div class="code-viewer-bar">
+        <span class="text-[10px] text-[var(--subtle)]">
+          {props.lang ?? "rust"} · {lines().length} lines
+        </span>
+        <button
+          type="button"
+          class={`code-wrap-btn ${wrap() ? "active" : ""}`}
+          onClick={() => setWrap((w) => !w)}
+          title="Toggle line wrap"
+        >
+          <WrapText size={11} />
+          <span>{wrap() ? "Wrapped" : "Wrap"}</span>
+        </button>
+      </div>
+      <div class={`code-viewer-scroll ${wrap() ? "is-wrapped" : ""}`}>
+        <For each={lines()}>
+          {(line, i) => {
+            const spans =
+              props.lang === "sql" ? tokenizeSql(line) : tokenizeRust(line);
+            return (
+              <div class="code-row hover:bg-[var(--hover-bg)]/40">
+                <span class="code-ln">{start() + i()}</span>
+                <span class="code-text">
+                  <HighlightedSpans spans={spans} />
+                </span>
+              </div>
+            );
+          }}
+        </For>
+      </div>
     </div>
   );
 }
@@ -218,62 +373,99 @@ export function SourceDiffViewer(props: {
   headStartLine?: number;
   lang?: "rust" | "sql";
 }) {
-  const ops = createMemo(() => computeLineDiff(props.before, props.after));
+  const [wrap, setWrap] = createSignal(
+    typeof window !== "undefined" ? window.innerWidth <= 768 : true,
+  );
+  const ops = createMemo(() => {
+    // Compute shared indent across both before & after so diff alignment stays exact
+    const combined = `${props.before}\n${props.after}`;
+    let minIndent = Infinity;
+    for (const line of combined.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const m = line.match(/^[ \t]*/);
+      const len = m ? m[0].length : 0;
+      if (len < minIndent) minIndent = len;
+    }
+    const strip = (s: string) =>
+      Number.isFinite(minIndent) && minIndent > 0
+        ? s
+            .split(/\r?\n/)
+            .map((l) => (l.trim() ? l.slice(minIndent) : ""))
+            .join("\n")
+        : s;
+    return computeLineDiff(strip(props.before), strip(props.after));
+  });
   const bStart = () => (props.baseStartLine ?? 1) - 1;
   const hStart = () => (props.headStartLine ?? 1) - 1;
 
   return (
-    <div class="rounded border overflow-x-auto bg-[var(--code-bg)] mono text-[11.5px] leading-[1.58]">
-      <For each={ops()}>
-        {(op) => {
-          const spans =
-            props.lang === "sql" ? tokenizeSql(op.text) : tokenizeRust(op.text);
-          const bg =
-            op.kind === "add"
-              ? "var(--add-bg)"
-              : op.kind === "del"
-                ? "var(--del-bg)"
-                : undefined;
-          const gutterBg =
-            op.kind === "add"
-              ? "var(--add-gutter)"
-              : op.kind === "del"
-                ? "var(--del-gutter)"
-                : undefined;
-          const sign = op.kind === "add" ? "+" : op.kind === "del" ? "−" : " ";
-          const signColor =
-            op.kind === "add"
-              ? "var(--add-fg)"
-              : op.kind === "del"
-                ? "var(--del-fg)"
-                : "var(--subtle)";
-          return (
-            <div class="flex min-w-fit" style={{ background: bg }}>
-              <span
-                class="select-none w-10 text-right pr-1.5 text-[10.5px] text-[var(--subtle)] border-r shrink-0"
-                style={{ background: gutterBg }}
-              >
-                {op.leftLine !== undefined ? bStart() + op.leftLine : ""}
-              </span>
-              <span
-                class="select-none w-10 text-right pr-1.5 text-[10.5px] text-[var(--subtle)] border-r shrink-0"
-                style={{ background: gutterBg }}
-              >
-                {op.rightLine !== undefined ? hStart() + op.rightLine : ""}
-              </span>
-              <span
-                class="select-none w-5 text-center font-bold shrink-0"
-                style={{ color: signColor }}
-              >
-                {sign}
-              </span>
-              <span class="px-2 whitespace-pre">
-                <HighlightedSpans spans={spans} />
-              </span>
-            </div>
-          );
-        }}
-      </For>
+    <div class="code-viewer">
+      <div class="code-viewer-bar">
+        <span class="text-[10px] text-[var(--subtle)]">
+          diff · {props.lang ?? "rust"}
+        </span>
+        <button
+          type="button"
+          class={`code-wrap-btn ${wrap() ? "active" : ""}`}
+          onClick={() => setWrap((w) => !w)}
+          title="Toggle line wrap"
+        >
+          <WrapText size={11} />
+          <span>{wrap() ? "Wrapped" : "Wrap"}</span>
+        </button>
+      </div>
+      <div class={`code-viewer-scroll ${wrap() ? "is-wrapped" : ""}`}>
+        <For each={ops()}>
+          {(op) => {
+            const spans =
+              props.lang === "sql" ? tokenizeSql(op.text) : tokenizeRust(op.text);
+            const bg =
+              op.kind === "add"
+                ? "var(--add-bg)"
+                : op.kind === "del"
+                  ? "var(--del-bg)"
+                  : undefined;
+            const gutterBg =
+              op.kind === "add"
+                ? "var(--add-gutter)"
+                : op.kind === "del"
+                  ? "var(--del-gutter)"
+                  : undefined;
+            const sign = op.kind === "add" ? "+" : op.kind === "del" ? "−" : " ";
+            const signColor =
+              op.kind === "add"
+                ? "var(--add-fg)"
+                : op.kind === "del"
+                  ? "var(--del-fg)"
+                  : "var(--subtle)";
+            const mobileLn =
+              op.rightLine !== undefined
+                ? hStart() + op.rightLine
+                : op.leftLine !== undefined
+                  ? bStart() + op.leftLine
+                  : "";
+            return (
+              <div class="code-row" style={{ background: bg }}>
+                <span class="code-ln code-ln-desktop" style={{ background: gutterBg }}>
+                  {op.leftLine !== undefined ? bStart() + op.leftLine : ""}
+                </span>
+                <span class="code-ln code-ln-desktop" style={{ background: gutterBg }}>
+                  {op.rightLine !== undefined ? hStart() + op.rightLine : ""}
+                </span>
+                <span class="code-ln code-ln-mobile" style={{ background: gutterBg }}>
+                  {mobileLn}
+                </span>
+                <span class="code-sign" style={{ color: signColor, background: gutterBg }}>
+                  {sign}
+                </span>
+                <span class="code-text">
+                  <HighlightedSpans spans={spans} />
+                </span>
+              </div>
+            );
+          }}
+        </For>
+      </div>
     </div>
   );
 }

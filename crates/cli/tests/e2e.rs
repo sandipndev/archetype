@@ -1193,3 +1193,243 @@ CREATE INDEX idx_core_props_open
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn domain_services_extract_link_diff_and_render_html() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-svc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core/credit\"]\n",
+    );
+    write(
+        &tmp,
+        "core/credit/Cargo.toml",
+        "[package]\nname = \"core-credit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &tmp,
+        "core/credit/src/proposal.rs",
+        r#"
+#[derive(EsEvent)]
+#[es_event(id = "ProposalId")]
+pub enum ProposalEvent {
+    Initialized { id: ProposalId },
+    Accepted,
+}
+
+#[derive(EsEntity)]
+pub struct Proposal {
+    pub id: ProposalId,
+    events: EntityEvents<ProposalEvent>,
+}
+
+impl Proposal {
+    pub fn accept(&mut self) -> Result<Idempotent<()>, AcceptRejection> {
+        self.events.push(ProposalEvent::Accepted);
+        Ok(Idempotent::Executed(()))
+    }
+}
+
+#[derive(EsRepo)]
+#[es_repo(entity = "Proposal", tbl_prefix = "core")]
+pub struct ProposalRepo;
+"#,
+    );
+    write(
+        &tmp,
+        "core/credit/src/proposal/service.rs",
+        r#"
+pub(crate) struct ProposalService {
+    repo: ProposalRepo,
+}
+
+impl ProposalService {
+    pub(crate) fn new(repo: ProposalRepo) -> Self {
+        Self { repo }
+    }
+
+    pub(crate) async fn accept<I: IamTypes>(
+        &self,
+        ctx: &mut impl AuthedWriteCtx<I>,
+        id: ProposalId,
+    ) -> Result<
+        Idempotent<()>,
+        CreditFail<AcceptRejection>,
+    >
+    where
+        ScopeOf<I>: Into<ProposalScope>,
+    {
+        let mut p = self.repo.find_by_id_in_op(ctx.op(), id).await?;
+        let res = p.accept()?;
+        self.repo.update_in_op(ctx.op(), &mut p).await?;
+        Ok(res)
+    }
+
+    pub(crate) async fn find_by_id<I: IamTypes>(
+        &self,
+        ctx: &mut impl AuthedQueryCtx<I>,
+        id: ProposalId,
+    ) -> Result<
+        Proposal,
+        CreditFault,
+    >
+    where
+        ScopeOf<I>: Into<ProposalScope>,
+    {
+        self.repo.find_by_id_in_op(ctx.executor(), id).await
+    }
+}
+"#,
+    );
+    write(
+        &tmp,
+        "core/credit/src/service.rs",
+        r#"
+pub struct CreditService {
+    proposals: ProposalService,
+    ledger: Arc<CreditLedger>,
+}
+
+impl CreditService {
+    pub fn proposals(&self) -> &ProposalService {
+        &self.proposals
+    }
+
+    pub async fn accept_proposal<I: IamTypes>(
+        &self,
+        ctx: &mut impl AuthedWriteCtx<I>,
+        id: ProposalId,
+    ) -> Result<(), CreditFail<AcceptRejection>>
+    where
+        ScopeOf<I>: Into<ProposalScope> + Into<CustomerScope>,
+    {
+        let _p = self.proposals.find_by_id(ctx, id).await?;
+        self.proposals.accept(ctx, id).await?;
+        Ok(())
+    }
+}
+"#,
+    );
+    write(
+        &tmp,
+        "core/credit/src/effects.rs",
+        r#"
+pub struct AcceptProposalEffect {
+    service: CreditService,
+}
+
+impl Effect for AcceptProposalEffect {
+    const NAME: &'static str = "command.credit.accept-proposal";
+    async fn run(&self, id: ProposalId) {
+        let _ = self.service.accept_proposal(&mut ctx, id).await;
+    }
+}
+"#,
+    );
+
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "base services"]);
+
+    // Modify CreditService::accept_proposal to also post to ledger
+    write(
+        &tmp,
+        "core/credit/src/service.rs",
+        r#"
+pub struct CreditService {
+    proposals: ProposalService,
+    ledger: Arc<CreditLedger>,
+}
+
+impl CreditService {
+    pub fn proposals(&self) -> &ProposalService {
+        &self.proposals
+    }
+
+    pub async fn accept_proposal<I: IamTypes>(
+        &self,
+        ctx: &mut impl AuthedWriteCtx<I>,
+        id: ProposalId,
+    ) -> Result<(), CreditFail<AcceptRejection>>
+    where
+        ScopeOf<I>: Into<ProposalScope> + Into<CustomerScope>,
+    {
+        let _p = self.proposals.find_by_id(ctx, id).await?;
+        self.proposals.accept(ctx, id).await?;
+        self.ledger.post_activation(ctx, id).await?;
+        Ok(())
+    }
+}
+"#,
+    );
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "post activation to ledger"]);
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+    let atlas_out = tmp.join("atlas.archetype");
+    let status = Command::new(bin)
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&atlas_out)
+        .status()
+        .expect("run archetype atlas");
+    assert!(status.success());
+
+    let atlas_txt = std::fs::read_to_string(&atlas_out).unwrap();
+    assert!(
+        atlas_txt.contains("service pub(crate) ProposalService [aggregate]"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("service pub CreditService [orchestrator]"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("reject: AcceptRejection")
+            && !atlas_txt.contains("reject: CreditFault"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("-> [service] ProposalService::find_by_id")
+            && atlas_txt.contains("-> [service] ProposalService::accept")
+            && atlas_txt.contains("-> [ledger] CreditLedger::post_activation"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("called_by: [effect] core-credit::AcceptProposalEffect"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("[core-credit] service ProposalService::accept -> accept()"),
+        "{atlas_txt}"
+    );
+
+    let diff_html = tmp.join("diff.html");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD", "--html"])
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&diff_html)
+        .status()
+        .expect("run archetype diff html");
+    assert!(status.success());
+
+    let html = std::fs::read_to_string(&diff_html).unwrap();
+    assert!(
+        html.contains("svc_op:core-credit::CreditService::accept_proposal"),
+        "expected svc_op sourcemap/source key in diff html"
+    );
+    assert!(
+        html.contains("post_activation"),
+        "expected ledger step in diff html"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

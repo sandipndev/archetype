@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use archetype_ir::{
     DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EmittedEvent, EntityMethodModel,
-    FieldChange, IdempotencyRule, SourceLoc, SourceMap, ValueMethodModel, ValueObjectModel,
+    FieldChange, IdempotencyRule, ServiceMethodModel, ServiceModel, SourceLoc, SourceMap,
+    ValueMethodModel, ValueObjectModel,
 };
 use serde::Serialize;
 
@@ -80,6 +81,9 @@ fn should_embed_source_key(key: &str) -> bool {
         || key.starts_with("vord:")
         || key.starts_with("entity:")
         || key.starts_with("value:")
+        || key.starts_with("service:")
+        || key.starts_with("svc_op:")
+        || key.starts_with("svc_query:")
 }
 
 fn extract_source_snippets(
@@ -137,6 +141,12 @@ fn prune_atlas_against(target: &DomainAtlas, other: &DomainAtlas) -> DomainAtlas
                 pruned_crate.values.insert(vname.clone(), t_val.clone());
             }
         }
+        for (sname, t_svc) in &t_crate.services {
+            let o_svc = o_crate.and_then(|c| c.services.get(sname));
+            if o_svc != Some(t_svc) {
+                pruned_crate.services.insert(sname.clone(), t_svc.clone());
+            }
+        }
         if !pruned_crate.is_empty() {
             out.crates.insert(cname.clone(), pruned_crate);
         }
@@ -187,6 +197,18 @@ fn collect_pruned_sourcemap(
         }
         for vname in cm.values.keys() {
             let needle = format!(":{cname}::{vname}");
+            for (k, v) in &full_sm.entries {
+                if k.contains(&needle) {
+                    out.entry(k.clone()).or_insert_with(|| SourceLoc {
+                        file: v.file.clone(),
+                        start_line: v.start_line,
+                        end_line: v.end_line,
+                    });
+                }
+            }
+        }
+        for sname in cm.services.keys() {
+            let needle = format!(":{cname}::{sname}");
             for (k, v) in &full_sm.entries {
                 if k.contains(&needle) {
                     out.entry(k.clone()).or_insert_with(|| SourceLoc {
@@ -811,6 +833,10 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
             render_value_object(&mut w, sourcemap, crate_name, vname, vo);
         }
 
+        for (sname, svc) in &cm.services {
+            render_service(&mut w, sourcemap, crate_name, sname, svc);
+        }
+
         w.blank();
     }
 
@@ -1212,9 +1238,10 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
         diff.repo_name, diff.base_ref, diff.head_ref
     ));
     w.writeln(&format!(
-        "# summary: entity_changes={} value_changes={} migration_changes={}",
+        "# summary: entity_changes={} value_changes={} service_changes={} migration_changes={}",
         diff.entities.len(),
         diff.values.len(),
+        diff.services.len(),
         diff.migrations.len()
     ));
     w.blank();
@@ -1226,6 +1253,7 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
 
     render_diff_bucket(&mut w, dmap, "entities", &diff.entities);
     render_diff_bucket(&mut w, dmap, "values", &diff.values);
+    render_diff_bucket(&mut w, dmap, "services", &diff.services);
     render_diff_bucket(&mut w, dmap, "migrations", &diff.migrations);
 
     if !diff.warnings.is_empty() {
@@ -1267,4 +1295,90 @@ fn fmt_diff_loc(dmap: &DiffSourceMap, node_id: &str) -> String {
         .and_then(|e| e.head.as_ref().or(e.base.as_ref()))
         .map(|l| format!(" @ {}:{}-{}", l.file, l.start_line, l.end_line))
         .unwrap_or_default()
+}
+
+fn render_service(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    sname: &str,
+    svc: &ServiceModel,
+) {
+    let sln = w.writeln(&format!(
+        "  service {} {} [{}]",
+        svc.vis.as_str(),
+        sname,
+        svc.kind.as_str()
+    ));
+    sourcemap.set_output_line(&format!("service:{crate_name}::{sname}"), sln);
+
+    if !svc.dependencies.is_empty() {
+        let deps: Vec<String> = svc
+            .dependencies
+            .iter()
+            .map(|d| format!("{}: {} [{}]", d.field, d.ty, d.kind.as_str()))
+            .collect();
+        w.writeln(&format!("    deps: {}", deps.join(", ")));
+    }
+
+    for (mname, m) in &svc.operations {
+        render_service_method(w, sourcemap, crate_name, sname, "svc_op", mname, m);
+    }
+    for (mname, m) in &svc.queries {
+        render_service_method(w, sourcemap, crate_name, sname, "svc_query", mname, m);
+    }
+}
+
+fn render_service_method(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    sname: &str,
+    prefix: &str,
+    mname: &str,
+    m: &ServiceMethodModel,
+) {
+    let params: Vec<String> = m
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let ln = w.writeln(&format!(
+        "    fn {} {}({}) -> {} [{}]",
+        m.vis.as_str(),
+        mname,
+        params.join(", "),
+        m.return_type,
+        m.ctx_kind.as_str()
+    ));
+    sourcemap.set_output_line(&format!("{prefix}:{crate_name}::{sname}::{mname}"), ln);
+
+    if !m.scope_bounds.is_empty() {
+        w.writeln(&format!("      scope: {}", m.scope_bounds.join(" + ")));
+    }
+    if !m.grants.is_empty() {
+        w.writeln(&format!("      grant: {}", m.grants.join(", ")));
+    }
+    if let Some(rej) = &m.rejection {
+        w.writeln(&format!("      reject: {rej}"));
+    }
+    for st in &m.steps {
+        let tgt = match &st.target_crate {
+            Some(c) => format!("{c}::{}", st.target),
+            None => st.target.clone(),
+        };
+        w.writeln(&format!(
+            "      -> [{}] {tgt}::{}",
+            st.kind.as_str(),
+            st.method
+        ));
+    }
+    if !m.called_by.is_empty() {
+        let callers: Vec<String> = m
+            .called_by
+            .iter()
+            .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
+            .collect();
+        w.writeln(&format!("      called_by: {}", callers.join(", ")));
+    }
 }

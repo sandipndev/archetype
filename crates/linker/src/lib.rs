@@ -16,6 +16,7 @@ use archetype_loader::LoadedRepo;
 mod callers;
 mod event_order;
 mod migrations;
+mod services;
 mod transitions;
 
 pub fn link(repo: &LoadedRepo, facts: Vec<FileFacts>) -> (DomainAtlas, SourceMap) {
@@ -98,6 +99,8 @@ fn link_internal(
     let mut all_struct_types: Vec<(String, archetype_hooks::callers::StructTypeFact)> = Vec::new();
     let mut all_type_aliases: Vec<(String, String, String)> = Vec::new();
     let mut all_fn_calls: Vec<(String, archetype_hooks::callers::FnCallFact)> = Vec::new();
+    let mut all_service_defs: Vec<(String, archetype_hooks::services::ServiceDefFact)> = Vec::new();
+    let mut all_service_impls: Vec<(String, archetype_hooks::services::ServiceImplFact)> = Vec::new();
 
     for f in facts {
         for (node_id, loc) in f.source_locs {
@@ -183,6 +186,12 @@ fn link_internal(
         }
         for fc in f.fn_calls {
             all_fn_calls.push((f.crate_name.clone(), fc));
+        }
+        for sd in f.service_defs {
+            all_service_defs.push((f.crate_name.clone(), sd));
+        }
+        for si in f.service_impls {
+            all_service_impls.push((f.crate_name.clone(), si));
         }
 
         if let Some(cm) = atlas.crates.get_mut(&f.crate_name) {
@@ -944,9 +953,9 @@ fn link_internal(
         &mut sourcemap,
         &crate_deps,
         &repo_to_entity,
-        all_struct_types,
-        all_type_aliases,
-        all_fn_calls,
+        &all_struct_types,
+        &all_type_aliases,
+        &all_fn_calls,
     );
 
     // 9b. Attach first-class Value Objects at the crate level (DDD: zero duplication across entities!).
@@ -1201,6 +1210,19 @@ fn link_internal(
 
         cm.values.insert(vname, vo);
     }
+
+    // 9c. Attach Domain Services (`*Service`) with resolved dependencies, ordered call steps, and `called_by`
+    services::attach_services(
+        &mut atlas,
+        &mut sourcemap,
+        &crate_deps,
+        &repo_to_entity,
+        &all_struct_types,
+        &all_type_aliases,
+        &all_fn_calls,
+        all_service_defs,
+        all_service_impls,
+    );
 
     // 10. Parse SQL migration schema (`*/migrations/*.sql`)
     atlas.migrations = migrations::extract_migrations(repo, &mut sourcemap);

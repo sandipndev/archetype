@@ -11,13 +11,18 @@ pub struct DomainDiff {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<DiffItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<DiffItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migrations: Vec<DiffItem>,
     pub warnings: Vec<String>,
 }
 
 impl DomainDiff {
     pub fn is_empty(&self) -> bool {
-        self.entities.is_empty() && self.values.is_empty() && self.migrations.is_empty()
+        self.entities.is_empty()
+            && self.values.is_empty()
+            && self.services.is_empty()
+            && self.migrations.is_empty()
     }
 }
 
