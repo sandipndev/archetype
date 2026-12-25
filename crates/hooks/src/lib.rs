@@ -23,6 +23,7 @@ pub mod ast_util;
 pub mod callers;
 pub mod effects;
 pub mod es_entity;
+pub mod ingress;
 pub mod services;
 
 #[derive(Debug, Default)]
@@ -64,6 +65,8 @@ pub struct FileFacts {
     pub phase_defs: Vec<effects::PhaseDefFact>,
     pub plan_builders: Vec<effects::PlanBuilderFact>,
     pub plan_calls: Vec<effects::PlanCallFact>,
+    pub entrypoints: Vec<ingress::EntrypointFact>,
+    pub external_io_methods: Vec<ingress::ExternalIoMethodFact>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,
 }
@@ -79,6 +82,7 @@ pub fn run_all_hooks(repo: &LoadedRepo) -> Vec<FileFacts> {
         Box::new(callers::CallersAndPublishersHook),
         Box::new(services::ServiceHook),
         Box::new(effects::EffectHook),
+        Box::new(ingress::IngressHook),
     ];
 
     repo.files

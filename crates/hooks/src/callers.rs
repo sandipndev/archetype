@@ -48,6 +48,7 @@ pub enum ChainStep {
 pub struct RawChain {
     pub base: ReceiverBase,
     pub steps: Vec<ChainStep>,
+    pub has_permit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,7 @@ pub enum RawCall {
     AssocCall {
         type_name: String,
         method: String,
+        has_permit: bool,
         loc: SourceLoc,
     },
 }
@@ -65,6 +67,7 @@ pub struct FnCallFact {
     pub caller_kind: String,
     pub owner_type: Option<String>,
     pub fn_name: String,
+    pub file: String,
     pub return_type_ident: Option<String>,
     pub imports: BTreeMap<String, (String, String)>,
     pub param_types: BTreeMap<String, String>,
@@ -112,6 +115,11 @@ impl Hook for CallersAndPublishersHook {
                 syn::Item::Type(t) if !is_cfg_test(&t.attrs) => {
                     if let Some(target) = unwrap_core_type_ident(&t.ty) {
                         out.type_aliases.push((t.ident.to_string(), target));
+                    }
+                }
+                syn::Item::Mod(m) if !is_cfg_test(&m.attrs) => {
+                    if let Some((_, mod_items)) = &m.content {
+                        collect_mod_type_aliases(mod_items, &mut out.type_aliases);
                     }
                 }
                 syn::Item::Struct(s) if !is_cfg_test(&s.attrs) => {
@@ -280,10 +288,16 @@ fn extract_fn_fact(
     let mut param_types = BTreeMap::new();
     for input in &sig.inputs {
         if let syn::FnArg::Typed(pt) = input
-            && let syn::Pat::Ident(pi) = &*pt.pat
             && let Some(ty) = unwrap_core_type_ident(&pt.ty)
         {
-            param_types.insert(pi.ident.to_string(), ty);
+            if let syn::Pat::Ident(pi) = &*pt.pat {
+                param_types.insert(pi.ident.to_string(), ty);
+            } else if let syn::Pat::TupleStruct(pts) = &*pt.pat
+                && pts.elems.len() == 1
+                && let Some(inner_var) = pat_ident(&pts.elems[0])
+            {
+                param_types.insert(inner_var, ty);
+            }
         }
     }
 
@@ -301,6 +315,7 @@ fn extract_fn_fact(
         caller_kind: caller_kind.to_string(),
         owner_type,
         fn_name,
+        file: rel_path.to_string(),
         return_type_ident,
         imports: imports.clone(),
         param_types,
@@ -334,6 +349,7 @@ impl BodyCallVisitor<'_> {
                 return RawChain {
                     base: bound.base.clone(),
                     steps,
+                    has_permit: chain.has_permit,
                 };
             }
         }
@@ -359,22 +375,32 @@ impl<'ast> Visit<'ast> for BodyCallVisitor<'_> {
                 } else if let Some(fn_name) = extract_free_call_name(&init.expr) {
                     self.local_fn_bindings.push((var, fn_name));
                 }
-            } else if let syn::Pat::Tuple(pt) = &local.pat
-                && let syn::Expr::Match(m) = strip_expr_wrappers(&init.expr)
-                && let Some(scrut_chain) = extract_init_chain(&m.expr)
-            {
-                // e.g. `let (mut endpoints, next_query) = match page.into_page() { Page::Last { entities } => (entities, None), ... };`
-                for arm in &m.arms {
-                    let bound_names = pat_bound_idents(&arm.pat);
-                    if let syn::Expr::Tuple(bt) = strip_expr_wrappers(&arm.body) {
-                        for (idx, elem) in bt.elems.iter().enumerate() {
-                            if let syn::Expr::Path(ep) = strip_expr_wrappers(elem)
-                                && let Some(id) = ep.path.get_ident()
-                                && bound_names.contains(&id.to_string())
-                                && let Some(pat_elem) = pt.elems.iter().nth(idx)
-                                && let Some(var) = pat_ident(pat_elem)
-                            {
-                                self.local_expr_bindings.push((var, scrut_chain.clone()));
+            } else if let syn::Pat::Tuple(pt) = &local.pat {
+                if let syn::Expr::Macro(em) = strip_expr_wrappers(&init.expr)
+                    && let Some(mname) = em.mac.path.segments.last().map(|s| s.ident.to_string())
+                    && mname.contains("app")
+                    && let Some(first_pat) = pt.elems.first()
+                    && let Some(app_var) = pat_ident(first_pat)
+                {
+                    self.local_type_hints
+                        .entry(app_var)
+                        .or_insert_with(|| "LanaApp".to_string());
+                } else if let syn::Expr::Match(m) = strip_expr_wrappers(&init.expr)
+                    && let Some(scrut_chain) = extract_init_chain(&m.expr)
+                {
+                    // e.g. `let (mut endpoints, next_query) = match page.into_page() { Page::Last { entities } => (entities, None), ... };`
+                    for arm in &m.arms {
+                        let bound_names = pat_bound_idents(&arm.pat);
+                        if let syn::Expr::Tuple(bt) = strip_expr_wrappers(&arm.body) {
+                            for (idx, elem) in bt.elems.iter().enumerate() {
+                                if let syn::Expr::Path(ep) = strip_expr_wrappers(elem)
+                                    && let Some(id) = ep.path.get_ident()
+                                    && bound_names.contains(&id.to_string())
+                                    && let Some(pat_elem) = pt.elems.iter().nth(idx)
+                                    && let Some(var) = pat_ident(pat_elem)
+                                {
+                                    self.local_expr_bindings.push((var, scrut_chain.clone()));
+                                }
                             }
                         }
                     }
@@ -448,7 +474,8 @@ impl<'ast> Visit<'ast> for BodyCallVisitor<'_> {
     }
 
     fn visit_expr_method_call(&mut self, mc: &'ast syn::ExprMethodCall) {
-        if let Some(chain) = extract_receiver_chain(&syn::Expr::MethodCall(mc.clone())) {
+        if let Some(mut chain) = extract_receiver_chain(&syn::Expr::MethodCall(mc.clone())) {
+            chain.has_permit = args_contain_permit(&mc.args);
             let chain = self.resolve_closure_chain(chain);
             self.calls
                 .push(RawCall::Chain(chain, span_loc(self.rel_path, mc)));
@@ -518,12 +545,21 @@ impl<'ast> Visit<'ast> for BodyCallVisitor<'_> {
                     self.calls.push(RawCall::AssocCall {
                         type_name: owner,
                         method,
+                        has_permit: args_contain_permit(&call.args),
                         loc: span_loc(self.rel_path, call),
                     });
                 }
             }
         }
         syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_macro(&mut self, em: &'ast syn::ExprMacro) {
+        // Parse comma-separated expressions inside macros like `exec_mutation_rejected!(Payload, Type, ctx, app.credit().foo(...))`
+        for expr in parse_macro_arg_exprs(&em.mac.tokens) {
+            self.visit_expr(&expr);
+        }
+        syn::visit::visit_expr_macro(self, em);
     }
 
     fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {}
@@ -788,7 +824,11 @@ fn extract_receiver_chain_inner(expr: &syn::Expr, allow_bare_var: bool) -> Optio
                     } else {
                         ReceiverBase::Var(ident)
                     };
-                    return Some(RawChain { base, steps });
+                    return Some(RawChain {
+                        base,
+                        steps,
+                        has_permit: false,
+                    });
                 }
                 return None;
             }
@@ -804,6 +844,18 @@ pub fn unwrap_core_type_ident(ty: &syn::Type) -> Option<String> {
         syn::Type::Group(g) => unwrap_core_type_ident(&g.elem),
         syn::Type::Slice(s) => unwrap_core_type_ident(&s.elem),
         syn::Type::Tuple(t) => t.elems.iter().find_map(unwrap_core_type_ident),
+        syn::Type::TraitObject(to) => to.bounds.iter().find_map(|b| match b {
+            syn::TypeParamBound::Trait(tb) => {
+                let seg = tb.path.segments.last()?;
+                let name = seg.ident.to_string();
+                if looks_like_type_name(&name) {
+                    Some(name)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }),
         syn::Type::ImplTrait(it) => {
             for bound in &it.bounds {
                 if let syn::TypeParamBound::Trait(tb) = bound
@@ -850,13 +902,19 @@ pub fn unwrap_core_type_ident(ty: &syn::Type) -> Option<String> {
                     | "RwLock"
                     | "Mutex"
                     | "EntityEvents"
+                    | "Extension"
             ) && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
             {
                 for arg in &ab.args {
-                    if let syn::GenericArgument::Type(inner) = arg
-                        && let Some(inner_id) = unwrap_core_type_ident(inner)
-                    {
-                        return Some(inner_id);
+                    if let syn::GenericArgument::Type(inner) = arg {
+                        let res = unwrap_core_type_ident(inner);
+                        if name == "Result" {
+                            // Never fall through to the `E` error type parameter of `Result<T, E>`!
+                            return res;
+                        }
+                        if res.is_some() {
+                            return res;
+                        }
                     }
                 }
             }
@@ -1358,4 +1416,75 @@ fn extract_target_event_variants(
     }
     .visit_expr(expr);
     res
+}
+
+fn args_contain_permit(args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>) -> bool {
+    struct PermitFinder(bool);
+    impl<'ast> Visit<'ast> for PermitFinder {
+        fn visit_expr_method_call(&mut self, mc: &'ast syn::ExprMethodCall) {
+            if mc.method == "permit" {
+                self.0 = true;
+                return;
+            }
+            syn::visit::visit_expr_method_call(self, mc);
+        }
+        fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+            if p.path.segments.last().is_some_and(|s| s.ident == "permit") {
+                self.0 = true;
+                return;
+            }
+            syn::visit::visit_expr_path(self, p);
+        }
+    }
+    let mut f = PermitFinder(false);
+    for a in args {
+        f.visit_expr(a);
+        if f.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_macro_arg_exprs(tokens: &proc_macro2::TokenStream) -> Vec<syn::Expr> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for tt in tokens.clone() {
+        let is_comma = matches!(&tt, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',');
+        if is_comma {
+            if !cur.is_empty() {
+                let ts: proc_macro2::TokenStream = cur.drain(..).collect();
+                if let Ok(expr) = syn::parse2::<syn::Expr>(ts) {
+                    out.push(expr);
+                }
+            }
+        } else {
+            cur.push(tt);
+        }
+    }
+    if !cur.is_empty() {
+        let ts: proc_macro2::TokenStream = cur.into_iter().collect();
+        if let Ok(expr) = syn::parse2::<syn::Expr>(ts) {
+            out.push(expr);
+        }
+    }
+    out
+}
+
+fn collect_mod_type_aliases(items: &[syn::Item], out: &mut Vec<(String, String)>) {
+    for item in items {
+        match item {
+            syn::Item::Type(t) if !is_cfg_test(&t.attrs) => {
+                if let Some(target) = unwrap_core_type_ident(&t.ty) {
+                    out.push((t.ident.to_string(), target));
+                }
+            }
+            syn::Item::Mod(m) if !is_cfg_test(&m.attrs) => {
+                if let Some((_, sub_items)) = &m.content {
+                    collect_mod_type_aliases(sub_items, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }

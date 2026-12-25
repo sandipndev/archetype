@@ -41,9 +41,11 @@ import {
 } from "./atlasIndex";
 import { CallGraphTree } from "./CallGraphTree";
 import {
+  buildEntrypointForwardTree,
   buildForwardExecutionTree,
   buildReverseCalledByTree,
   effectHostLabel,
+  entrypointKindLabel,
   formatEffectAuthz,
 } from "./callGraph";
 import {
@@ -130,6 +132,8 @@ function routeToHash(r: Route): string {
     return `#/service/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
   if (r.view === "effect")
     return `#/effect/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
+  if (r.view === "entrypoint")
+    return `#/entrypoint/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
   if (r.view === "plan") return `#/plan/${encodeURIComponent(r.name)}`;
   if (r.view === "value")
     return `#/value/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
@@ -155,6 +159,8 @@ function parseHash(): Route | null {
     return { view: "service", crate: parts[1], name: parts[2] };
   if (parts[0] === "effect" && parts[1] && parts[2])
     return { view: "effect", crate: parts[1], name: parts[2] };
+  if (parts[0] === "entrypoint" && parts[1] && parts[2])
+    return { view: "entrypoint", crate: parts[1], name: parts[2] };
   if (parts[0] === "plan" && parts[1]) return { view: "plan", name: parts[1] };
   if (parts[0] === "value" && parts[1] && parts[2])
     return { view: "value", crate: parts[1], name: parts[2] };
@@ -166,6 +172,7 @@ function parseHash(): Route | null {
       "entities",
       "services",
       "effects",
+      "entrypoints",
       "plans",
       "values",
       "events",
@@ -568,6 +575,9 @@ export function AtlasIde(props: {
 
   const navTabs = createMemo(() => [
     { id: "landscape" as const, label: "Landscape", cnt: idx().summary.crates },
+    ...(idx().summary.entrypoints > 0
+      ? [{ id: "entrypoints" as const, label: "API", cnt: idx().summary.entrypoints }]
+      : []),
     { id: "entities" as const, label: "Entities", cnt: idx().summary.entities },
     ...(idx().summary.services > 0
       ? [{ id: "services" as const, label: "Services", cnt: idx().summary.services }]
@@ -609,7 +619,21 @@ export function AtlasIde(props: {
 
   function resolveCallerTarget(
     u: EntityCaller,
-  ): { kind: "service" | "effect"; crate: string; name: string; focusFn?: string } | null {
+  ): {
+    kind: "service" | "effect" | "entrypoint";
+    crate: string;
+    name: string;
+    focusFn?: string;
+  } | null {
+    if (
+      (u.caller_kind === "gql_mutation" ||
+        u.caller_kind === "gql_query" ||
+        u.caller_kind === "gql_subscription" ||
+        u.caller_kind === "http_route") &&
+      idx().entrypointByKey.has(`${u.caller_crate}::${u.caller_name}`)
+    ) {
+      return { kind: "entrypoint", crate: u.caller_crate, name: u.caller_name };
+    }
     const sep = u.caller_name.indexOf("::");
     const owner = sep >= 0 ? u.caller_name.slice(0, sep) : u.caller_name;
     const fnName = sep >= 0 ? u.caller_name.slice(sep + 2) : undefined;
@@ -4213,23 +4237,31 @@ export function AtlasIde(props: {
                                     class="font-medium hover:underline cursor-pointer text-left"
                                     style={{
                                       color:
-                                        tgt().kind === "effect"
-                                          ? "var(--c-effect)"
-                                          : "var(--c-service)",
+                                        tgt().kind === "entrypoint"
+                                          ? "var(--accent)"
+                                          : tgt().kind === "effect"
+                                            ? "var(--c-effect)"
+                                            : "var(--c-service)",
                                     }}
                                     onClick={() =>
-                                      tgt().kind === "effect"
+                                      tgt().kind === "entrypoint"
                                         ? navigate({
-                                            view: "effect",
+                                            view: "entrypoint",
                                             crate: tgt().crate,
                                             name: tgt().name,
                                           })
-                                        : navigate({
-                                            view: "service",
-                                            crate: tgt().crate,
-                                            name: tgt().name,
-                                            focusFn: tgt().focusFn,
-                                          })
+                                        : tgt().kind === "effect"
+                                          ? navigate({
+                                              view: "effect",
+                                              crate: tgt().crate,
+                                              name: tgt().name,
+                                            })
+                                          : navigate({
+                                              view: "service",
+                                              crate: tgt().crate,
+                                              name: tgt().name,
+                                              focusFn: tgt().focusFn,
+                                            })
                                     }
                                   >
                                     {u.caller_name}
@@ -4452,6 +4484,303 @@ export function AtlasIde(props: {
               );
             }}
           </For>
+        </div>
+      </div>
+    );
+  }
+
+  function EntrypointView(p: { crateName: string; name: string }) {
+    const ep = createMemo(() => idx().entrypointByKey.get(`${p.crateName}::${p.name}`));
+    const [treeMode, setTreeMode] = createSignal<"tree" | "direct">("tree");
+    const [collapseAgg, setCollapseAgg] = createSignal(true);
+    const [srcOpen, setSrcOpen] = createSignal(false);
+
+    return (
+      <Show when={ep()} fallback={<div class="mono">Entrypoint not found</div>}>
+        {(iep) => {
+          const m = () => iep().model;
+          const smKey = () => `entrypoint:${iep().crateName}::${m().name}`;
+          const loc = () => sm().entrypoint(iep().crateName, m().name);
+          const src = () => props.payload.sources?.[smKey()] ?? null;
+          const fwdTree = createMemo(() =>
+            buildEntrypointForwardTree(idx(), iep(), { collapseAggregates: collapseAgg() }),
+          );
+
+          return (
+            <div>
+              <div class="pb-3.5 mb-5 border-b">
+                <div class="flex items-start justify-between gap-2 flex-wrap">
+                  <div class="flex items-baseline flex-wrap gap-2 mono">
+                    <span class="text-[14px] font-semibold" style={{ color: "var(--c-kw)" }}>
+                      {entrypointKindLabel(m().kind)}
+                    </span>
+                    <span
+                      class="text-[19px] sm:text-[20px] font-bold tracking-tight break-words"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      {m().name}
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <SourceLinks payload={props.payload} loc={loc()} />
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 mt-2 mono text-[11px]">
+                  <button
+                    type="button"
+                    class="d-badge cursor-pointer hover:border-[var(--accent)]"
+                    onClick={() => navigate({ view: "crate", crate: iep().crateName })}
+                  >
+                    {iep().crateName}
+                  </button>
+                  <span class="d-badge">{entrypointKindLabel(m().kind)}</span>
+                </div>
+              </div>
+
+              <section class="mb-5">
+                <div class="rounded-md border bg-[var(--background)] p-3 flex flex-col gap-2 mono text-[11.5px]">
+                  <FnSignature
+                    vis=""
+                    name={m().name}
+                    nameColor="var(--accent)"
+                    params={m().params ?? []}
+                    returnType={m().return_type}
+                  />
+                  <Show when={(m().events?.length ?? 0) > 0}>
+                    <div class="rule-row pt-1.5 border-t">
+                      <span class="rule-tag">subscribes</span>
+                      <div class="flex flex-wrap gap-1.5 min-w-0">
+                        <For each={m().events}>
+                          {(evName) => {
+                            const tail = evName.split("::").pop() ?? evName;
+                            const pub =
+                              idx().publishersByPublicEvent.get(evName)?.[0] ??
+                              idx().publishersByPublicEvent.get(tail)?.[0];
+                            return (
+                              <Show
+                                when={pub}
+                                fallback={<span class="d-badge event">{evName}</span>}
+                              >
+                                {(pHit) => (
+                                  <button
+                                    type="button"
+                                    class="d-badge event cursor-pointer hover:border-[var(--accent)]"
+                                    onClick={() =>
+                                      navigate({
+                                        view: "entity",
+                                        crate: pHit().entity.crateName,
+                                        name: pHit().entity.model.name,
+                                        focusEvent: pHit().sourceEvent,
+                                      })
+                                    }
+                                  >
+                                    {evName}
+                                  </button>
+                                )}
+                              </Show>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+              </section>
+
+              <section class="mb-6">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 mb-2.5 border-b">
+                  <div class="flex items-center gap-2 font-bold text-[13.5px]">
+                    <span>End-to-End Call Graph</span>
+                    <span class="mono text-[11px] font-medium text-[var(--subtle)]">
+                      {iep().stepCount} direct target{iep().stepCount === 1 ? "" : "s"}
+                    </span>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5 mono text-[11px]">
+                    <div class="inline-flex p-0.5 rounded border bg-[var(--surface)]">
+                      <button
+                        type="button"
+                        class={`px-2 py-0.5 rounded cursor-pointer ${treeMode() === "tree" ? "bg-[var(--background)] font-semibold text-[var(--foreground)]" : "text-[var(--muted-foreground)]"}`}
+                        onClick={() => setTreeMode("tree")}
+                      >
+                        Call Graph
+                      </button>
+                      <button
+                        type="button"
+                        class={`px-2 py-0.5 rounded cursor-pointer ${treeMode() === "direct" ? "bg-[var(--background)] font-semibold text-[var(--foreground)]" : "text-[var(--muted-foreground)]"}`}
+                        onClick={() => setTreeMode("direct")}
+                      >
+                        Direct Targets
+                      </button>
+                    </div>
+                    <Show when={treeMode() === "tree"}>
+                      <button
+                        type="button"
+                        class={`disclosure-btn ${collapseAgg() ? "open" : ""}`}
+                        onClick={() => setCollapseAgg((v) => !v)}
+                      >
+                        {collapseAgg() ? "Compact" : "All hops"}
+                      </button>
+                    </Show>
+                    <Show when={src()}>
+                      <button
+                        type="button"
+                        class={`disclosure-btn ${srcOpen() ? "open" : ""}`}
+                        onClick={() => setSrcOpen((v) => !v)}
+                      >
+                        <span>{srcOpen() ? "▾" : "▸"}</span>
+                        <span>Source</span>
+                      </button>
+                    </Show>
+                  </div>
+                </div>
+
+                <Show
+                  when={treeMode() === "tree"}
+                  fallback={
+                    <div class="rounded-md border bg-[var(--background)] px-2.5 sm:px-3 py-2 flex flex-col gap-0.5">
+                      <For
+                        each={m().steps ?? []}
+                        fallback={
+                          <span class="mono text-[11px] text-[var(--subtle)]">
+                            no resolved domain targets
+                          </span>
+                        }
+                      >
+                        {(st, i) => (
+                          <ServiceStepRow
+                            step={st}
+                            currentCrate={iep().crateName}
+                            index={i()}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  }
+                >
+                  <div class="rounded-md border bg-[var(--background)] p-2.5 sm:p-3">
+                    <CallGraphTree
+                      nodes={fwdTree()}
+                      direction="down"
+                      onNavigate={navigate}
+                      emptyText="no resolved domain targets"
+                    />
+                  </div>
+                </Show>
+              </section>
+
+              <Show when={srcOpen() && src()}>
+                <section class="mb-6">
+                  <SourceCodeViewer code={src()!} startLine={loc()?.start_line ?? 1} />
+                </section>
+              </Show>
+            </div>
+          );
+        }}
+      </Show>
+    );
+  }
+
+  function EntrypointsCatalogue() {
+    const serverCrates = createMemo(() =>
+      Array.from(new Set(idx().entrypoints.map((e) => e.crateName))).sort(),
+    );
+    const rows = createMemo(() => {
+      const q = catQ().trim().toLowerCase();
+      const cr = catCrate();
+      const ex = catExtra();
+      return idx().entrypoints.filter((ep) => {
+        if (cr !== "all" && ep.crateName !== cr) return false;
+        if (ex !== "all" && ep.model.kind !== ex) return false;
+        if (
+          q &&
+          !`${ep.model.name} ${ep.crateName} ${ep.model.kind} ${ep.model.return_type} ${(ep.model.steps ?? []).map((s) => `${s.target} ${s.method}`).join(" ")}`
+            .toLowerCase()
+            .includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      });
+    });
+
+    return (
+      <div>
+        <div class="pb-3 mb-4 border-b flex items-baseline justify-between gap-2">
+          <h1 class="text-[19px] font-bold tracking-tight">API Entrypoints</h1>
+          <span class="mono text-[11.5px] text-[var(--subtle)]">
+            {rows().length} / {idx().entrypoints.length}
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 mb-4 mono text-[11.5px]">
+          <input
+            type="text"
+            placeholder="Filter mutations, queries, webhooks, targets..."
+            value={catQ()}
+            onInput={(e) => setCatQ(e.currentTarget.value)}
+            class="h-8 px-2.5 rounded border bg-[var(--background)] flex-1 min-w-[200px]"
+          />
+          <select
+            value={catCrate()}
+            onChange={(e) => setCatCrate(e.currentTarget.value)}
+            class="h-8 px-2 rounded border bg-[var(--background)]"
+          >
+            <option value="all">All servers</option>
+            <For each={serverCrates()}>{(c) => <option value={c}>{c}</option>}</For>
+          </select>
+          <select
+            value={catExtra()}
+            onChange={(e) => setCatExtra(e.currentTarget.value)}
+            class="h-8 px-2 rounded border bg-[var(--background)]"
+          >
+            <option value="all">All kinds</option>
+            <option value="gql_mutation">GraphQL Mutation</option>
+            <option value="gql_query">GraphQL Query</option>
+            <option value="gql_subscription">GraphQL Subscription</option>
+            <option value="http_route">HTTP Route</option>
+          </select>
+        </div>
+        <div class="rounded-md border overflow-x-auto bg-[var(--background)]">
+          <table class="w-full text-left mono text-[11.5px] border-collapse">
+            <thead>
+              <tr class="border-b bg-[var(--surface)] text-[10.5px] text-[var(--subtle)] uppercase">
+                <th class="py-2 px-2.5">Kind</th>
+                <th class="py-2 px-2.5">Entrypoint</th>
+                <th class="py-2 px-2.5">Server</th>
+                <th class="py-2 px-2.5">Targets</th>
+              </tr>
+            </thead>
+            <tbody>
+              <For each={rows()}>
+                {(ep) => (
+                  <tr
+                    class="border-b last:border-b-0 hover:bg-[var(--hover-bg)] cursor-pointer"
+                    onClick={() =>
+                      navigate({ view: "entrypoint", crate: ep.crateName, name: ep.model.name })
+                    }
+                  >
+                    <td class="py-1.5 px-2.5 whitespace-nowrap">
+                      <span class="d-badge">{entrypointKindLabel(ep.model.kind)}</span>
+                    </td>
+                    <td class="py-1.5 px-2.5 font-semibold" style={{ color: "var(--accent)" }}>
+                      {ep.model.name}
+                    </td>
+                    <td class="py-1.5 px-2.5 text-[var(--subtle)] whitespace-nowrap">
+                      {ep.crateName}
+                    </td>
+                    <td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">
+                      {(ep.model.steps ?? [])
+                        .slice(0, 2)
+                        .map((s) => `${s.target}::${s.method}`)
+                        .join(", ") || "—"}
+                      {(ep.model.steps?.length ?? 0) > 2
+                        ? ` +${ep.model.steps!.length - 2}`
+                        : ""}
+                    </td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
         </div>
       </div>
     );
@@ -6203,6 +6532,8 @@ export function AtlasIde(props: {
                   return <ServiceView crateName={r.crate} serviceName={r.name} />;
                 case "effect":
                   return <EffectView crateName={r.crate} effectName={r.name} />;
+                case "entrypoint":
+                  return <EntrypointView crateName={r.crate} name={r.name} />;
                 case "plan":
                   return <PlanView planName={r.name} />;
                 case "value":
@@ -6217,6 +6548,8 @@ export function AtlasIde(props: {
                   return <ServicesCatalogue />;
                 case "effects":
                   return <EffectsCatalogue />;
+                case "entrypoints":
+                  return <EntrypointsCatalogue />;
                 case "plans":
                   return <PlansCatalogue />;
                 case "values":

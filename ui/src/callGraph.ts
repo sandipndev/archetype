@@ -1,11 +1,27 @@
-import type { AtlasIndex, IndexedEffect, Route } from "./atlasIndex";
+import type { AtlasIndex, IndexedEffect, IndexedEntrypoint, Route } from "./atlasIndex";
 import type {
   EffectAuthz,
   EffectHostKind,
   EffectTrigger,
   EntityCaller,
+  EntrypointKind,
   ServiceCallStep,
 } from "./types";
+
+export function entrypointKindLabel(kind: EntrypointKind | string): string {
+  switch (kind) {
+    case "gql_mutation":
+      return "gql mutation";
+    case "gql_query":
+      return "gql query";
+    case "gql_subscription":
+      return "gql sub";
+    case "http_route":
+      return "http";
+    default:
+      return kind.replace(/_/g, " ");
+  }
+}
 
 export function formatEffectAuthz(a: EffectAuthz): string {
   if (a.actor) return `${a.kind}(${a.actor})`;
@@ -31,6 +47,7 @@ export function effectHostLabel(host: EffectHostKind): string {
 export interface CallGraphNode {
   id: string;
   kind:
+    | "entrypoint"
     | "effect"
     | "service"
     | "entity"
@@ -39,6 +56,7 @@ export interface CallGraphNode {
     | "ledger"
     | "spawn"
     | "wake"
+    | "external_io"
     | "caller";
   badge: string;
   crateName?: string;
@@ -176,6 +194,28 @@ export function buildReverseCalledByTree(
 
       const nextPath = new Set(pathSeen);
       nextPath.add(dedupKey);
+
+      // 0. Check if caller is a modeled Ingress Entrypoint (GraphQL / HTTP)
+      if (
+        u.caller_kind === "gql_mutation" ||
+        u.caller_kind === "gql_query" ||
+        u.caller_kind === "gql_subscription" ||
+        u.caller_kind === "http_route"
+      ) {
+        const iep = idx.entrypointByKey.get(`${u.caller_crate}::${u.caller_name}`);
+        out.push({
+          id: dedupKey,
+          kind: "entrypoint",
+          badge: entrypointKindLabel(u.caller_kind),
+          crateName: u.caller_crate,
+          label: u.caller_name,
+          route: iep
+            ? { view: "entrypoint", crate: iep.crateName, name: iep.model.name }
+            : undefined,
+          children: [],
+        });
+        continue;
+      }
 
       // 1. Check if caller is a modeled Effect
       const effName = u.caller_name.includes("::")
@@ -338,6 +378,13 @@ export function buildForwardExecutionTree(
                 const effNodeKey = `trig_eff|${hit.effect.key}`;
                 if (seenEff.has(effNodeKey) || nextPath.has(effNodeKey)) continue;
                 seenEff.add(effNodeKey);
+                let trigChildren: CallGraphNode[] = [];
+                if (depth + 1 < maxDepth) {
+                  const trigPath = new Set(nextPath);
+                  trigPath.add(effNodeKey);
+                  const allSteps = (hit.effect.model.stages ?? []).flatMap((s) => s.steps ?? []);
+                  trigChildren = expandSteps(hit.effect.crateName, allSteps, depth + 2, trigPath);
+                }
                 triggeredNodes.push({
                   id: `${evNodeId}|${effNodeKey}`,
                   kind: "effect",
@@ -351,7 +398,7 @@ export function buildForwardExecutionTree(
                     crate: hit.effect.crateName,
                     name: hit.effect.model.name,
                   },
-                  children: [],
+                  children: trigChildren,
                 });
               }
             }
@@ -404,18 +451,40 @@ export function buildForwardExecutionTree(
 
       if (st.kind === "job_spawn" || st.kind === "sub_effect_call") {
         const targetEff = idx.effectByKey.get(`${tc}::${st.target}`);
+        const effNodeKey = targetEff ? `trig_eff|${targetEff.key}` : nodeKey;
+        let effChildren: CallGraphNode[] = [];
+        let effAuthz: string[] | undefined;
+        if (targetEff && depth < maxDepth && !nextPath.has(effNodeKey)) {
+          const effPath = new Set(nextPath);
+          effPath.add(effNodeKey);
+          effAuthz = Array.from(
+            new Set(
+              (targetEff.model.stages ?? [])
+                .flatMap((s) => s.authz ?? [])
+                .map(formatEffectAuthz),
+            ),
+          );
+          const allTargetSteps = (targetEff.model.stages ?? []).flatMap((s) => s.steps ?? []);
+          effChildren = expandSteps(targetEff.crateName, allTargetSteps, depth + 1, effPath);
+        }
         out.push({
           id: nodeKey,
           kind: st.kind === "job_spawn" ? "spawn" : "effect",
-          badge: st.kind === "job_spawn" ? "async spawn" : "sub-effect",
+          badge:
+            st.kind === "job_spawn"
+              ? `async · ${targetEff ? effectHostLabel(targetEff.model.host) : "spawn"}`
+              : targetEff
+                ? `${effectHostLabel(targetEff.model.host)} · ${targetEff.model.io}`
+                : "sub-effect",
           crateName: tc,
           label: targetEff ? targetEff.model.name : `${st.target}::${st.method}`,
-          sublabel: targetEff ? `${effectHostLabel(targetEff.model.host)} · ${targetEff.model.io}` : undefined,
+          sublabel: targetEff?.model.effect_name ?? undefined,
+          authz: effAuthz,
           isAsync: st.kind === "job_spawn",
           route: targetEff
             ? { view: "effect", crate: targetEff.crateName, name: targetEff.model.name }
             : undefined,
-          children: [],
+          children: effChildren,
         });
         continue;
       }
@@ -427,6 +496,18 @@ export function buildForwardExecutionTree(
           badge: "wake",
           label: st.method,
           isAsync: true,
+          children: [],
+        });
+        continue;
+      }
+
+      if (st.kind === "external_io") {
+        out.push({
+          id: nodeKey,
+          kind: "external_io",
+          badge: "external io",
+          crateName: st.target_crate ?? undefined,
+          label: `${st.target}::${st.method}`,
           children: [],
         });
         continue;
@@ -481,4 +562,38 @@ export function buildForwardExecutionTree(
   }
 
   return stages;
+}
+
+/**
+ * Walk the ENTIRE end-to-end forward DAG from a GraphQL Mutation/Query/Subscription or HTTP Route:
+ * Entrypoint -> Effect [Sync/Job + Authz] -> Service -> Entity -> Emitted Event -> (async) Triggered Effects -> [io] External Clients.
+ */
+export function buildEntrypointForwardTree(
+  idx: AtlasIndex,
+  iep: IndexedEntrypoint,
+  opts: { collapseAggregates?: boolean; maxDepth?: number } = {},
+): CallGraphNode[] {
+  const maxDepth = opts.maxDepth ?? 6;
+  const collapseAgg = opts.collapseAggregates ?? true;
+
+  const syntheticEffect: IndexedEffect = {
+    crateName: iep.crateName,
+    key: `ep|${iep.key}`,
+    model: {
+      name: iep.model.name,
+      vis: "pub",
+      host: "synchronous",
+      io: "db_only",
+      pause: "never_pauses",
+      stages: [{ kind: "tx", steps: iep.model.steps ?? [] }],
+    },
+    stepCount: iep.stepCount,
+    authzCount: 0,
+  };
+
+  const stages = buildForwardExecutionTree(idx, syntheticEffect, {
+    collapseAggregates: collapseAgg,
+    maxDepth,
+  });
+  return stages.flatMap((s) => s.nodes);
 }

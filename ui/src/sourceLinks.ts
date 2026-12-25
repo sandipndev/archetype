@@ -260,6 +260,10 @@ export class SourceMapIndex {
     return this.get(`plan::${planName}`);
   }
 
+  entrypoint(crateName: string, name: string): SourceLoc | null {
+    return this.get(`entrypoint:${crateName}::${name}`);
+  }
+
   table(tableName: string): SourceLoc | null {
     return this.get(`table::${tableName}`);
   }

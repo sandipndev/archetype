@@ -208,6 +208,7 @@ pub fn attach_entity_callers(
                     type_name,
                     method,
                     loc,
+                    ..
                 } => {
                     if let Some((tc, real_ty)) = ctx.resolve_type(cname, type_name, &fact.imports) {
                         if let Some(ename) = builder_to_entity.get(&(tc.clone(), real_ty.clone())) {

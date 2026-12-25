@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use archetype_hooks::callers::{
     ChainStep, FnCallFact, RawCall, RawChain, ReceiverBase, StructTypeFact,
 };
+use archetype_hooks::ingress::ExternalIoMethodFact;
 use archetype_hooks::services::{ServiceDefFact, ServiceImplFact, ServiceMethodFact};
 use archetype_ir::{
     DomainAtlas, EntityCaller, ServiceCallStep, ServiceCtxKind, ServiceDepKind, ServiceDepModel,
@@ -18,6 +19,7 @@ pub fn attach_services(
     struct_types: &[(String, StructTypeFact)],
     type_aliases: &[(String, String, String)],
     fn_calls: &[(String, FnCallFact)],
+    external_io_methods: &[(String, ExternalIoMethodFact)],
     service_defs: Vec<(String, ServiceDefFact)>,
     service_impls: Vec<(String, ServiceImplFact)>,
 ) {
@@ -237,6 +239,13 @@ pub fn attach_services(
         service_all_methods.insert(key.clone(), all_methods);
     }
 
+    let mut ext_io_set: BTreeSet<(String, Option<String>, String)> = BTreeSet::new();
+    let mut ext_io_crates: BTreeSet<String> = BTreeSet::new();
+    for (ec, ef) in external_io_methods {
+        ext_io_crates.insert(ec.clone());
+        ext_io_set.insert((ec.clone(), ef.owner_type.clone(), ef.fn_name.clone()));
+    }
+
     let rctx = SvcResolveCtx {
         crate_deps,
         struct_fields: &struct_fields,
@@ -249,6 +258,8 @@ pub fn attach_services(
         builder_to_entity: &builder_to_entity,
         service_set: &service_set,
         service_public_methods: &service_public_methods,
+        ext_io_set: &ext_io_set,
+        ext_io_crates: &ext_io_crates,
         method_ret: &method_ret,
         free_fn_ret: &free_fn_ret,
         fn_call_by_method: &fn_call_by_method,
@@ -511,6 +522,8 @@ struct SvcResolveCtx<'a> {
     builder_to_entity: &'a BTreeMap<(String, String), String>,
     service_set: &'a BTreeSet<(String, String)>,
     service_public_methods: &'a BTreeMap<(String, String), BTreeMap<String, bool>>,
+    ext_io_set: &'a BTreeSet<(String, Option<String>, String)>,
+    ext_io_crates: &'a BTreeSet<String>,
     method_ret: &'a BTreeMap<(String, String, String), String>,
     free_fn_ret: &'a BTreeMap<(String, String), String>,
     fn_call_by_method: &'a BTreeMap<(String, String, String), &'a FnCallFact>,
@@ -807,7 +820,8 @@ impl SvcResolveCtx<'_> {
             },
         };
 
-        for step in &chain.steps {
+        for (step_idx, step) in chain.steps.iter().enumerate() {
+            let is_last_step = step_idx + 1 == chain.steps.len();
             match step {
                 ChainStep::Field(f) => {
                     let Some(next_ty) = self.lookup_field(&cur_crate, &cur_ty, f) else {
@@ -1007,7 +1021,30 @@ impl SvcResolveCtx<'_> {
                         return;
                     }
 
-                    // 6. Generic chain step (e.g. getter returning a sub-service or repo)
+                    // 6. Structural External I/O (`IoPermit`-gated lib method or `.permit()` call on external client)
+                    if (self.ext_io_crates.contains(&cur_crate)
+                        && (self.ext_io_set.contains(&(
+                            cur_crate.clone(),
+                            Some(cur_ty.clone()),
+                            name.clone(),
+                        )) || chain.has_permit))
+                        || (is_last_step
+                            && chain.has_permit
+                            && is_external_io_receiver(&cur_ty, name))
+                    {
+                        push_unique(
+                            out,
+                            ServiceCallStep {
+                                kind: ServiceStepKind::ExternalIo,
+                                target_crate: target_crate.clone(),
+                                target: cur_ty.clone(),
+                                method: name.clone(),
+                            },
+                        );
+                        return;
+                    }
+
+                    // 7. Generic chain step (e.g. getter returning a sub-service or repo)
                     if let Some(ret) = self.method_ret.get(&(
                         cur_crate.clone(),
                         cur_ty.clone(),
@@ -1096,6 +1133,47 @@ fn push_unique(vec: &mut Vec<ServiceCallStep>, item: ServiceCallStep) {
     if !vec.contains(&item) {
         vec.push(item);
     }
+}
+
+pub(crate) fn is_external_io_receiver(ty: &str, method: &str) -> bool {
+    if matches!(
+        method,
+        "state" | "permit" | "new" | "clone" | "into" | "from" | "as_ref"
+    ) {
+        return false;
+    }
+    if ty.ends_with("Fault")
+        || ty.ends_with("Error")
+        || ty.ends_with("Rejection")
+        || ty.ends_with("Fail")
+    {
+        return false;
+    }
+    !matches!(
+        ty,
+        "UseCase"
+            | "InternalUseCase"
+            | "Run"
+            | "IoStage"
+            | "TxStage"
+            | "AuthedIoCtx"
+            | "AuthedWriteCtx"
+            | "AuthedQueryCtx"
+            | "EodPhase"
+            | "PiiErasurePhase"
+            | "PhaseSpawner"
+            | "JobEffect"
+            | "InboxEffect"
+            | "SweepEffect"
+            | "BatchEffect"
+            | "SynchronousEffect"
+            | "KeyedSubscriptions"
+            | "Outbox"
+            | "Jobs"
+            | "Actor"
+            | "Op"
+            | "ClockHandle"
+    )
 }
 
 fn is_passthrough_method(name: &str) -> bool {

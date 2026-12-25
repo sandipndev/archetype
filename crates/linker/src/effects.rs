@@ -8,6 +8,7 @@ use archetype_hooks::effects::{
     HandleTypeAliasFact, HostRegFact, JobArgsFact, PhaseDefFact, PlanBuilderFact, PlanCallFact,
     SweepImplFact, TriggerImplFact, TriggerRegFact,
 };
+use archetype_hooks::ingress::ExternalIoMethodFact;
 use archetype_ir::{
     DomainAtlas, EffectHostKind, EffectHostMeta, EffectIo, EffectModel, EffectPause, EffectStage,
     EffectStageKind, EffectTrigger, EntityCaller, PlanPhaseModel, ProcessPlanModel,
@@ -23,6 +24,7 @@ pub fn attach_effects(
     struct_types: &[(String, StructTypeFact)],
     type_aliases: &[(String, String, String)],
     fn_calls: &[(String, FnCallFact)],
+    external_io_methods: &[(String, ExternalIoMethodFact)],
     effect_impls: Vec<(String, EffectImplFact)>,
     sweep_impls: Vec<(String, SweepImplFact)>,
     job_args: Vec<(String, JobArgsFact)>,
@@ -37,7 +39,7 @@ pub fn attach_effects(
     phase_defs: Vec<(String, PhaseDefFact)>,
     plan_builders: Vec<(String, PlanBuilderFact)>,
     plan_calls: Vec<(String, PlanCallFact)>,
-) {
+) -> BTreeMap<(String, String, String), (String, String)> {
     // 1. Build global type resolution tables
     let mut struct_fields: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
     let mut deref_targets: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -629,6 +631,13 @@ pub fn attach_effects(
         }
     }
 
+    let mut ext_io_set: BTreeSet<(String, Option<String>, String)> = BTreeSet::new();
+    let mut ext_io_crates: BTreeSet<String> = BTreeSet::new();
+    for (ec, ef) in external_io_methods {
+        ext_io_crates.insert(ec.clone());
+        ext_io_set.insert((ec.clone(), ef.owner_type.clone(), ef.fn_name.clone()));
+    }
+
     let rctx = EffResolveCtx {
         crate_deps,
         struct_fields: &struct_fields,
@@ -641,6 +650,8 @@ pub fn attach_effects(
         builder_to_entity: &builder_to_entity,
         service_set: &service_set,
         service_public_methods: &service_public_methods,
+        ext_io_set: &ext_io_set,
+        ext_io_crates: &ext_io_crates,
         eff_facts: &eff_facts,
         eff_by_short: &eff_by_short,
         handle_field_to_effect: &handle_field_to_effect,
@@ -1300,6 +1311,8 @@ pub fn attach_effects(
             cm.effects.insert(ename, eff);
         }
     }
+
+    handle_field_to_effect
 }
 
 struct EffResolveCtx<'a> {
@@ -1314,6 +1327,8 @@ struct EffResolveCtx<'a> {
     builder_to_entity: &'a BTreeMap<(String, String), String>,
     service_set: &'a BTreeSet<(String, String)>,
     service_public_methods: &'a BTreeMap<(String, String), BTreeSet<String>>,
+    ext_io_set: &'a BTreeSet<(String, Option<String>, String)>,
+    ext_io_crates: &'a BTreeSet<String>,
     eff_facts: &'a BTreeMap<(String, String), EffectImplFact>,
     eff_by_short: &'a BTreeMap<String, Vec<String>>,
     handle_field_to_effect: &'a BTreeMap<(String, String, String), (String, String)>,
@@ -1556,6 +1571,7 @@ impl EffResolveCtx<'_> {
                 RawCall::AssocCall {
                     type_name,
                     method,
+                    has_permit,
                     loc,
                 } => {
                     if let Some((tc, real_ty)) = self.resolve_type(cname, type_name, &fact.imports)
@@ -1583,6 +1599,22 @@ impl EffResolveCtx<'_> {
                                 loc.start_line,
                                 ServiceCallStep {
                                     kind,
+                                    target_crate,
+                                    target: real_ty,
+                                    method: method.clone(),
+                                },
+                            ));
+                        } else if (*has_permit && self.ext_io_crates.contains(&tc))
+                            || self.ext_io_set.contains(&(
+                                tc.clone(),
+                                Some(real_ty.clone()),
+                                method.clone(),
+                            ))
+                        {
+                            out.push((
+                                loc.start_line,
+                                ServiceCallStep {
+                                    kind: ServiceStepKind::ExternalIo,
                                     target_crate,
                                     target: real_ty,
                                     method: method.clone(),
@@ -1677,7 +1709,8 @@ impl EffResolveCtx<'_> {
             },
         };
 
-        for step in &chain.steps {
+        for (step_idx, step) in chain.steps.iter().enumerate() {
+            let is_last_step = step_idx + 1 == chain.steps.len();
             match step {
                 ChainStep::Field(f) => {
                     let Some(next_ty) = self.lookup_field(&cur_crate, &cur_ty, f) else {
@@ -1862,6 +1895,29 @@ impl EffResolveCtx<'_> {
                         {
                             out.push((line, st));
                         }
+                        return;
+                    }
+
+                    // Structural External I/O (`IoPermit`-gated lib method or `.permit()` call on external client)
+                    if (self.ext_io_crates.contains(&cur_crate)
+                        && (self.ext_io_set.contains(&(
+                            cur_crate.clone(),
+                            Some(cur_ty.clone()),
+                            name.clone(),
+                        )) || chain.has_permit))
+                        || (is_last_step
+                            && chain.has_permit
+                            && crate::services::is_external_io_receiver(&cur_ty, name))
+                    {
+                        out.push((
+                            line,
+                            ServiceCallStep {
+                                kind: ServiceStepKind::ExternalIo,
+                                target_crate: target_crate.clone(),
+                                target: cur_ty.clone(),
+                                method: name.clone(),
+                            },
+                        ));
                         return;
                     }
 

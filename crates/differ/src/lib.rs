@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use archetype_ir::{
     ChangeKind, CreationModel, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainAtlas,
     DomainDiff, EffectAuthz, EffectModel, EffectTrigger, EmittedEvent, EntityMethodModel,
-    EntityModel, EntityPersistenceModel, EntityQueryModel, EventVariantModel, FieldChange,
-    GuardRule, IdempotencyRule, MigrationSchema, PlanPhaseModel, ProcessPlanModel,
+    EntityModel, EntityPersistenceModel, EntityQueryModel, EntrypointModel, EventVariantModel,
+    FieldChange, GuardRule, IdempotencyRule, MigrationSchema, PlanPhaseModel, ProcessPlanModel,
     RepoCustomFnModel, RepoSqlQuery, ServiceCallStep, ServiceMethodModel, ServiceModel, SourceLoc,
     SourceMap, SqlIndexModel, SqlTableModel, ValueMethodModel, ValueObjectModel,
 };
@@ -23,6 +23,7 @@ pub fn diff(
         values: Vec::new(),
         services: Vec::new(),
         effects: Vec::new(),
+        entrypoints: Vec::new(),
         plans: Vec::new(),
         migrations: Vec::new(),
         warnings: Vec::new(),
@@ -143,6 +144,33 @@ pub fn diff(
                 &mut out,
             );
         }
+
+        let empty_eps = BTreeMap::new();
+        let b_eps = base
+            .crates
+            .get(crate_name)
+            .map(|c| &c.entrypoints)
+            .unwrap_or(&empty_eps);
+        let h_eps = head
+            .crates
+            .get(crate_name)
+            .map(|c| &c.entrypoints)
+            .unwrap_or(&empty_eps);
+
+        for name in b_eps
+            .keys()
+            .chain(h_eps.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            diff_entrypoint(
+                crate_name,
+                &name,
+                b_eps.get(&name),
+                h_eps.get(&name),
+                &mut out,
+            );
+        }
     }
 
     diff_plans(&base.plans, &head.plans, &mut out);
@@ -154,6 +182,7 @@ pub fn diff(
         .chain(out.values.iter())
         .chain(out.services.iter())
         .chain(out.effects.iter())
+        .chain(out.entrypoints.iter())
         .chain(out.plans.iter())
         .chain(out.migrations.iter())
     {
@@ -166,6 +195,7 @@ pub fn diff(
                     | "value"
                     | "service"
                     | "effect"
+                    | "entrypoint"
                     | "plan"
                     | "table"
                     | "sql_enum"
@@ -2347,5 +2377,94 @@ fn diff_plans(
             }
             (None, None) => {}
         }
+    }
+}
+
+fn diff_entrypoint(
+    crate_name: &str,
+    name: &str,
+    base: Option<&EntrypointModel>,
+    head: Option<&EntrypointModel>,
+    out: &mut DomainDiff,
+) {
+    let node_id = format!("entrypoint:{crate_name}::{name}");
+    match (base, head) {
+        (None, Some(h)) => {
+            let mut details = Vec::new();
+            for st in &h.steps {
+                details.push(format!("+ step {}", format_service_step(st)));
+            }
+            for ev in &h.events {
+                details.push(format!("+ on {ev}"));
+            }
+            out.entrypoints.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id,
+                crate_name: crate_name.to_string(),
+                summary: format!("{} {name} added -> {}", h.kind.as_str(), h.return_type),
+                details,
+            });
+        }
+        (Some(b), None) => {
+            out.entrypoints.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id,
+                crate_name: crate_name.to_string(),
+                summary: format!("{} {name} removed", b.kind.as_str()),
+                details: Vec::new(),
+            });
+        }
+        (Some(b), Some(h)) => {
+            let mut details = Vec::new();
+            if b.params != h.params || b.return_type != h.return_type || b.kind != h.kind {
+                let b_sig = format!(
+                    "{}({}) -> {}",
+                    b.kind.as_str(),
+                    b.params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, p.ty))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    b.return_type
+                );
+                let h_sig = format!(
+                    "{}({}) -> {}",
+                    h.kind.as_str(),
+                    h.params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, p.ty))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    h.return_type
+                );
+                details.push(format!("~ sig: {b_sig} => {h_sig}"));
+            }
+            let b_steps: BTreeSet<String> = b.steps.iter().map(format_service_step).collect();
+            let h_steps: BTreeSet<String> = h.steps.iter().map(format_service_step).collect();
+            for s in h_steps.difference(&b_steps) {
+                details.push(format!("+ step {s}"));
+            }
+            for s in b_steps.difference(&h_steps) {
+                details.push(format!("- step {s}"));
+            }
+            let b_evs: BTreeSet<&str> = b.events.iter().map(String::as_str).collect();
+            let h_evs: BTreeSet<&str> = h.events.iter().map(String::as_str).collect();
+            for ev in h_evs.difference(&b_evs) {
+                details.push(format!("+ on {ev}"));
+            }
+            for ev in b_evs.difference(&h_evs) {
+                details.push(format!("- on {ev}"));
+            }
+            if !details.is_empty() {
+                out.entrypoints.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("{} {name} changed", h.kind.as_str()),
+                    details,
+                });
+            }
+        }
+        (None, None) => {}
     }
 }

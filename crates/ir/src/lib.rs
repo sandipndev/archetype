@@ -127,6 +127,8 @@ pub struct CrateModel {
     pub services: BTreeMap<String, ServiceModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effects: BTreeMap<String, EffectModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entrypoints: BTreeMap<String, EntrypointModel>,
 }
 
 impl CrateModel {
@@ -139,6 +141,7 @@ impl CrateModel {
             values: BTreeMap::new(),
             services: BTreeMap::new(),
             effects: BTreeMap::new(),
+            entrypoints: BTreeMap::new(),
         }
     }
 
@@ -147,6 +150,7 @@ impl CrateModel {
             && self.values.is_empty()
             && self.services.is_empty()
             && self.effects.is_empty()
+            && self.entrypoints.is_empty()
     }
 }
 
@@ -584,6 +588,7 @@ pub enum ServiceStepKind {
     JobSpawn,
     SubEffectCall,
     Wake,
+    ExternalIo,
 }
 
 impl ServiceStepKind {
@@ -599,6 +604,7 @@ impl ServiceStepKind {
             Self::JobSpawn => "spawn",
             Self::SubEffectCall => "effect",
             Self::Wake => "wake",
+            Self::ExternalIo => "io",
         }
     }
 }
@@ -835,6 +841,39 @@ pub struct PlanPhaseModel {
     pub effect: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntrypointKind {
+    GqlQuery,
+    GqlMutation,
+    GqlSubscription,
+    HttpRoute,
+}
+
+impl EntrypointKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GqlQuery => "gql_query",
+            Self::GqlMutation => "gql_mutation",
+            Self::GqlSubscription => "gql_subscription",
+            Self::HttpRoute => "http_route",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntrypointModel {
+    pub name: String,
+    pub kind: EntrypointKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamModel>,
+    pub return_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ServiceCallStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use archetype_ir::{
     DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EffectAuthz, EffectModel, EffectPause,
-    EmittedEvent, EntityMethodModel, FieldChange, IdempotencyRule, ServiceMethodModel,
-    ServiceModel, SourceLoc, SourceMap, ValueMethodModel, ValueObjectModel,
+    EmittedEvent, EntityMethodModel, EntrypointModel, FieldChange, IdempotencyRule,
+    ServiceMethodModel, ServiceModel, SourceLoc, SourceMap, ValueMethodModel, ValueObjectModel,
 };
 use serde::Serialize;
 
@@ -85,6 +85,7 @@ fn should_embed_source_key(key: &str) -> bool {
         || key.starts_with("svc_op:")
         || key.starts_with("svc_query:")
         || key.starts_with("effect:")
+        || key.starts_with("entrypoint:")
         || key.starts_with("trigger:")
         || key.starts_with("plan::")
 }
@@ -154,6 +155,14 @@ fn prune_atlas_against(target: &DomainAtlas, other: &DomainAtlas) -> DomainAtlas
             let o_eff = o_crate.and_then(|c| c.effects.get(ename));
             if o_eff != Some(t_eff) {
                 pruned_crate.effects.insert(ename.clone(), t_eff.clone());
+            }
+        }
+        for (epname, t_ep) in &t_crate.entrypoints {
+            let o_ep = o_crate.and_then(|c| c.entrypoints.get(epname));
+            if o_ep != Some(t_ep) {
+                pruned_crate
+                    .entrypoints
+                    .insert(epname.clone(), t_ep.clone());
             }
         }
         if !pruned_crate.is_empty() {
@@ -243,6 +252,16 @@ fn collect_pruned_sourcemap(
                         end_line: v.end_line,
                     });
                 }
+            }
+        }
+        for epname in cm.entrypoints.keys() {
+            let exact = format!("entrypoint:{cname}::{epname}");
+            if let Some(v) = full_sm.entries.get(&exact) {
+                out.entry(exact).or_insert_with(|| SourceLoc {
+                    file: v.file.clone(),
+                    start_line: v.start_line,
+                    end_line: v.end_line,
+                });
             }
         }
     }
@@ -877,6 +896,10 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
             render_effect(&mut w, sourcemap, crate_name, ename, eff);
         }
 
+        for (epname, ep) in &cm.entrypoints {
+            render_entrypoint(&mut w, sourcemap, crate_name, epname, ep);
+        }
+
         w.blank();
     }
 
@@ -1306,11 +1329,12 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
         diff.repo_name, diff.base_ref, diff.head_ref
     ));
     w.writeln(&format!(
-        "# summary: entity_changes={} value_changes={} service_changes={} effect_changes={} plan_changes={} migration_changes={}",
+        "# summary: entity_changes={} value_changes={} service_changes={} effect_changes={} entrypoint_changes={} plan_changes={} migration_changes={}",
         diff.entities.len(),
         diff.values.len(),
         diff.services.len(),
         diff.effects.len(),
+        diff.entrypoints.len(),
         diff.plans.len(),
         diff.migrations.len()
     ));
@@ -1325,6 +1349,7 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
     render_diff_bucket(&mut w, dmap, "values", &diff.values);
     render_diff_bucket(&mut w, dmap, "services", &diff.services);
     render_diff_bucket(&mut w, dmap, "effects", &diff.effects);
+    render_diff_bucket(&mut w, dmap, "entrypoints", &diff.entrypoints);
     render_diff_bucket(&mut w, dmap, "plans", &diff.plans);
     render_diff_bucket(&mut w, dmap, "migrations", &diff.migrations);
 
@@ -1583,5 +1608,41 @@ fn render_effect(
             .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
             .collect();
         w.writeln(&format!("    called_by: {}", callers.join(", ")));
+    }
+}
+
+fn render_entrypoint(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    epname: &str,
+    ep: &EntrypointModel,
+) {
+    let params: Vec<String> = ep
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let ln = w.writeln(&format!(
+        "  entrypoint {} {}({}) -> {}",
+        ep.kind.as_str(),
+        epname,
+        params.join(", "),
+        ep.return_type
+    ));
+    sourcemap.set_output_line(&format!("entrypoint:{crate_name}::{epname}"), ln);
+    if !ep.events.is_empty() {
+        w.writeln(&format!("    on: {}", ep.events.join(", ")));
+    }
+    for st in &ep.steps {
+        let tgt = match &st.target_crate {
+            Some(c) => format!("{c}::{}", st.target),
+            None => st.target.clone(),
+        };
+        w.writeln(&format!(
+            "    -> [{}] {tgt}::{}",
+            st.kind.as_str(),
+            st.method
+        ));
     }
 }

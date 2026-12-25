@@ -4,6 +4,8 @@ import type { CallGraphNode } from "./callGraph";
 
 function nodeColor(kind: CallGraphNode["kind"]): string {
   switch (kind) {
+    case "entrypoint":
+      return "var(--accent)";
     case "effect":
     case "spawn":
       return "var(--c-effect)";
@@ -13,6 +15,8 @@ function nodeColor(kind: CallGraphNode["kind"]): string {
       return "var(--c-entity)";
     case "event":
       return "var(--c-event)";
+    case "external_io":
+      return "var(--c-warn)";
     default:
       return "var(--foreground)";
   }

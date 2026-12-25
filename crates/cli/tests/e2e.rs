@@ -1957,3 +1957,276 @@ pub fn wire(core_pay: &CorePay) {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn ingress_graphql_http_and_io_permit_external_leaves_work() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-step4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib/ext-mail\", \"core/pay\", \"lana/app\", \"lana/admin-server\"]\n",
+    );
+    write(
+        &tmp,
+        "lib/ext-mail/Cargo.toml",
+        "[package]\nname = \"ext-mail\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &tmp,
+        "core/pay/Cargo.toml",
+        "[package]\nname = \"core-pay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\next-mail = { path = \"../../lib/ext-mail\" }\n",
+    );
+    write(
+        &tmp,
+        "lana/app/Cargo.toml",
+        "[package]\nname = \"lana-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncore-pay = { path = \"../../core/pay\" }\n",
+    );
+    write(
+        &tmp,
+        "lana/admin-server/Cargo.toml",
+        "[package]\nname = \"admin-server\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlana-app = { path = \"../app\" }\n",
+    );
+
+    write(
+        &tmp,
+        "lib/ext-mail/src/lib.rs",
+        r#"
+pub struct MailClient;
+impl MailClient {
+    pub async fn send_receipt(&self, permit: IoPermit<'_>, to: &str) -> Result<(), MailError> {
+        Ok(())
+    }
+}
+"#,
+    );
+
+    write(
+        &tmp,
+        "core/pay/src/lib.rs",
+        r#"
+use ext_mail::MailClient;
+
+pub struct PayService {
+    mail: MailClient,
+}
+impl PayService {
+    pub async fn list_payouts<I: IamTypes>(&self, ctx: impl AuthedQueryCtx<I>) -> Result<Vec<Payout>, PayFault> {
+        Ok(vec![])
+    }
+}
+
+pub struct CreatePayout {
+    use_case: UseCase<Iam>,
+    mail: MailClient,
+}
+impl Effect for CreatePayout {
+    const NAME: &'static str = "command.pay.create-payout";
+    type Capabilities = Caps<WithIo>;
+    type Args = CreatePayoutArgs;
+    type Done = ();
+    type Error = UseCaseFail<CreatePayoutRejection>;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, args: CreatePayoutArgs) -> Result<EffectOutcome<Self, S>, Self::Error> {
+        let io = run.begin_io(async || Ok(self.use_case.mint_io_for_system(ACTOR))).await?;
+        self.mail.send_receipt(io.permit(), &args.email).await?;
+        Ok(io.done(()))
+    }
+}
+
+pub struct CorePay {
+    service: PayService,
+    create_payout: SynchronousEffect<CreatePayout>,
+}
+impl CorePay {
+    pub async fn create_payout(&self, args: CreatePayoutArgs) {
+        let _ = self.create_payout.execute(args).await;
+    }
+    pub async fn list_payouts(&self) {
+        let _ = self.service.list_payouts(ctx).await;
+    }
+}
+"#,
+    );
+
+    write(
+        &tmp,
+        "lana/app/src/lib.rs",
+        r#"
+pub mod pay {
+    pub type Pay = core_pay::CorePay;
+}
+
+pub struct HandleWebhook;
+impl Effect for HandleWebhook {
+    const NAME: &'static str = "command.lana.handle-webhook";
+    type Capabilities = Caps<WithIo>;
+    type Args = WebhookArgs;
+    type Done = ();
+    type Error = AppFault;
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, _args: WebhookArgs) -> Result<EffectOutcome<Self, S>, AppFault> {
+        Ok(run.done(()))
+    }
+}
+
+pub struct LanaApp(Arc<LanaAppInner>);
+impl Deref for LanaApp {
+    type Target = LanaAppInner;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+pub struct LanaAppInner {
+    pay: pay::Pay,
+    handle_webhook: SynchronousEffect<HandleWebhook>,
+}
+impl LanaAppInner {
+    pub fn pay(&self) -> &pay::Pay { &self.pay }
+    pub async fn handle_webhook(&self, args: WebhookArgs) {
+        let _ = self.handle_webhook.execute(args).await;
+    }
+}
+"#,
+    );
+
+    write(
+        &tmp,
+        "lana/admin-server/src/schema.rs",
+        r#"
+pub struct Query;
+#[Object]
+impl Query {
+    async fn payouts(&self, ctx: &Context<'_>) -> Result<Vec<PayoutGql>, GqlFailure> {
+        let (app, _sub) = app_and_sub_from_ctx!(ctx);
+        app.pay().list_payouts().await;
+        Ok(vec![])
+    }
+}
+
+pub struct Mutation;
+#[Object]
+impl Mutation {
+    async fn payout_create(
+        &self,
+        ctx: &Context<'_>,
+        input: PayoutCreateInput,
+    ) -> Result<PayoutCreatePayload, GqlFault> {
+        let (app, _sub) = app_and_sub_from_ctx!(ctx);
+        exec_mutation_rejected!(
+            PayoutCreatePayload,
+            Payout,
+            ctx,
+            app.pay().create_payout(input)
+        )
+    }
+}
+
+pub struct Subscription;
+#[Subscription]
+impl Subscription {
+    async fn payout_updated(
+        &self,
+        ctx: &Context<'_>,
+        id: PayoutId,
+    ) -> Result<impl Stream<Item = Option<OrFault<PayoutGql>>>, GqlFailure> {
+        let (app, _sub) = app_and_sub_from_ctx!(ctx);
+        app.pay().list_payouts().await;
+        let _m = |ev: &CorePayEvent| matches!(ev, CorePayEvent::PayoutSettled(_));
+        todo!()
+    }
+}
+
+async fn webhook(Extension(app): Extension<LanaApp>) -> impl IntoResponse {
+    app.handle_webhook(WebhookArgs).await;
+    StatusCode::OK
+}
+
+pub fn routes() -> Router<()> {
+    Router::new().route("/webhook/rail/{provider}", post(webhook))
+}
+"#,
+    );
+
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "base step4"]);
+
+    // Add a second query to test entrypoint diffing
+    write(
+        &tmp,
+        "lana/admin-server/src/schema.rs",
+        &std::fs::read_to_string(tmp.join("lana/admin-server/src/schema.rs"))
+            .unwrap()
+            .replace(
+                "    async fn payouts(",
+                "    async fn payout_count(&self, ctx: &Context<'_>) -> Result<i64, GqlFailure> { Ok(0) }\n    async fn payouts(",
+            ),
+    );
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "add payout_count query"]);
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+    let atlas_out = tmp.join("atlas.archetype");
+    let status = Command::new(bin)
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&atlas_out)
+        .status()
+        .expect("run archetype atlas");
+    assert!(status.success());
+
+    let atlas_txt = std::fs::read_to_string(&atlas_out).unwrap();
+    assert!(
+        atlas_txt.contains("-> [io] ext-mail::MailClient::send_receipt"),
+        "expected IoPermit external io leaf: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("entrypoint gql_mutation payout_create(input: PayoutCreateInput) -> PayoutCreatePayload")
+            && atlas_txt.contains("-> [effect] core-pay::CreatePayout::execute"),
+        "expected GraphQL mutation linked through LanaApp/CorePay facade: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("entrypoint gql_query payouts() -> Vec<PayoutGql>")
+            && atlas_txt.contains("-> [service] core-pay::PayService::list_payouts"),
+        "expected GraphQL query linked to PayService: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("entrypoint gql_subscription payout_updated(id: PayoutId) -> Stream<PayoutGql>")
+            && atlas_txt.contains("on: CorePayEvent::PayoutSettled"),
+        "expected GraphQL subscription events: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("entrypoint http_route POST /webhook/rail/{provider}() -> Response")
+            && atlas_txt.contains("-> [effect] lana-app::HandleWebhook::execute"),
+        "expected HTTP webhook route linked to HandleWebhook: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("[gql_mutation] admin-server::payout_create"),
+        "expected gql_mutation in CreatePayout called_by: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("[http_route] admin-server::POST /webhook/rail/{provider}"),
+        "expected http_route in HandleWebhook called_by: {atlas_txt}"
+    );
+
+    let diff_out = tmp.join("diff.archetype");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD"])
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&diff_out)
+        .status()
+        .expect("run archetype diff");
+    assert!(status.success());
+    let diff_txt = std::fs::read_to_string(&diff_out).unwrap();
+    assert!(
+        diff_txt.contains("entrypoints:")
+            && diff_txt.contains("gql_query payout_count added -> i64"),
+        "{diff_txt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

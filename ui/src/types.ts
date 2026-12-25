@@ -39,6 +39,7 @@ export interface CrateModel {
   values?: Record<string, ValueObjectModel>;
   services?: Record<string, ServiceModel>;
   effects?: Record<string, EffectModel>;
+  entrypoints?: Record<string, EntrypointModel>;
 }
 
 export interface EntityModel {
@@ -260,7 +261,8 @@ export type ServiceStepKind =
   | "ledger_call"
   | "job_spawn"
   | "sub_effect_call"
-  | "wake";
+  | "wake"
+  | "external_io";
 
 export interface ServiceDepModel {
   field: string;
@@ -360,6 +362,21 @@ export interface ProcessPlanModel {
   phases?: PlanPhaseModel[];
 }
 
+export type EntrypointKind =
+  | "gql_query"
+  | "gql_mutation"
+  | "gql_subscription"
+  | "http_route";
+
+export interface EntrypointModel {
+  name: string;
+  kind: EntrypointKind;
+  params?: ParamModel[];
+  return_type: string;
+  steps?: ServiceCallStep[];
+  events?: string[];
+}
+
 export interface EffectModel {
   name: string;
   effect_name?: string | null;
@@ -447,6 +464,7 @@ export interface DomainDiff {
   values?: DiffItem[];
   services?: DiffItem[];
   effects?: DiffItem[];
+  entrypoints?: DiffItem[];
   plans?: DiffItem[];
   migrations?: DiffItem[];
   warnings: string[];

@@ -16,6 +16,7 @@ use archetype_loader::LoadedRepo;
 mod callers;
 mod effects;
 mod event_order;
+mod ingress;
 mod migrations;
 mod services;
 mod transitions;
@@ -122,6 +123,9 @@ fn link_internal(
     let mut all_plan_builders: Vec<(String, archetype_hooks::effects::PlanBuilderFact)> =
         Vec::new();
     let mut all_plan_calls: Vec<(String, archetype_hooks::effects::PlanCallFact)> = Vec::new();
+    let mut all_entrypoints: Vec<(String, archetype_hooks::ingress::EntrypointFact)> = Vec::new();
+    let mut all_external_io_methods: Vec<(String, archetype_hooks::ingress::ExternalIoMethodFact)> =
+        Vec::new();
 
     for f in facts {
         for (node_id, loc) in f.source_locs {
@@ -255,6 +259,12 @@ fn link_internal(
         }
         for pc in f.plan_calls {
             all_plan_calls.push((f.crate_name.clone(), pc));
+        }
+        for ep in f.entrypoints {
+            all_entrypoints.push((f.crate_name.clone(), ep));
+        }
+        for eio in f.external_io_methods {
+            all_external_io_methods.push((f.crate_name.clone(), eio));
         }
 
         if let Some(cm) = atlas.crates.get_mut(&f.crate_name) {
@@ -1283,12 +1293,13 @@ fn link_internal(
         &all_struct_types,
         &all_type_aliases,
         &all_fn_calls,
+        &all_external_io_methods,
         all_service_defs,
         all_service_impls,
     );
 
     // 9d. Attach Effects, Sweeps, Event Triggers, and Process Plans (`EodPlan`, `PiiErasurePlan`)
-    effects::attach_effects(
+    let handle_field_to_effect = effects::attach_effects(
         &mut atlas,
         &mut sourcemap,
         &crate_deps,
@@ -1296,6 +1307,7 @@ fn link_internal(
         &all_struct_types,
         &all_type_aliases,
         &all_fn_calls,
+        &all_external_io_methods,
         all_effect_impls,
         all_sweep_impls,
         all_job_args,
@@ -1310,6 +1322,19 @@ fn link_internal(
         all_phase_defs,
         all_plan_builders,
         all_plan_calls,
+    );
+
+    // 9e. Attach Ingress Entrypoints (GraphQL Query/Mutation/Subscription + HTTP routes) and back-link Effects/Services
+    ingress::attach_entrypoints(
+        &mut atlas,
+        &mut sourcemap,
+        &crate_deps,
+        &repo_to_entity,
+        &all_struct_types,
+        &all_type_aliases,
+        &all_fn_calls,
+        &handle_field_to_effect,
+        all_entrypoints,
     );
 
     // 10. Parse SQL migration schema (`*/migrations/*.sql`)

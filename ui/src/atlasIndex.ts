@@ -8,6 +8,7 @@ import type {
   EntityMethodModel,
   EntityModel,
   EntityPublicEvent,
+  EntrypointModel,
   EventVariantModel,
   FieldChange,
   ProcessPlanModel,
@@ -65,6 +66,13 @@ export interface IndexedEffect {
   authzCount: number;
 }
 
+export interface IndexedEntrypoint {
+  crateName: string;
+  key: string;
+  model: EntrypointModel;
+  stepCount: number;
+}
+
 export interface CrateEdge {
   from: string;
   to: string;
@@ -83,12 +91,14 @@ export type Route =
   | { view: "value"; crate: string; name: string }
   | { view: "service"; crate: string; name: string; focusFn?: string }
   | { view: "effect"; crate: string; name: string }
+  | { view: "entrypoint"; crate: string; name: string }
   | { view: "plan"; name: string }
   | { view: "table"; name: string }
   | { view: "caller"; crate: string }
   | { view: "entities" }
   | { view: "services" }
   | { view: "effects" }
+  | { view: "entrypoints" }
   | { view: "plans" }
   | { view: "values" }
   | { view: "events" }
@@ -104,6 +114,7 @@ export interface SearchEntry {
     | "service"
     | "svc_op"
     | "effect"
+    | "entrypoint"
     | "plan"
     | "value"
     | "event"
@@ -133,6 +144,8 @@ export interface AtlasIndex {
   effects: IndexedEffect[];
   effectByKey: Map<string, IndexedEffect>;
   effectsByShort: Map<string, IndexedEffect[]>;
+  entrypoints: IndexedEntrypoint[];
+  entrypointByKey: Map<string, IndexedEntrypoint>;
   plans: ProcessPlanModel[];
   planByName: Map<string, ProcessPlanModel>;
   planByOrchestrator: Map<string, ProcessPlanModel>;
@@ -155,6 +168,7 @@ export interface AtlasIndex {
     entities: number;
     services: number;
     effects: number;
+    entrypoints: number;
     plans: number;
     values: number;
     events: number;
@@ -215,6 +229,8 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
   const effects: IndexedEffect[] = [];
   const effectByKey = new Map<string, IndexedEffect>();
   const effectsByShort = new Map<string, IndexedEffect[]>();
+  const entrypoints: IndexedEntrypoint[] = [];
+  const entrypointByKey = new Map<string, IndexedEntrypoint>();
 
   const tables = Object.values(atlas.migrations?.tables ?? {}).sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -397,6 +413,22 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       const shortArr = effectsByShort.get(ef.name) ?? [];
       shortArr.push(ief);
       effectsByShort.set(ef.name, shortArr);
+    }
+
+    const epList = Object.values(c.entrypoints ?? {}).sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind.localeCompare(b.kind);
+      return a.name.localeCompare(b.name);
+    });
+    for (const ep of epList) {
+      const key = `${c.name}::${ep.name}`;
+      const iep: IndexedEntrypoint = {
+        crateName: c.name,
+        key,
+        model: ep,
+        stepCount: ep.steps?.length ?? 0,
+      };
+      entrypoints.push(iep);
+      entrypointByKey.set(key, iep);
     }
   }
 
@@ -626,6 +658,17 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       search: `${ef.name} ${ef.effect_name ?? ""} ${ief.crateName} ${ef.host} ${ef.io} ${ef.rejection ?? ""} ${authzText}`.toLowerCase(),
     });
   }
+  for (const iep of entrypoints) {
+    const ep = iep.model;
+    const stepText = (ep.steps ?? []).map((s) => `${s.target} ${s.method}`).join(" ");
+    searchCorpus.push({
+      kind: "entrypoint",
+      name: ep.name,
+      sub: `${iep.crateName} · ${ep.kind.replace(/_/g, " ")}`,
+      route: { view: "entrypoint", crate: iep.crateName, name: ep.name },
+      search: `${ep.name} ${iep.crateName} ${ep.kind} ${ep.return_type} ${stepText}`.toLowerCase(),
+    });
+  }
   for (const pl of plans) {
     const phaseText = (pl.phases ?? [])
       .map((ph) => `${ph.name} ${ph.effect ?? ""}`)
@@ -674,6 +717,8 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     effects,
     effectByKey,
     effectsByShort,
+    entrypoints,
+    entrypointByKey,
     plans,
     planByName,
     planByOrchestrator,
@@ -693,6 +738,7 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       entities: entities.length,
       services: services.length,
       effects: effects.length,
+      entrypoints: entrypoints.length,
       plans: plans.length,
       values: values.length,
       events: allEvents.length,
