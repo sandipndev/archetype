@@ -530,11 +530,14 @@ impl Obligation {
 
     let atlas_txt = std::fs::read_to_string(&atlas_out).unwrap();
 
-    // Verify ONLY entities are emitted — NO ledger, NO standalone effects, NO rejections section!
+    // Verify NO ledger or standalone rejections section!
     assert!(!atlas_txt.contains("ledger_template"), "{atlas_txt}");
     assert!(!atlas_txt.contains("ledger_purposes"), "{atlas_txt}");
     assert!(!atlas_txt.contains("rejections:"), "{atlas_txt}");
-    assert!(!atlas_txt.contains("effect pub"), "{atlas_txt}");
+    assert!(
+        atlas_txt.contains("effect pub TransitionObligations \"job.credit.transition-obligations\""),
+        "{atlas_txt}"
+    );
 
     // Item 1: Fields + optionality
     assert!(
@@ -1429,6 +1432,294 @@ impl CreditService {
     assert!(
         html.contains("post_activation"),
         "expected ledger step in diff html"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn effects_hosts_authz_stages_spawns_and_diff_work() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-eff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core/pay\"]\n",
+    );
+    write(
+        &tmp,
+        "core/pay/Cargo.toml",
+        "[package]\nname = \"core-pay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &tmp,
+        "core/pay/src/service.rs",
+        r#"
+pub struct PayoutService {
+    submit_job: JobEffect<SubmitPayoutArgs>,
+}
+
+impl PayoutService {
+    pub async fn submit<I: IamTypes>(
+        &self,
+        ctx: &mut impl AuthedWriteCtx<I>,
+        id: PayoutId,
+    ) -> Result<(), PayFault> {
+        self.submit_job.spawn_in_op(ctx.op(), SubmitPayoutArgs { payout_id: id }).await?;
+        Ok(())
+    }
+
+    pub async fn maybe_find(&self, ctx: impl AuthedQueryCtx<InternalIam>, id: PayoutId) -> Result<Option<Payout>, PayFault> {
+        Ok(None)
+    }
+
+    pub async fn record_submitted(&self, ctx: &mut impl AuthedWriteCtx<InternalIam>, id: PayoutId) -> Result<(), PayFault> {
+        Ok(())
+    }
+}
+"#,
+    );
+    write(
+        &tmp,
+        "core/pay/src/effects.rs",
+        r#"
+pub const SUBMIT_PAYOUT_CMD: &str = "command.pay.submit";
+pub const SUBMIT_PAYOUT_JOB: &str = "job.pay.submit-provider";
+const PROVIDER_ACTOR: Actor = Actor::new("PAY_PROVIDER_SYNC");
+
+pub struct SubmitPayoutCmd {
+    use_case: UseCase<Iam>,
+    service: PayoutService,
+}
+
+impl Effect for SubmitPayoutCmd
+where
+    ScopeOf<Iam>: Into<PayoutScope>,
+{
+    const NAME: &'static str = SUBMIT_PAYOUT_CMD;
+    type Capabilities = Caps<DbOnly>;
+    type Args = SubmitPayoutCmdArgs;
+    type Done = ();
+    type Error = UseCaseFail<SubmitRejection>;
+
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, args: SubmitPayoutCmdArgs) -> Result<EffectOutcome<Self, S>, Self::Error> {
+        let mut tx = run.begin_transactional(async move |op| {
+            Ok(self.use_case.mint_write_with(op, args.sub, PayObject::payout(args.id), PayAction::PAYOUT_SUBMIT).await?)
+        }).await?;
+        self.service.submit(tx.ctx(), args.id).await?;
+        Ok(tx.done(()))
+    }
+}
+
+pub struct SubmitPayoutArgs {
+    pub payout_id: PayoutId,
+}
+
+impl JobEffectArgs for SubmitPayoutArgs {
+    fn key(&self) -> Option<EffectKey> {
+        Some(EffectKey::from(self.payout_id.to_string()))
+    }
+}
+
+pub struct SubmitPayoutJob {
+    use_case: InternalUseCase,
+    service: PayoutService,
+}
+
+impl Effect for SubmitPayoutJob {
+    const NAME: &'static str = SUBMIT_PAYOUT_JOB;
+    type Capabilities = Caps<WithIo>;
+    type Args = SubmitPayoutArgs;
+    type Done = ();
+    type Error = PayFault;
+
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, args: SubmitPayoutArgs) -> Result<EffectOutcome<Self, S>, PayFault> {
+        let io = run.begin_io(async || Ok(self.use_case.mint_io_for_system(PROVIDER_ACTOR))).await?;
+        let _ = self.service.maybe_find(io.ctx(), args.payout_id).await?;
+        let mut tx = io.into_transactional().await?;
+        self.service.record_submitted(tx.ctx(), args.payout_id).await?;
+        Ok(tx.done(()))
+    }
+}
+
+pub struct CorePay {
+    submit_payout: SynchronousEffect<SubmitPayoutCmd>,
+}
+
+impl CorePay {
+    pub fn init(use_case: &UseCase<Iam>, jobs: &mut Jobs, service: &PayoutService) -> Self {
+        let submit_payout = SynchronousHost::new(use_case).register(SubmitPayoutCmd::new(use_case, service));
+        let mut job_host = JobHost::new(jobs);
+        let _submit_job = job_host.register(
+            SubmitPayoutJob::new(&use_case.internal(), service),
+            JobConfig { max_concurrent: Some(4), ..Default::default() },
+        );
+        Self { submit_payout }
+    }
+
+    pub async fn submit(&self, args: SubmitPayoutCmdArgs) {
+        let _ = self.submit_payout.execute(args).await;
+    }
+}
+"#,
+    );
+
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "base effects"]);
+
+    // Change authz action on SubmitPayoutCmd
+    write(
+        &tmp,
+        "core/pay/src/effects.rs",
+        r#"
+pub const SUBMIT_PAYOUT_CMD: &str = "command.pay.submit";
+pub const SUBMIT_PAYOUT_JOB: &str = "job.pay.submit-provider";
+const PROVIDER_ACTOR: Actor = Actor::new("PAY_PROVIDER_SYNC");
+
+pub struct SubmitPayoutCmd {
+    use_case: UseCase<Iam>,
+    service: PayoutService,
+}
+
+impl Effect for SubmitPayoutCmd
+where
+    ScopeOf<Iam>: Into<PayoutScope>,
+{
+    const NAME: &'static str = SUBMIT_PAYOUT_CMD;
+    type Capabilities = Caps<DbOnly>;
+    type Args = SubmitPayoutCmdArgs;
+    type Done = ();
+    type Error = UseCaseFail<SubmitRejection>;
+
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, args: SubmitPayoutCmdArgs) -> Result<EffectOutcome<Self, S>, Self::Error> {
+        let mut tx = run.begin_transactional(async move |op| {
+            Ok(self.use_case.mint_write_with(op, args.sub, PayObject::payout(args.id), PayAction::PAYOUT_EXECUTE).await?)
+        }).await?;
+        self.service.submit(tx.ctx(), args.id).await?;
+        Ok(tx.done(()))
+    }
+}
+
+pub struct SubmitPayoutArgs {
+    pub payout_id: PayoutId,
+}
+
+impl JobEffectArgs for SubmitPayoutArgs {
+    fn key(&self) -> Option<EffectKey> {
+        Some(EffectKey::from(self.payout_id.to_string()))
+    }
+}
+
+pub struct SubmitPayoutJob {
+    use_case: InternalUseCase,
+    service: PayoutService,
+}
+
+impl Effect for SubmitPayoutJob {
+    const NAME: &'static str = SUBMIT_PAYOUT_JOB;
+    type Capabilities = Caps<WithIo>;
+    type Args = SubmitPayoutArgs;
+    type Done = ();
+    type Error = PayFault;
+
+    async fn run<S: OpSource>(&self, run: Run<'_, Self, S>, args: SubmitPayoutArgs) -> Result<EffectOutcome<Self, S>, PayFault> {
+        let io = run.begin_io(async || Ok(self.use_case.mint_io_for_system(PROVIDER_ACTOR))).await?;
+        let _ = self.service.maybe_find(io.ctx(), args.payout_id).await?;
+        let mut tx = io.into_transactional().await?;
+        self.service.record_submitted(tx.ctx(), args.payout_id).await?;
+        Ok(tx.done(()))
+    }
+}
+
+pub struct CorePay {
+    submit_payout: SynchronousEffect<SubmitPayoutCmd>,
+}
+
+impl CorePay {
+    pub fn init(use_case: &UseCase<Iam>, jobs: &mut Jobs, service: &PayoutService) -> Self {
+        let submit_payout = SynchronousHost::new(use_case).register(SubmitPayoutCmd::new(use_case, service));
+        let mut job_host = JobHost::new(jobs);
+        let _submit_job = job_host.register(
+            SubmitPayoutJob::new(&use_case.internal(), service),
+            JobConfig { max_concurrent: Some(4), ..Default::default() },
+        );
+        Self { submit_payout }
+    }
+
+    pub async fn submit(&self, args: SubmitPayoutCmdArgs) {
+        let _ = self.submit_payout.execute(args).await;
+    }
+}
+"#,
+    );
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "change authz action"]);
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+    let atlas_out = tmp.join("atlas.archetype");
+    let status = Command::new(bin)
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&atlas_out)
+        .status()
+        .expect("run archetype atlas");
+    assert!(status.success());
+
+    let atlas_txt = std::fs::read_to_string(&atlas_out).unwrap();
+    assert!(
+        atlas_txt.contains("effect pub SubmitPayoutCmd \"command.pay.submit\" [sync, db_only]"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("authz: mint_write(PayObject::payout, PayAction::PAYOUT_EXECUTE)"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("called_by: [fn] core-pay::CorePay::submit"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("effect pub SubmitPayoutJob \"job.pay.submit-provider\" [job, with_io]"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("host: key=payout_id, max_concurrent=4"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("stage [io] authz: system_io(PAY_PROVIDER_SYNC)")
+            && atlas_txt.contains("-> [service] PayoutService::maybe_find")
+            && atlas_txt.contains("stage [tx]")
+            && atlas_txt.contains("-> [service] PayoutService::record_submitted"),
+        "{atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("-> [spawn] SubmitPayoutJob::spawn_in_op")
+            && atlas_txt.contains("called_by: [service] core-pay::PayoutService::submit"),
+        "{atlas_txt}"
+    );
+
+    let diff_out = tmp.join("diff.archetype");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD"])
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&diff_out)
+        .status()
+        .expect("run archetype diff");
+    assert!(status.success());
+    let diff_txt = std::fs::read_to_string(&diff_out).unwrap();
+    assert!(
+        diff_txt.contains("effect SubmitPayoutCmd changed [sync]")
+            && diff_txt.contains("- authz mint_write(PayObject::payout, PayAction::PAYOUT_SUBMIT)")
+            && diff_txt.contains("+ authz mint_write(PayObject::payout, PayAction::PAYOUT_EXECUTE)"),
+        "{diff_txt}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

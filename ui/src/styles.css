@@ -50,6 +50,7 @@
   --c-kw: #8f2d56;
   --c-entity: #0d5bb5;
   --c-service: #0f766e;
+  --c-effect: #6d28d9;
   --c-value: #0b7a5c;
   --c-event: #b45309;
   --c-event-bg: #fffbeb;
@@ -125,6 +126,7 @@
   --c-kw: #f472b6;
   --c-entity: #60a5fa;
   --c-service: #2dd4bf;
+  --c-effect: #c4b5fd;
   --c-value: #34d399;
   --c-event: #fbbf24;
   --c-event-bg: #261d0d;
@@ -328,6 +330,11 @@ pre,
 }
 .d-badge.service {
   color: var(--c-service);
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.d-badge.effect {
+  color: var(--c-effect);
   border-color: var(--border-strong);
   background: var(--surface);
 }
@@ -599,6 +606,66 @@ pre,
   min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+/* Interactive Call Graph Tree (Reverse called-by & Forward Effect execution) */
+.cg-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cg-node {
+  min-width: 0;
+}
+
+.cg-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  min-width: 0;
+}
+
+.cg-row.is-async {
+  border-style: dashed;
+}
+
+.cg-arrow {
+  color: var(--subtle);
+  font-size: 10px;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.cg-children {
+  margin-top: 3px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cg-children.is-async {
+  border-left-style: dashed;
+}
+
+.cg-authz-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted-foreground);
+  font-family:
+    "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 
 .ty-link {

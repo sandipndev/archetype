@@ -21,6 +21,7 @@ impl Deref for ParsedFile<'_> {
 
 pub mod ast_util;
 pub mod callers;
+pub mod effects;
 pub mod es_entity;
 pub mod services;
 
@@ -49,6 +50,11 @@ pub struct FileFacts {
     pub fn_calls: Vec<callers::FnCallFact>,
     pub service_defs: Vec<services::ServiceDefFact>,
     pub service_impls: Vec<services::ServiceImplFact>,
+    pub effect_impls: Vec<effects::EffectImplFact>,
+    pub sweep_impls: Vec<effects::SweepImplFact>,
+    pub job_args: Vec<effects::JobArgsFact>,
+    pub host_regs: Vec<effects::HostRegFact>,
+    pub effect_handle_fields: Vec<effects::HandleFieldFact>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,
 }
@@ -63,6 +69,7 @@ pub fn run_all_hooks(repo: &LoadedRepo) -> Vec<FileFacts> {
         Box::new(es_entity::EsEntityHook),
         Box::new(callers::CallersAndPublishersHook),
         Box::new(services::ServiceHook),
+        Box::new(effects::EffectHook),
     ];
 
     repo.files

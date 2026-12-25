@@ -24,6 +24,7 @@ import {
   type ChangeKind,
   type DomainAtlas,
   type DomainDiff,
+  type EffectModel,
   type EntityCaller,
   type EntityMethodModel,
   type EntityModel,
@@ -172,6 +173,15 @@ interface ChangedServiceEntry {
   after: ServiceModel | null;
 }
 
+interface ChangedEffectEntry {
+  kind: ChangeKind;
+  crateName: string;
+  name: string;
+  key: string;
+  before: EffectModel | null;
+  after: EffectModel | null;
+}
+
 interface ChangedTableEntry {
   kind: ChangeKind;
   name: string;
@@ -298,6 +308,41 @@ function computeChangedEntries(
           : (head.crates[info.crateName]?.services?.[info.name] ?? null),
     }));
 
+  const effMap = new Map<string, { crateName: string; name: string; kind: ChangeKind }>();
+  for (const item of diff.effects ?? []) {
+    const parsed = parseEntityOrValueKey(item.node_id);
+    if (!parsed) continue;
+    const key = `${parsed.crateName}::${parsed.name}`;
+    const isWhole = item.node_id === `effect:${key}`;
+    const prev = effMap.get(key);
+    if (!prev) {
+      effMap.set(key, {
+        crateName: parsed.crateName,
+        name: parsed.name,
+        kind: isWhole ? item.kind : "modified",
+      });
+    } else if (isWhole) {
+      prev.kind = item.kind;
+    }
+  }
+
+  const effects: ChangedEffectEntry[] = Array.from(effMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, info]) => ({
+      kind: info.kind,
+      crateName: info.crateName,
+      name: info.name,
+      key,
+      before:
+        info.kind === "added"
+          ? null
+          : (base.crates[info.crateName]?.effects?.[info.name] ?? null),
+      after:
+        info.kind === "removed"
+          ? null
+          : (head.crates[info.crateName]?.effects?.[info.name] ?? null),
+    }));
+
   const tblMap = new Map<string, ChangeKind>();
   for (const item of diff.migrations ?? []) {
     if (item.node_id.startsWith("table::")) {
@@ -315,7 +360,7 @@ function computeChangedEntries(
       after: kind === "removed" ? null : (head.migrations?.tables?.[name] ?? null),
     }));
 
-  return { entities, values, services, tables };
+  return { entities, values, services, effects, tables };
 }
 
 function keyGuard(g: GuardRule): string {
@@ -358,6 +403,7 @@ export function DiffIde(props: {
     () =>
       changed().entities.length +
       changed().services.length +
+      changed().effects.length +
       changed().values.length +
       changed().tables.length,
   );
@@ -2285,6 +2331,180 @@ export function DiffIde(props: {
     );
   }
 
+  function EffectDiffSection(p: { entry: ChangedEffectEntry }) {
+    const [srcOpen, setSrcOpen] = createSignal(false);
+    const ef = () => (p.entry.after ?? p.entry.before)!;
+    const smKey = () => `effect:${p.entry.crateName}::${p.entry.name}`;
+    const baseSrc = () => props.payload.base_sources?.[smKey()] ?? null;
+    const headSrc = () => props.payload.sources?.[smKey()] ?? null;
+    const hasSrc = () => Boolean(baseSrc() || headSrc());
+
+    const fmtAuthz = (a: { kind: string; object?: string | null; action?: string | null; actor?: string | null }) =>
+      a.actor
+        ? `${a.kind}(${a.actor})`
+        : a.object && a.action
+          ? `${a.kind}(${a.object}, ${a.action})`
+          : `${a.kind}(${a.object ?? a.action ?? ""})`;
+
+    const authzDiff = createMemo(() => {
+      const bList = (p.entry.before?.stages ?? []).flatMap((s) => (s.authz ?? []).map(fmtAuthz));
+      const aList = (p.entry.after?.stages ?? []).flatMap((s) => (s.authz ?? []).map(fmtAuthz));
+      const bSet = new Set(bList);
+      const aSet = new Set(aList);
+      const out: Array<{ st: "add" | "del" | "same"; text: string }> = [];
+      for (const x of bList) if (!aSet.has(x)) out.push({ st: "del", text: x });
+      for (const x of aList) out.push({ st: bSet.has(x) ? "same" : "add", text: x });
+      return out;
+    });
+
+    const stepDiff = createMemo(() => {
+      const bList = (p.entry.before?.stages ?? []).flatMap((st) =>
+        (st.steps ?? []).map((s) => ({ stage: st.kind, step: s })),
+      );
+      const aList = (p.entry.after?.stages ?? []).flatMap((st) =>
+        (st.steps ?? []).map((s) => ({ stage: st.kind, step: s })),
+      );
+      const keyOf = (x: { stage: string; step: ServiceCallStep }) =>
+        `${x.stage}|${formatStepKey(x.step)}`;
+      const bSet = new Set(bList.map(keyOf));
+      const aSet = new Set(aList.map(keyOf));
+      const out: Array<{ st: "add" | "del" | "same"; stage: string; step: ServiceCallStep }> = [];
+      for (const x of bList) if (!aSet.has(keyOf(x))) out.push({ st: "del", ...x });
+      for (const x of aList) out.push({ st: bSet.has(keyOf(x)) ? "same" : "add", ...x });
+      return out;
+    });
+
+    return (
+      <article class="rounded-lg border bg-[var(--background)] overflow-hidden mb-6">
+        <header class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3 bg-[var(--surface)] border-b">
+          <div class="flex items-center gap-2 mono flex-wrap min-w-0">
+            <ChangeBadge kind={p.entry.kind} />
+            <span class="text-[12px]" style={{ color: "var(--c-kw)" }}>
+              effect
+            </span>
+            <span class="text-[15px] sm:text-[16px] font-bold" style={{ color: "var(--c-effect)" }}>
+              {p.entry.name}
+            </span>
+            <span class="d-badge effect">{ef().host}</span>
+            <span class="d-badge">{ef().io}</span>
+            <Show when={ef().pause === "may_pause"}>
+              <span class="d-badge">may_pause</span>
+            </Show>
+            <span class="d-badge">{p.entry.crateName}</span>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <Show when={hasSrc()}>
+              <button
+                type="button"
+                class={`disclosure-btn ${srcOpen() ? "open" : ""}`}
+                onClick={() => setSrcOpen((v) => !v)}
+              >
+                <span>{srcOpen() ? "▾" : "▸"}</span>
+                <span>{baseSrc() && headSrc() ? "Source diff" : "Source"}</span>
+              </button>
+            </Show>
+            <GithubSourceLink
+              payload={props.payload}
+              loc={
+                p.entry.kind === "removed"
+                  ? baseSm().effect(p.entry.crateName, p.entry.name)
+                  : headSm().effect(p.entry.crateName, p.entry.name)
+              }
+              isBase={p.entry.kind === "removed"}
+            />
+          </div>
+        </header>
+
+        <div class="p-2.5 sm:p-4 flex flex-col gap-3">
+          <Show when={ef().effect_name}>
+            <div class="mono text-[11px] text-[var(--muted-foreground)] break-all">
+              "{ef().effect_name}"
+            </div>
+          </Show>
+          <Show when={authzDiff().length > 0}>
+            <div class="flex flex-col gap-1 mono text-[11px]">
+              <div class="text-[10.5px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Authz
+              </div>
+              <For each={authzDiff().filter((r) => showUnchanged() || r.st !== "same" || p.entry.kind !== "modified")}>
+                {(r) => (
+                  <div
+                    class="px-2 py-1 rounded border break-words"
+                    style={{
+                      background:
+                        r.st === "add"
+                          ? "var(--add-bg)"
+                          : r.st === "del"
+                            ? "var(--del-bg)"
+                            : "var(--surface)",
+                    }}
+                  >
+                    <span class="font-bold mr-1.5">
+                      {r.st === "add" ? "+" : r.st === "del" ? "−" : "·"}
+                    </span>
+                    {r.text}
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={stepDiff().length > 0}>
+            <div class="flex flex-col gap-1 mono text-[11.5px]">
+              <div class="text-[10.5px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Steps
+              </div>
+              <For each={stepDiff().filter((r) => showUnchanged() || r.st !== "same" || p.entry.kind !== "modified")}>
+                {(r) => (
+                  <div
+                    class="flex items-baseline gap-1.5 px-1.5 py-0.5 rounded"
+                    style={{
+                      background:
+                        r.st === "add"
+                          ? "var(--add-bg)"
+                          : r.st === "del"
+                            ? "var(--del-bg)"
+                            : undefined,
+                    }}
+                  >
+                    <span class="w-3 font-bold text-center shrink-0">
+                      {r.st === "add" ? "+" : r.st === "del" ? "−" : "·"}
+                    </span>
+                    <span class="rule-tag shrink-0">{r.stage}</span>
+                    <span class="rule-tag shrink-0">{r.step.kind.replace(/_/g, " ")}</span>
+                    <span class="sig-wrap">
+                      <Show when={r.step.target_crate}>
+                        <span class="text-[var(--subtle)]">{r.step.target_crate}::</span>
+                      </Show>
+                      <strong>{r.step.target}</strong>::{r.step.method}
+                    </span>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={srcOpen() && hasSrc()}>
+            <Show
+              when={baseSrc() && headSrc()}
+              fallback={
+                <SourceCodeViewer
+                  code={(headSrc() ?? baseSrc())!}
+                  startLine={
+                    (p.entry.kind === "removed"
+                      ? baseSm().effect(p.entry.crateName, p.entry.name)
+                      : headSm().effect(p.entry.crateName, p.entry.name)
+                    )?.start_line ?? 1
+                  }
+                />
+              }
+            >
+              <SourceDiffViewer before={baseSrc()!} after={headSrc()!} />
+            </Show>
+          </Show>
+        </div>
+      </article>
+    );
+  }
+
   return (
     <div class="ide-shell">
       {/* Top Bar (Focused on PR Diff only — no Full Atlas tab) */}
@@ -2461,6 +2681,38 @@ export function DiffIde(props: {
               </For>
             </Show>
 
+            <Show when={changed().effects.length > 0}>
+              <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Effects ({changed().effects.length})
+              </div>
+              <For each={changed().effects}>
+                {(ef) => {
+                  const id = `effect:${ef.key}`;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("diff");
+                        setSelectedId(id);
+                        setMobileMenuOpen(false);
+                      }}
+                      class={`flex items-center gap-1.5 px-2 py-1.5 rounded text-left mono text-[11.5px] cursor-pointer ${
+                        selectedId() === id
+                          ? "bg-[var(--accent-bg)] text-[var(--accent)] font-semibold"
+                          : "hover:bg-[var(--hover-bg)]"
+                      }`}
+                    >
+                      <ChangeBadge kind={ef.kind} />
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate">{ef.name}</div>
+                        <div class="text-[10px] text-[var(--subtle)] truncate">{ef.crateName}</div>
+                      </div>
+                    </button>
+                  );
+                }}
+              </For>
+            </Show>
+
             <Show when={changed().values.length > 0}>
               <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
                 Values ({changed().values.length})
@@ -2569,6 +2821,9 @@ export function DiffIde(props: {
                 <Show when={changed().services.length > 0}>
                   <span class="d-badge service">{changed().services.length} services</span>
                 </Show>
+                <Show when={changed().effects.length > 0}>
+                  <span class="d-badge effect">{changed().effects.length} effects</span>
+                </Show>
                 <span class="d-badge">{changed().values.length} values</span>
                 <span class="d-badge">{changed().tables.length} tables</span>
                 <button
@@ -2607,6 +2862,14 @@ export function DiffIde(props: {
                   )}
                 >
                   {(entry) => <ServiceDiffSection entry={entry} />}
+                </For>
+
+                <For
+                  each={changed().effects.filter(
+                    (ef) => selectedId() === "all" || selectedId() === `effect:${ef.key}`,
+                  )}
+                >
+                  {(entry) => <EffectDiffSection entry={entry} />}
                 </For>
 
                 <For

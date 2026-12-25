@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use archetype_ir::{
     ChangeKind, CreationModel, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainAtlas,
-    DomainDiff, EmittedEvent, EntityMethodModel, EntityModel, EntityPersistenceModel,
-    EntityQueryModel, EventVariantModel, FieldChange, GuardRule, IdempotencyRule,
-    MigrationSchema, RepoCustomFnModel, RepoSqlQuery, ServiceCallStep, ServiceMethodModel,
-    ServiceModel, SourceLoc, SourceMap, SqlIndexModel, SqlTableModel, ValueMethodModel,
-    ValueObjectModel,
+    DomainDiff, EffectAuthz, EffectModel, EmittedEvent, EntityMethodModel, EntityModel,
+    EntityPersistenceModel, EntityQueryModel, EventVariantModel, FieldChange, GuardRule,
+    IdempotencyRule, MigrationSchema, RepoCustomFnModel, RepoSqlQuery, ServiceCallStep,
+    ServiceMethodModel, ServiceModel, SourceLoc, SourceMap, SqlIndexModel, SqlTableModel,
+    ValueMethodModel, ValueObjectModel,
 };
 
 pub fn diff(
@@ -22,6 +22,7 @@ pub fn diff(
         entities: Vec::new(),
         values: Vec::new(),
         services: Vec::new(),
+        effects: Vec::new(),
         migrations: Vec::new(),
         warnings: Vec::new(),
     };
@@ -114,6 +115,33 @@ pub fn diff(
                 &mut out,
             );
         }
+
+        let empty_effs = BTreeMap::new();
+        let b_effs = base
+            .crates
+            .get(crate_name)
+            .map(|c| &c.effects)
+            .unwrap_or(&empty_effs);
+        let h_effs = head
+            .crates
+            .get(crate_name)
+            .map(|c| &c.effects)
+            .unwrap_or(&empty_effs);
+
+        for name in b_effs
+            .keys()
+            .chain(h_effs.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            diff_effect(
+                crate_name,
+                &name,
+                b_effs.get(&name),
+                h_effs.get(&name),
+                &mut out,
+            );
+        }
     }
 
     diff_migrations(&base.migrations, &head.migrations, &mut out);
@@ -123,20 +151,23 @@ pub fn diff(
         .iter()
         .chain(out.values.iter())
         .chain(out.services.iter())
+        .chain(out.effects.iter())
         .chain(out.migrations.iter())
     {
         let mut ids_to_map = vec![item.node_id.clone()];
-        // Also ensure parent `entity:{crate}::{name}`, `value:{crate}::{name}`, or `service:{crate}::{name}` is mapped for HTML SpecDiffBlock!
+        // Also ensure parent `entity:{crate}::{name}`, `value:{crate}::{name}`, `service:{crate}::{name}`, or `effect:{crate}::{name}` is mapped for HTML SpecDiffBlock!
         if let Some((prefix, rest)) = item.node_id.split_once(':')
             && !matches!(
                 prefix,
-                "entity" | "value" | "service" | "table" | "sql_enum" | "sql_obj"
+                "entity" | "value" | "service" | "effect" | "table" | "sql_enum" | "sql_obj"
             )
         {
             let parts: Vec<&str> = rest.split("::").collect();
             if parts.len() >= 2 {
                 let parent_kind = if prefix.starts_with("svc_") {
                     "service"
+                } else if prefix.starts_with("effect_") {
+                    "effect"
                 } else if prefix.starts_with('v') {
                     "value"
                 } else {
@@ -2019,4 +2050,190 @@ fn format_service_step(st: &ServiceCallStep) -> String {
         None => st.target.clone(),
     };
     format!("[{}] {target}::{}", st.kind.as_str(), st.method)
+}
+
+fn format_effect_authz(a: &EffectAuthz) -> String {
+    if let Some(actor) = &a.actor {
+        format!("{}({actor})", a.kind)
+    } else {
+        match (&a.object, &a.action) {
+            (Some(obj), Some(act)) => format!("{}({obj}, {act})", a.kind),
+            (Some(obj), None) => format!("{}({obj})", a.kind),
+            (None, Some(act)) => format!("{}({act})", a.kind),
+            (None, None) => a.kind.clone(),
+        }
+    }
+}
+
+fn diff_effect(
+    crate_name: &str,
+    name: &str,
+    base: Option<&EffectModel>,
+    head: Option<&EffectModel>,
+    out: &mut DomainDiff,
+) {
+    match (base, head) {
+        (None, Some(h)) => {
+            let mut details = Vec::new();
+            details.push(format!(
+                "caps: [{}, {}{}]",
+                h.host.as_str(),
+                h.io.as_str(),
+                if h.pause == archetype_ir::EffectPause::MayPause {
+                    ", may_pause"
+                } else {
+                    ""
+                }
+            ));
+            if let Some(en) = &h.effect_name {
+                details.push(format!("name: \"{en}\""));
+            }
+            for st in &h.stages {
+                for a in &st.authz {
+                    details.push(format!("+ authz {}", format_effect_authz(a)));
+                }
+                for s in &st.steps {
+                    details.push(format!(
+                        "+ [{}] {}",
+                        st.kind.as_str(),
+                        format_service_step(s)
+                    ));
+                }
+            }
+            out.effects.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id: format!("effect:{crate_name}::{name}"),
+                crate_name: crate_name.to_string(),
+                summary: format!("effect {name} added [{}]", h.host.as_str()),
+                details,
+            });
+        }
+        (Some(b), None) => {
+            out.effects.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id: format!("effect:{crate_name}::{name}"),
+                crate_name: crate_name.to_string(),
+                summary: format!("effect {name} removed [{}]", b.host.as_str()),
+                details: Vec::new(),
+            });
+        }
+        (Some(b), Some(h)) => {
+            let mut details = Vec::new();
+            if b.host != h.host {
+                details.push(format!(
+                    "~ host: {} -> {}",
+                    b.host.as_str(),
+                    h.host.as_str()
+                ));
+            }
+            if b.host_meta != h.host_meta {
+                details.push("~ host_meta changed".to_string());
+            }
+            if b.io != h.io {
+                details.push(format!("~ io: {} -> {}", b.io.as_str(), h.io.as_str()));
+            }
+            if b.pause != h.pause {
+                details.push(format!(
+                    "~ pause: {} -> {}",
+                    b.pause.as_str(),
+                    h.pause.as_str()
+                ));
+            }
+            if b.inherits != h.inherits {
+                details.push(format!(
+                    "~ inherits: {} -> {}",
+                    b.inherits.as_deref().unwrap_or("mints"),
+                    h.inherits.as_deref().unwrap_or("mints")
+                ));
+            }
+            if b.effect_name != h.effect_name {
+                details.push(format!(
+                    "~ name: {} -> {}",
+                    b.effect_name.as_deref().unwrap_or("none"),
+                    h.effect_name.as_deref().unwrap_or("none")
+                ));
+            }
+            if b.args != h.args || b.done != h.done {
+                details.push(format!(
+                    "~ sig: {} -> {}  ==>  {} -> {}",
+                    b.args.as_deref().unwrap_or("()"),
+                    b.done.as_deref().unwrap_or("()"),
+                    h.args.as_deref().unwrap_or("()"),
+                    h.done.as_deref().unwrap_or("()")
+                ));
+            }
+            if b.rejection != h.rejection {
+                details.push(format!(
+                    "~ rejection: {} -> {}",
+                    b.rejection.as_deref().unwrap_or("none"),
+                    h.rejection.as_deref().unwrap_or("none")
+                ));
+            }
+            let b_sc: BTreeSet<&str> = b.scope_bounds.iter().map(String::as_str).collect();
+            let h_sc: BTreeSet<&str> = h.scope_bounds.iter().map(String::as_str).collect();
+            for s in h_sc.difference(&b_sc) {
+                details.push(format!("+ scope {s}"));
+            }
+            for s in b_sc.difference(&h_sc) {
+                details.push(format!("- scope {s}"));
+            }
+
+            let b_authz: BTreeSet<String> = b
+                .stages
+                .iter()
+                .flat_map(|st| st.authz.iter().map(format_effect_authz))
+                .collect();
+            let h_authz: BTreeSet<String> = h
+                .stages
+                .iter()
+                .flat_map(|st| st.authz.iter().map(format_effect_authz))
+                .collect();
+            for a in h_authz.difference(&b_authz) {
+                details.push(format!("+ authz {a}"));
+            }
+            for a in b_authz.difference(&h_authz) {
+                details.push(format!("- authz {a}"));
+            }
+
+            let b_steps: Vec<String> = b
+                .stages
+                .iter()
+                .flat_map(|st| {
+                    st.steps
+                        .iter()
+                        .map(move |s| format!("[{}] {}", st.kind.as_str(), format_service_step(s)))
+                })
+                .collect();
+            let h_steps: Vec<String> = h
+                .stages
+                .iter()
+                .flat_map(|st| {
+                    st.steps
+                        .iter()
+                        .map(move |s| format!("[{}] {}", st.kind.as_str(), format_service_step(s)))
+                })
+                .collect();
+            if b_steps != h_steps {
+                let b_set: BTreeSet<&str> = b_steps.iter().map(String::as_str).collect();
+                let h_set: BTreeSet<&str> = h_steps.iter().map(String::as_str).collect();
+                for s in h_set.difference(&b_set) {
+                    details.push(format!("+ step {s}"));
+                }
+                for s in b_set.difference(&h_set) {
+                    details.push(format!("- step {s}"));
+                }
+            }
+
+            if !details.is_empty() {
+                out.effects.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id: format!("effect:{crate_name}::{name}"),
+                    crate_name: crate_name.to_string(),
+                    summary: format!("effect {name} changed [{}]", h.host.as_str()),
+                    details,
+                });
+            }
+        }
+        (None, None) => {}
+    }
 }

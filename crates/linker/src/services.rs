@@ -505,6 +505,15 @@ struct SvcResolveCtx<'a> {
 }
 
 impl SvcResolveCtx<'_> {
+    fn has_own(&self, c: &str, t: &str, m: &str) -> bool {
+        self.service_public_methods
+            .get(&(c.to_string(), t.to_string()))
+            .is_some_and(|x| x.contains_key(m))
+            || self
+                .entity_method_kind
+                .contains_key(&(c.to_string(), t.to_string(), m.to_string()))
+    }
+
     fn resolve_type(
         &self,
         caller_crate: &str,
@@ -677,7 +686,9 @@ impl SvcResolveCtx<'_> {
                             .unwrap_or_else(|| (cur_crate.clone(), ret.clone()));
                         cur_crate = nc;
                         cur_ty = nt;
-                    } else if is_passthrough_method(name) {
+                    } else if is_passthrough_method(name)
+                        && !self.has_own(&cur_crate, &cur_ty, name)
+                    {
                         continue;
                     } else {
                         return None;
@@ -696,7 +707,7 @@ impl SvcResolveCtx<'_> {
         depth: usize,
         visited: &mut BTreeSet<String>,
     ) -> Vec<ServiceCallStep> {
-        if depth > 3 {
+        if depth > 6 {
             return Vec::new();
         }
         let Some(fact) =
@@ -798,7 +809,7 @@ impl SvcResolveCtx<'_> {
                     cur_ty = nt;
                 }
                 ChainStep::Method(name) => {
-                    if is_passthrough_method(name) {
+                    if is_passthrough_method(name) && !self.has_own(&cur_crate, &cur_ty, name) {
                         continue;
                     }
                     let target_crate = if cur_crate != cname {
@@ -1019,7 +1030,7 @@ impl SvcResolveCtx<'_> {
                     cur_ty = nt;
                 }
                 ChainStep::Method(name) => {
-                    if is_passthrough_method(name) {
+                    if is_passthrough_method(name) && !self.has_own(&cur_crate, &cur_ty, name) {
                         continue;
                     }
                     if self.service_set.contains(&(cur_crate.clone(), cur_ty.clone()))
@@ -1062,25 +1073,57 @@ fn is_passthrough_method(name: &str) -> bool {
         "clone"
             | "as_ref"
             | "as_mut"
+            | "as_deref"
+            | "as_deref_mut"
+            | "borrow"
+            | "borrow_mut"
             | "deref"
+            | "deref_mut"
             | "unwrap"
+            | "unwrap_or_default"
             | "expect"
+            | "ok"
             | "ok_or"
             | "ok_or_else"
+            | "lift"
+            | "into_fault"
             | "map"
             | "and_then"
             | "into"
-            | "lift"
+            | "map_err"
+            | "context"
+            | "with_context"
             | "narrow_rejected"
             | "narrow_rejected_with"
-            | "map_err"
+            | "classify"
+            | "filter"
+            | "into_page"
+            | "into_executed"
+            | "executed"
+            | "into_inner"
             | "iter"
+            | "iter_mut"
             | "into_iter"
+            | "collect"
+            | "copied"
+            | "cloned"
             | "values"
+            | "values_mut"
+            | "last"
+            | "first"
             | "get"
             | "get_mut"
-            | "first"
-            | "last"
+            | "get_persisted"
+            | "get_persisted_mut"
+            | "find_persisted"
+            | "find_persisted_mut"
+            | "iter_persisted"
+            | "iter_persisted_mut"
+            | "entities"
+            | "entities_mut"
+            | "remove"
+            | "maybe_value"
+            | "value"
             | "await"
     )
 }

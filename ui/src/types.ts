@@ -37,6 +37,7 @@ export interface CrateModel {
   entities: Record<string, EntityModel>;
   values?: Record<string, ValueObjectModel>;
   services?: Record<string, ServiceModel>;
+  effects?: Record<string, EffectModel>;
 }
 
 export interface EntityModel {
@@ -257,7 +258,8 @@ export type ServiceStepKind =
   | "service_call"
   | "ledger_call"
   | "job_spawn"
-  | "sub_effect_call";
+  | "sub_effect_call"
+  | "wake";
 
 export interface ServiceDepModel {
   field: string;
@@ -294,6 +296,62 @@ export interface ServiceModel {
   dependencies?: ServiceDepModel[];
   operations?: Record<string, ServiceMethodModel>;
   queries?: Record<string, ServiceMethodModel>;
+}
+
+export type EffectHostKind =
+  | "synchronous"
+  | "job"
+  | "sweep"
+  | "subscription"
+  | "keyed_subscription"
+  | "inbox"
+  | "resident"
+  | "batch"
+  | "sub_effect"
+  | "unregistered";
+
+export type EffectIo = "db_only" | "with_io";
+export type EffectPause = "never_pauses" | "may_pause";
+export type EffectStageKind = "tx" | "io";
+
+export interface EffectHostMeta {
+  queue?: string | null;
+  key?: string | null;
+  dedup_key?: string | null;
+  max_concurrent?: string | null;
+  sweep_struct?: string | null;
+  sweep_item?: string | null;
+  sweep_shard?: string | null;
+}
+
+export interface EffectAuthz {
+  kind: string;
+  object?: string | null;
+  action?: string | null;
+  actor?: string | null;
+}
+
+export interface EffectStage {
+  kind: EffectStageKind;
+  authz?: EffectAuthz[];
+  steps?: ServiceCallStep[];
+}
+
+export interface EffectModel {
+  name: string;
+  effect_name?: string | null;
+  vis: Visibility;
+  host: EffectHostKind;
+  host_meta?: EffectHostMeta | null;
+  io: EffectIo;
+  pause: EffectPause;
+  inherits?: string | null;
+  args?: string | null;
+  done?: string | null;
+  rejection?: string | null;
+  scope_bounds?: string[];
+  stages?: EffectStage[];
+  called_by?: EntityCaller[];
 }
 
 export interface MigrationSchema {
@@ -364,6 +422,7 @@ export interface DomainDiff {
   entities: DiffItem[];
   values?: DiffItem[];
   services?: DiffItem[];
+  effects?: DiffItem[];
   migrations?: DiffItem[];
   warnings: string[];
 }

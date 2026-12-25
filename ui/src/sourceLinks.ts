@@ -244,6 +244,14 @@ export class SourceMapIndex {
     return this.get(`${nodeKind}:${crateName}::${serviceName}::${fnName}`);
   }
 
+  effect(crateName: string, effectName: string): SourceLoc | null {
+    return this.get(`effect:${crateName}::${effectName}`);
+  }
+
+  effectHost(crateName: string, effectName: string): SourceLoc | null {
+    return this.get(`effect_host:${crateName}::${effectName}`);
+  }
+
   table(tableName: string): SourceLoc | null {
     return this.get(`table::${tableName}`);
   }

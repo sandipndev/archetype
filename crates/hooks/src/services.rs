@@ -419,10 +419,14 @@ fn extract_scope_bounds(generics: &syn::Generics) -> Vec<String> {
                 || b.contains("::Into<")
                 || b.contains("::TryInto<")
             {
-                let clean = b
-                    .rsplit_once("::")
-                    .map(|(_, r)| r.to_string())
-                    .unwrap_or(b);
+                let clean = if let Some(lt) = b.find('<') {
+                    let head = &b[..lt];
+                    let tail = &b[lt..];
+                    let short_head = head.rsplit("::").next().unwrap_or(head);
+                    format!("{short_head}{tail}")
+                } else {
+                    b
+                };
                 if !out.contains(&clean) {
                     out.push(clean);
                 }

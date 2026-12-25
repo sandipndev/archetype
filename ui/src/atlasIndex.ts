@@ -1,6 +1,7 @@
 import type {
   CrateModel,
   DomainAtlas,
+  EffectModel,
   EmittedEvent,
   EntityCaller,
   EntityMethodModel,
@@ -54,6 +55,14 @@ export interface IndexedService {
   methodCount: number;
 }
 
+export interface IndexedEffect {
+  crateName: string;
+  key: string;
+  model: EffectModel;
+  stepCount: number;
+  authzCount: number;
+}
+
 export interface CrateEdge {
   from: string;
   to: string;
@@ -71,10 +80,12 @@ export type Route =
   | { view: "entity"; crate: string; name: string; focusEvent?: string; focusFn?: string }
   | { view: "value"; crate: string; name: string }
   | { view: "service"; crate: string; name: string; focusFn?: string }
+  | { view: "effect"; crate: string; name: string }
   | { view: "table"; name: string }
   | { view: "caller"; crate: string }
   | { view: "entities" }
   | { view: "services" }
+  | { view: "effects" }
   | { view: "values" }
   | { view: "events" }
   | { view: "commands" }
@@ -88,6 +99,7 @@ export interface SearchEntry {
     | "entity"
     | "service"
     | "svc_op"
+    | "effect"
     | "value"
     | "event"
     | "cmd"
@@ -113,6 +125,9 @@ export interface AtlasIndex {
   services: IndexedService[];
   serviceByKey: Map<string, IndexedService>;
   servicesByShort: Map<string, IndexedService[]>;
+  effects: IndexedEffect[];
+  effectByKey: Map<string, IndexedEffect>;
+  effectsByShort: Map<string, IndexedEffect[]>;
   tables: SqlTableModel[];
   tableByName: Map<string, SqlTableModel>;
   tableEntities: Map<string, IndexedEntity[]>;
@@ -126,6 +141,7 @@ export interface AtlasIndex {
     crates: number;
     entities: number;
     services: number;
+    effects: number;
     values: number;
     events: number;
     commands: number;
@@ -182,6 +198,9 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
   const services: IndexedService[] = [];
   const serviceByKey = new Map<string, IndexedService>();
   const servicesByShort = new Map<string, IndexedService[]>();
+  const effects: IndexedEffect[] = [];
+  const effectByKey = new Map<string, IndexedEffect>();
+  const effectsByShort = new Map<string, IndexedEffect[]>();
 
   const tables = Object.values(atlas.migrations?.tables ?? {}).sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -346,6 +365,25 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       shortArr.push(isvc);
       servicesByShort.set(s.name, shortArr);
     }
+
+    const effList = Object.values(c.effects ?? {}).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ef of effList) {
+      const key = `${c.name}::${ef.name}`;
+      const stepCount = (ef.stages ?? []).reduce((acc, st) => acc + (st.steps?.length ?? 0), 0);
+      const authzCount = (ef.stages ?? []).reduce((acc, st) => acc + (st.authz?.length ?? 0), 0);
+      const ief: IndexedEffect = {
+        crateName: c.name,
+        key,
+        model: ef,
+        stepCount,
+        authzCount,
+      };
+      effects.push(ief);
+      effectByKey.set(key, ief);
+      const shortArr = effectsByShort.get(ef.name) ?? [];
+      shortArr.push(ief);
+      effectsByShort.set(ef.name, shortArr);
+    }
   }
 
   // Cross-crate edges & external callers
@@ -394,6 +432,19 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
             isvc.crateName,
             st.target_crate,
             `${isvc.model.name}::${m.name} -> ${st.target}::${st.method}()`,
+          );
+        }
+      }
+    }
+  }
+  for (const ief of effects) {
+    for (const stg of ief.model.stages ?? []) {
+      for (const st of stg.steps ?? []) {
+        if (st.target_crate) {
+          addEdge(
+            ief.crateName,
+            st.target_crate,
+            `${ief.model.name} -> ${st.target}::${st.method}()`,
           );
         }
       }
@@ -488,6 +539,20 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       });
     }
   }
+  for (const ief of effects) {
+    const ef = ief.model;
+    const authzText = (ef.stages ?? [])
+      .flatMap((st) => st.authz ?? [])
+      .map((a) => `${a.object ?? ""} ${a.action ?? ""} ${a.actor ?? ""}`)
+      .join(" ");
+    searchCorpus.push({
+      kind: "effect",
+      name: ef.name,
+      sub: `${ief.crateName} · ${ef.host}`,
+      route: { view: "effect", crate: ief.crateName, name: ef.name },
+      search: `${ef.name} ${ef.effect_name ?? ""} ${ief.crateName} ${ef.host} ${ef.io} ${ef.rejection ?? ""} ${authzText}`.toLowerCase(),
+    });
+  }
   for (const t of tables) {
     searchCorpus.push({
       kind: "table",
@@ -521,6 +586,9 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     services,
     serviceByKey,
     servicesByShort,
+    effects,
+    effectByKey,
+    effectsByShort,
     tables,
     tableByName,
     tableEntities,
@@ -534,6 +602,7 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       crates: crates.length,
       entities: entities.length,
       services: services.length,
+      effects: effects.length,
       values: values.length,
       events: allEvents.length,
       commands: allCommands.length,

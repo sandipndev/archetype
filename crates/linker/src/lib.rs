@@ -14,6 +14,7 @@ use archetype_ir::{
 use archetype_loader::LoadedRepo;
 
 mod callers;
+mod effects;
 mod event_order;
 mod migrations;
 mod services;
@@ -101,6 +102,12 @@ fn link_internal(
     let mut all_fn_calls: Vec<(String, archetype_hooks::callers::FnCallFact)> = Vec::new();
     let mut all_service_defs: Vec<(String, archetype_hooks::services::ServiceDefFact)> = Vec::new();
     let mut all_service_impls: Vec<(String, archetype_hooks::services::ServiceImplFact)> = Vec::new();
+    let mut all_effect_impls: Vec<(String, archetype_hooks::effects::EffectImplFact)> = Vec::new();
+    let mut all_sweep_impls: Vec<(String, archetype_hooks::effects::SweepImplFact)> = Vec::new();
+    let mut all_job_args: Vec<(String, archetype_hooks::effects::JobArgsFact)> = Vec::new();
+    let mut all_host_regs: Vec<(String, archetype_hooks::effects::HostRegFact)> = Vec::new();
+    let mut all_effect_handles: Vec<(String, archetype_hooks::effects::HandleFieldFact)> =
+        Vec::new();
 
     for f in facts {
         for (node_id, loc) in f.source_locs {
@@ -192,6 +199,21 @@ fn link_internal(
         }
         for si in f.service_impls {
             all_service_impls.push((f.crate_name.clone(), si));
+        }
+        for ei in f.effect_impls {
+            all_effect_impls.push((f.crate_name.clone(), ei));
+        }
+        for sw in f.sweep_impls {
+            all_sweep_impls.push((f.crate_name.clone(), sw));
+        }
+        for ja in f.job_args {
+            all_job_args.push((f.crate_name.clone(), ja));
+        }
+        for hr in f.host_regs {
+            all_host_regs.push((f.crate_name.clone(), hr));
+        }
+        for eh in f.effect_handle_fields {
+            all_effect_handles.push((f.crate_name.clone(), eh));
         }
 
         if let Some(cm) = atlas.crates.get_mut(&f.crate_name) {
@@ -1222,6 +1244,22 @@ fn link_internal(
         &all_fn_calls,
         all_service_defs,
         all_service_impls,
+    );
+
+    // 9d. Attach Effects & Sweeps (Host, Capabilities, UseCase Authz, Tx/Io Stages, Args->Effect spawn resolution, `called_by`)
+    effects::attach_effects(
+        &mut atlas,
+        &mut sourcemap,
+        &crate_deps,
+        &repo_to_entity,
+        &all_struct_types,
+        &all_type_aliases,
+        &all_fn_calls,
+        all_effect_impls,
+        all_sweep_impls,
+        all_job_args,
+        all_host_regs,
+        all_effect_handles,
     );
 
     // 10. Parse SQL migration schema (`*/migrations/*.sql`)

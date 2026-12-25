@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use archetype_ir::{
-    DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EmittedEvent, EntityMethodModel,
-    FieldChange, IdempotencyRule, ServiceMethodModel, ServiceModel, SourceLoc, SourceMap,
-    ValueMethodModel, ValueObjectModel,
+    DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EffectAuthz, EffectModel, EffectPause,
+    EmittedEvent, EntityMethodModel, FieldChange, IdempotencyRule, ServiceMethodModel,
+    ServiceModel, SourceLoc, SourceMap, ValueMethodModel, ValueObjectModel,
 };
 use serde::Serialize;
 
@@ -84,6 +84,7 @@ fn should_embed_source_key(key: &str) -> bool {
         || key.starts_with("service:")
         || key.starts_with("svc_op:")
         || key.starts_with("svc_query:")
+        || key.starts_with("effect:")
 }
 
 fn extract_source_snippets(
@@ -145,6 +146,12 @@ fn prune_atlas_against(target: &DomainAtlas, other: &DomainAtlas) -> DomainAtlas
             let o_svc = o_crate.and_then(|c| c.services.get(sname));
             if o_svc != Some(t_svc) {
                 pruned_crate.services.insert(sname.clone(), t_svc.clone());
+            }
+        }
+        for (ename, t_eff) in &t_crate.effects {
+            let o_eff = o_crate.and_then(|c| c.effects.get(ename));
+            if o_eff != Some(t_eff) {
+                pruned_crate.effects.insert(ename.clone(), t_eff.clone());
             }
         }
         if !pruned_crate.is_empty() {
@@ -209,6 +216,18 @@ fn collect_pruned_sourcemap(
         }
         for sname in cm.services.keys() {
             let needle = format!(":{cname}::{sname}");
+            for (k, v) in &full_sm.entries {
+                if k.contains(&needle) {
+                    out.entry(k.clone()).or_insert_with(|| SourceLoc {
+                        file: v.file.clone(),
+                        start_line: v.start_line,
+                        end_line: v.end_line,
+                    });
+                }
+            }
+        }
+        for ename in cm.effects.keys() {
+            let needle = format!(":{cname}::{ename}");
             for (k, v) in &full_sm.entries {
                 if k.contains(&needle) {
                     out.entry(k.clone()).or_insert_with(|| SourceLoc {
@@ -837,6 +856,10 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
             render_service(&mut w, sourcemap, crate_name, sname, svc);
         }
 
+        for (ename, eff) in &cm.effects {
+            render_effect(&mut w, sourcemap, crate_name, ename, eff);
+        }
+
         w.blank();
     }
 
@@ -1238,10 +1261,11 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
         diff.repo_name, diff.base_ref, diff.head_ref
     ));
     w.writeln(&format!(
-        "# summary: entity_changes={} value_changes={} service_changes={} migration_changes={}",
+        "# summary: entity_changes={} value_changes={} service_changes={} effect_changes={} migration_changes={}",
         diff.entities.len(),
         diff.values.len(),
         diff.services.len(),
+        diff.effects.len(),
         diff.migrations.len()
     ));
     w.blank();
@@ -1254,6 +1278,7 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
     render_diff_bucket(&mut w, dmap, "entities", &diff.entities);
     render_diff_bucket(&mut w, dmap, "values", &diff.values);
     render_diff_bucket(&mut w, dmap, "services", &diff.services);
+    render_diff_bucket(&mut w, dmap, "effects", &diff.effects);
     render_diff_bucket(&mut w, dmap, "migrations", &diff.migrations);
 
     if !diff.warnings.is_empty() {
@@ -1380,5 +1405,116 @@ fn render_service_method(
             .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
             .collect();
         w.writeln(&format!("      called_by: {}", callers.join(", ")));
+    }
+}
+
+fn format_effect_authz(a: &EffectAuthz) -> String {
+    if let Some(actor) = &a.actor {
+        format!("{}({actor})", a.kind)
+    } else {
+        match (&a.object, &a.action) {
+            (Some(obj), Some(act)) => format!("{}({obj}, {act})", a.kind),
+            (Some(obj), None) => format!("{}({obj})", a.kind),
+            (None, Some(act)) => format!("{}({act})", a.kind),
+            (None, None) => a.kind.clone(),
+        }
+    }
+}
+
+fn render_effect(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    ename: &str,
+    eff: &EffectModel,
+) {
+    let mut tags = vec![eff.host.as_str().to_string(), eff.io.as_str().to_string()];
+    if eff.pause == EffectPause::MayPause {
+        tags.push("may_pause".to_string());
+    }
+    if let Some(inh) = &eff.inherits {
+        tags.push(format!("inherits:{inh}"));
+    }
+    let name_lit = eff
+        .effect_name
+        .as_deref()
+        .map(|n| format!(" \"{n}\""))
+        .unwrap_or_default();
+    let eln = w.writeln(&format!(
+        "  effect {} {}{name_lit} [{}]",
+        eff.vis.as_str(),
+        ename,
+        tags.join(", ")
+    ));
+    sourcemap.set_output_line(&format!("effect:{crate_name}::{ename}"), eln);
+
+    if let Some(meta) = &eff.host_meta {
+        let mut parts = Vec::new();
+        if let Some(q) = &meta.queue {
+            parts.push(format!("queue={q}"));
+        }
+        if let Some(k) = &meta.key {
+            parts.push(format!("key={k}"));
+        }
+        if let Some(d) = &meta.dedup_key {
+            parts.push(format!("dedup_key={d}"));
+        }
+        if let Some(mc) = &meta.max_concurrent {
+            parts.push(format!("max_concurrent={mc}"));
+        }
+        if let Some(sw) = &meta.sweep_struct {
+            parts.push(format!("sweep={sw}"));
+        }
+        if let Some(it) = &meta.sweep_item {
+            parts.push(format!("item={it}"));
+        }
+        if let Some(sh) = &meta.sweep_shard {
+            parts.push(format!("shard={sh}"));
+        }
+        if !parts.is_empty() {
+            w.writeln(&format!("    host: {}", parts.join(", ")));
+        }
+    }
+
+    if eff.args.is_some() || eff.done.is_some() {
+        w.writeln(&format!(
+            "    sig: {} -> {}",
+            eff.args.as_deref().unwrap_or("()"),
+            eff.done.as_deref().unwrap_or("()")
+        ));
+    }
+    if let Some(rej) = &eff.rejection {
+        w.writeln(&format!("    reject: {rej}"));
+    }
+    if !eff.scope_bounds.is_empty() {
+        w.writeln(&format!("    scope: {}", eff.scope_bounds.join(" + ")));
+    }
+    for stage in &eff.stages {
+        let authz_str = if stage.authz.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = stage.authz.iter().map(format_effect_authz).collect();
+            format!(" authz: {}", items.join(", "))
+        };
+        w.writeln(&format!("    stage [{}]{authz_str}", stage.kind.as_str()));
+        for st in &stage.steps {
+            let tgt = match &st.target_crate {
+                Some(c) => format!("{c}::{}", st.target),
+                None => st.target.clone(),
+            };
+            w.writeln(&format!(
+                "      -> [{}] {tgt}::{}",
+                st.kind.as_str(),
+                st.method
+            ));
+        }
+    }
+    if !eff.called_by.is_empty() {
+        let callers: Vec<String> = eff
+            .called_by
+            .iter()
+            .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
+            .collect();
+        w.writeln(&format!("    called_by: {}", callers.join(", ")));
     }
 }

@@ -122,6 +122,8 @@ pub struct CrateModel {
     pub values: BTreeMap<String, ValueObjectModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, ServiceModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effects: BTreeMap<String, EffectModel>,
 }
 
 impl CrateModel {
@@ -133,11 +135,15 @@ impl CrateModel {
             entities: BTreeMap::new(),
             values: BTreeMap::new(),
             services: BTreeMap::new(),
+            effects: BTreeMap::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entities.is_empty() && self.values.is_empty() && self.services.is_empty()
+        self.entities.is_empty()
+            && self.values.is_empty()
+            && self.services.is_empty()
+            && self.effects.is_empty()
     }
 }
 
@@ -574,6 +580,7 @@ pub enum ServiceStepKind {
     LedgerCall,
     JobSpawn,
     SubEffectCall,
+    Wake,
 }
 
 impl ServiceStepKind {
@@ -588,6 +595,7 @@ impl ServiceStepKind {
             Self::LedgerCall => "ledger",
             Self::JobSpawn => "spawn",
             Self::SubEffectCall => "effect",
+            Self::Wake => "wake",
         }
     }
 }
@@ -630,6 +638,163 @@ pub struct ServiceMethodModel {
     pub grants: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<ServiceCallStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub called_by: Vec<EntityCaller>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectHostKind {
+    Synchronous,
+    Job,
+    Sweep,
+    Subscription,
+    KeyedSubscription,
+    Inbox,
+    Resident,
+    Batch,
+    SubEffect,
+    Unregistered,
+}
+
+impl EffectHostKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Synchronous => "sync",
+            Self::Job => "job",
+            Self::Sweep => "sweep",
+            Self::Subscription => "subscription",
+            Self::KeyedSubscription => "keyed_sub",
+            Self::Inbox => "inbox",
+            Self::Resident => "resident",
+            Self::Batch => "batch",
+            Self::SubEffect => "sub_effect",
+            Self::Unregistered => "effect",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectIo {
+    DbOnly,
+    WithIo,
+}
+
+impl EffectIo {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DbOnly => "db_only",
+            Self::WithIo => "with_io",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectPause {
+    NeverPauses,
+    MayPause,
+}
+
+impl EffectPause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NeverPauses => "never_pauses",
+            Self::MayPause => "may_pause",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectStageKind {
+    Tx,
+    Io,
+}
+
+impl EffectStageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tx => "tx",
+            Self::Io => "io",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EffectHostMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_struct: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_shard: Option<String>,
+}
+
+impl EffectHostMeta {
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_none()
+            && self.key.is_none()
+            && self.dedup_key.is_none()
+            && self.max_concurrent.is_none()
+            && self.sweep_struct.is_none()
+            && self.sweep_item.is_none()
+            && self.sweep_shard.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EffectAuthz {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EffectStage {
+    pub kind: EffectStageKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authz: Vec<EffectAuthz>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ServiceCallStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectModel {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_name: Option<String>,
+    pub vis: Visibility,
+    pub host: EffectHostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_meta: Option<EffectHostMeta>,
+    pub io: EffectIo,
+    pub pause: EffectPause,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_bounds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<EffectStage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub called_by: Vec<EntityCaller>,
 }
