@@ -24,6 +24,7 @@ pub mod callers;
 pub mod effects;
 pub mod es_entity;
 pub mod ingress;
+pub mod ledger;
 pub mod services;
 
 #[derive(Debug, Default)]
@@ -67,6 +68,10 @@ pub struct FileFacts {
     pub plan_calls: Vec<effects::PlanCallFact>,
     pub entrypoints: Vec<ingress::EntrypointFact>,
     pub external_io_methods: Vec<ingress::ExternalIoMethodFact>,
+    pub ledger_templates: Vec<ledger::LedgerTemplateFact>,
+    pub account_structs: Vec<ledger::AccountStructFact>,
+    pub velocity_limits: Vec<ledger::VelocityLimitFact>,
+    pub ledger_method_postings: Vec<ledger::LedgerMethodPostingFact>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,
 }
@@ -83,6 +88,7 @@ pub fn run_all_hooks(repo: &LoadedRepo) -> Vec<FileFacts> {
         Box::new(services::ServiceHook),
         Box::new(effects::EffectHook),
         Box::new(ingress::IngressHook),
+        Box::new(ledger::LedgerHook),
     ];
 
     repo.files

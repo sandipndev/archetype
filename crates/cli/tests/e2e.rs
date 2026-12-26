@@ -2230,3 +2230,263 @@ pub fn routes() -> Router<()> {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn ledger_templates_postings_velocity_limits_and_diff_work() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-step5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core/credit\"]\n",
+    );
+    write(
+        &tmp,
+        "core/credit/Cargo.toml",
+        "[package]\nname = \"core-credit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &tmp,
+        "core/credit/src/lib.rs",
+        "pub mod ledger;\npub mod service;\n",
+    );
+    write(
+        &tmp,
+        "core/credit/src/ledger.rs",
+        r#"
+pub struct AccrualAccounts<R> {
+    pub receivable: AccountId<R>,
+    pub income: AccountId<InterestIncome>,
+}
+
+pub struct PaymentGlAccounts {
+    pub source: AccountId<CashSource>,
+    pub holding: AccountId<PaymentHolding>,
+}
+
+pub struct PaymentMemoAccounts {
+    pub memo_source: AccountId<MemoSource>,
+    pub memo_holding: AccountId<MemoHolding>,
+}
+
+pub const ACCRUE_INTEREST: TemplateFamily<AccrualAccounts<ReceivableNotYetDue>> = TemplateFamily {
+    code: "ACCRUE_INTEREST",
+    entity_type: "InterestAccrualCycle",
+    legs: &[
+        &Leg {
+            account: |a| a.receivable,
+            direction: DebitOrCredit::Debit,
+            layer: Layer::Settled,
+        },
+        &Leg {
+            account: |a| a.income,
+            direction: DebitOrCredit::Credit,
+            layer: Layer::Settled,
+        },
+    ],
+};
+
+pub const RECORD_PAYMENT: Pair<PaymentGlAccounts, PaymentMemoAccounts> = Pair {
+    on: TemplateFamily {
+        code: "RECORD_PAYMENT",
+        entity_type: "Payment",
+        legs: &[
+            &Leg { account: |a| a.source, direction: DebitOrCredit::Debit, layer: Layer::Settled },
+            &Leg { account: |a| a.holding, direction: DebitOrCredit::Credit, layer: Layer::Settled },
+        ],
+    },
+    off: TemplateFamily {
+        code: "RECORD_PAYMENT_MEMO",
+        entity_type: "Payment",
+        legs: &[
+            &Leg { account: |a| a.memo_source, direction: DebitOrCredit::Debit, layer: Layer::Pending },
+            &Leg { account: |a| a.memo_holding, direction: DebitOrCredit::Credit, layer: Layer::Pending },
+        ],
+    },
+};
+
+pub const PAYOUT_SETTLED_CODE: &str = "PAYOUT_SETTLED";
+
+pub struct PayoutSettled;
+impl PayoutSettled {
+    pub async fn ensure() -> Result<(), CreditFault> {
+        let tx_input = NewTxTemplateTransaction::builder()
+            .journal_id("params.journal_id")
+            .effective("params.effective")
+            .build()?;
+        let entries = vec![
+            NewTxTemplateEntry::builder()
+                .entry_type("'PAYOUT_SETTLED_DR'")
+                .currency("params.currency")
+                .account_id("params.outbound")
+                .direction("DEBIT")
+                .layer("SETTLED")
+                .units("params.amount")
+                .build()?,
+            NewTxTemplateEntry::builder()
+                .entry_type("'PAYOUT_SETTLED_CR'")
+                .currency("params.currency")
+                .account_id("params.offset")
+                .direction("CREDIT")
+                .layer("SETTLED")
+                .units("params.amount")
+                .build()?,
+        ];
+        let _tpl = NewTxTemplate::builder()
+            .code(PAYOUT_SETTLED_CODE)
+            .transaction(tx_input)
+            .entries(entries)
+            .build();
+        Ok(())
+    }
+}
+
+pub struct OverdraftPrevention;
+impl OverdraftPrevention {
+    pub fn limit() -> Result<NewVelocityLimit, Fatal> {
+        NewVelocityLimit::builder()
+            .name("Overdraft Prevention")
+            .limit(
+                NewLimit::builder()
+                    .balance(vec![
+                        NewBalanceLimit::builder()
+                            .layer("SETTLED")
+                            .amount("decimal('0.0')")
+                            .enforcement_direction("DEBIT")
+                            .always_active()
+                            .build()?,
+                    ])
+                    .build()?,
+            )
+            .build()
+    }
+}
+
+pub struct CreditLedger;
+impl CreditLedger {
+    pub async fn bootstrap(&self) -> Result<(), CreditFault> {
+        let _ = &ACCRUE_INTEREST;
+        let _ = &RECORD_PAYMENT;
+        Ok(())
+    }
+
+    fn build_accrual_posting(&self) {
+        let _ = &ACCRUE_INTEREST;
+    }
+
+    pub async fn post_interest(&self) -> Result<(), CreditFault> {
+        self.build_accrual_posting();
+        Ok(())
+    }
+
+    pub async fn post_payment(&self) -> Result<(), CreditFault> {
+        let _ = &RECORD_PAYMENT;
+        Ok(())
+    }
+
+    pub async fn post_payout_settled(&self) -> Result<(), CreditFault> {
+        let _ = PAYOUT_SETTLED_CODE;
+        Ok(())
+    }
+}
+"#,
+    );
+    write(
+        &tmp,
+        "core/credit/src/service.rs",
+        r#"
+pub struct CreditService {
+    ledger: CreditLedger,
+}
+
+impl CreditService {
+    pub async fn accrue<I: IamTypes>(
+        &self,
+        ctx: &mut impl AuthedWriteCtx<I>,
+    ) -> Result<(), CreditFault> {
+        self.ledger.post_interest().await?;
+        Ok(())
+    }
+}
+"#,
+    );
+
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "base step5"]);
+
+    // Modify a posting layer and velocity limit amount for diff testing
+    let updated = std::fs::read_to_string(tmp.join("core/credit/src/ledger.rs"))
+        .unwrap()
+        .replace(
+            "direction: DebitOrCredit::Debit,\n            layer: Layer::Settled,",
+            "direction: DebitOrCredit::Debit,\n            layer: Layer::Pending,",
+        )
+        .replace(".amount(\"decimal('0.0')\")", ".amount(\"decimal('100.0')\")");
+    write(&tmp, "core/credit/src/ledger.rs", &updated);
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "change accrual layer and overdraft limit"]);
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+    let atlas_out = tmp.join("atlas.archetype");
+    let status = Command::new(bin)
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&atlas_out)
+        .status()
+        .expect("run archetype atlas");
+    assert!(status.success());
+
+    let atlas_txt = std::fs::read_to_string(&atlas_out).unwrap();
+    assert!(
+        atlas_txt.contains("tx_template ACCRUE_INTEREST [on, entity:InterestAccrualCycle]")
+            && atlas_txt.contains("DR [PENDING] receivable (ReceivableNotYetDue)")
+            && atlas_txt.contains("CR [SETTLED] income (InterestIncome)"),
+        "expected enriched TemplateFamily postings: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("tx_template RECORD_PAYMENT [on, entity:Payment]")
+            && atlas_txt.contains("tx_template RECORD_PAYMENT_MEMO [off, entity:Payment]")
+            && atlas_txt.contains("DR [PENDING] memo_source (MemoSource)"),
+        "expected Pair on/off templates: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("tx_template PAYOUT_SETTLED")
+            && atlas_txt.contains("DR [SETTLED] params.outbound (params.amount) [params.currency] #PAYOUT_SETTLED_DR"),
+        "expected NewTxTemplate::builder() entries inside vec![]: {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("velocity_limit \"Overdraft Prevention\": DEBIT [SETTLED] <= decimal('100.0') [always_active]"),
+        "expected NewVelocityLimit::builder(): {atlas_txt}"
+    );
+    assert!(
+        atlas_txt.contains("[ledger] core-credit::CreditLedger::post_interest")
+            && atlas_txt.contains("[service] core-credit::CreditService::accrue")
+            && !atlas_txt.contains("CreditLedger::bootstrap"),
+        "expected posted_by linked via self-helper without bootstrap noise: {atlas_txt}"
+    );
+
+    let diff_out = tmp.join("diff.archetype");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD"])
+        .arg(&tmp)
+        .arg("-o")
+        .arg(&diff_out)
+        .status()
+        .expect("run archetype diff");
+    assert!(status.success());
+    let diff_txt = std::fs::read_to_string(&diff_out).unwrap();
+    assert!(
+        diff_txt.contains("ledger:")
+            && diff_txt.contains("tx_template ACCRUE_INTEREST")
+            && diff_txt.contains("velocity_limit \"Overdraft Prevention\""),
+        "expected ledger diff entries: {diff_txt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

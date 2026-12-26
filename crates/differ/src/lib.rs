@@ -4,9 +4,10 @@ use archetype_ir::{
     ChangeKind, CreationModel, DiffItem, DiffSourceMap, DiffSourceMapEntry, DomainAtlas,
     DomainDiff, EffectAuthz, EffectModel, EffectTrigger, EmittedEvent, EntityMethodModel,
     EntityModel, EntityPersistenceModel, EntityQueryModel, EntrypointModel, EventVariantModel,
-    FieldChange, GuardRule, IdempotencyRule, MigrationSchema, PlanPhaseModel, ProcessPlanModel,
-    RepoCustomFnModel, RepoSqlQuery, ServiceCallStep, ServiceMethodModel, ServiceModel, SourceLoc,
-    SourceMap, SqlIndexModel, SqlTableModel, ValueMethodModel, ValueObjectModel,
+    FieldChange, GuardRule, IdempotencyRule, LedgerPostingEntry, LedgerTemplateModel,
+    MigrationSchema, PlanPhaseModel, ProcessPlanModel, RepoCustomFnModel, RepoSqlQuery,
+    ServiceCallStep, ServiceMethodModel, ServiceModel, SourceLoc, SourceMap, SqlIndexModel,
+    SqlTableModel, ValueMethodModel, ValueObjectModel, VelocityLimitModel,
 };
 
 pub fn diff(
@@ -25,6 +26,7 @@ pub fn diff(
         effects: Vec::new(),
         entrypoints: Vec::new(),
         plans: Vec::new(),
+        ledger: Vec::new(),
         migrations: Vec::new(),
         warnings: Vec::new(),
     };
@@ -171,6 +173,60 @@ pub fn diff(
                 &mut out,
             );
         }
+
+        let empty_tpls = BTreeMap::new();
+        let b_tpls = base
+            .crates
+            .get(crate_name)
+            .map(|c| &c.ledger_templates)
+            .unwrap_or(&empty_tpls);
+        let h_tpls = head
+            .crates
+            .get(crate_name)
+            .map(|c| &c.ledger_templates)
+            .unwrap_or(&empty_tpls);
+
+        for code in b_tpls
+            .keys()
+            .chain(h_tpls.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            diff_ledger_template(
+                crate_name,
+                &code,
+                b_tpls.get(&code),
+                h_tpls.get(&code),
+                &mut out,
+            );
+        }
+
+        let empty_vels = BTreeMap::new();
+        let b_vels = base
+            .crates
+            .get(crate_name)
+            .map(|c| &c.velocity_limits)
+            .unwrap_or(&empty_vels);
+        let h_vels = head
+            .crates
+            .get(crate_name)
+            .map(|c| &c.velocity_limits)
+            .unwrap_or(&empty_vels);
+
+        for name in b_vels
+            .keys()
+            .chain(h_vels.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            diff_velocity_limit(
+                crate_name,
+                &name,
+                b_vels.get(&name),
+                h_vels.get(&name),
+                &mut out,
+            );
+        }
     }
 
     diff_plans(&base.plans, &head.plans, &mut out);
@@ -184,6 +240,7 @@ pub fn diff(
         .chain(out.effects.iter())
         .chain(out.entrypoints.iter())
         .chain(out.plans.iter())
+        .chain(out.ledger.iter())
         .chain(out.migrations.iter())
     {
         let mut ids_to_map = vec![item.node_id.clone()];
@@ -197,6 +254,8 @@ pub fn diff(
                     | "effect"
                     | "entrypoint"
                     | "plan"
+                    | "ledger_tpl"
+                    | "velocity"
                     | "table"
                     | "sql_enum"
                     | "sql_obj"
@@ -2466,5 +2525,150 @@ fn diff_entrypoint(
             }
         }
         (None, None) => {}
+    }
+}
+
+fn format_posting_entry(e: &LedgerPostingEntry) -> String {
+    let dir = match e.direction.as_str() {
+        "DEBIT" => "DR",
+        "CREDIT" => "CR",
+        other => other,
+    };
+    let mut s = format!("{dir} [{}] {}", e.layer, e.account);
+    if let Some(u) = &e.units {
+        s.push_str(&format!(" ({u})"));
+    }
+    if let Some(c) = &e.currency {
+        s.push_str(&format!(" [{c}]"));
+    }
+    s
+}
+
+fn diff_ledger_template(
+    crate_name: &str,
+    code: &str,
+    base: Option<&LedgerTemplateModel>,
+    head: Option<&LedgerTemplateModel>,
+    out: &mut DomainDiff,
+) {
+    let node_id = format!("ledger_tpl:{crate_name}::{code}");
+    match (base, head) {
+        (None, Some(h)) => {
+            let side = h
+                .side
+                .as_deref()
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
+            out.ledger.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id,
+                crate_name: crate_name.to_string(),
+                summary: format!("tx_template {code}{side} added ({} legs)", h.entries.len()),
+                details: h
+                    .entries
+                    .iter()
+                    .map(|e| format!("+ {}", format_posting_entry(e)))
+                    .collect(),
+            });
+        }
+        (Some(_), None) => {
+            out.ledger.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id,
+                crate_name: crate_name.to_string(),
+                summary: format!("tx_template {code} removed"),
+                details: Vec::new(),
+            });
+        }
+        (Some(b), Some(h)) => {
+            let mut details = Vec::new();
+            if b.side != h.side {
+                details.push(format!(
+                    "~ side: {} -> {}",
+                    b.side.as_deref().unwrap_or("none"),
+                    h.side.as_deref().unwrap_or("none")
+                ));
+            }
+            if b.journal != h.journal {
+                details.push(format!(
+                    "~ journal: {} -> {}",
+                    b.journal.as_deref().unwrap_or("none"),
+                    h.journal.as_deref().unwrap_or("none")
+                ));
+            }
+            if b.effective != h.effective {
+                details.push(format!(
+                    "~ effective: {} -> {}",
+                    b.effective.as_deref().unwrap_or("none"),
+                    h.effective.as_deref().unwrap_or("none")
+                ));
+            }
+            let b_entries: BTreeSet<String> = b.entries.iter().map(format_posting_entry).collect();
+            let h_entries: BTreeSet<String> = h.entries.iter().map(format_posting_entry).collect();
+            for e in h_entries.difference(&b_entries) {
+                details.push(format!("+ {e}"));
+            }
+            for e in b_entries.difference(&h_entries) {
+                details.push(format!("- {e}"));
+            }
+            if !details.is_empty() {
+                out.ledger.push(DiffItem {
+                    kind: ChangeKind::Modified,
+                    node_id,
+                    crate_name: crate_name.to_string(),
+                    summary: format!("tx_template {code} changed"),
+                    details,
+                });
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+fn diff_velocity_limit(
+    crate_name: &str,
+    name: &str,
+    base: Option<&VelocityLimitModel>,
+    head: Option<&VelocityLimitModel>,
+    out: &mut DomainDiff,
+) {
+    let node_id = format!("velocity:{crate_name}::{name}");
+    let fmt = |v: &VelocityLimitModel| {
+        let cond = v
+            .condition
+            .as_deref()
+            .map(|c| format!(" [{c}]"))
+            .unwrap_or_default();
+        format!("{} [{}] <= {}{cond}", v.direction, v.layer, v.amount)
+    };
+    match (base, head) {
+        (None, Some(h)) => {
+            out.ledger.push(DiffItem {
+                kind: ChangeKind::Added,
+                node_id,
+                crate_name: crate_name.to_string(),
+                summary: format!("velocity_limit \"{name}\" added: {}", fmt(h)),
+                details: Vec::new(),
+            });
+        }
+        (Some(_), None) => {
+            out.ledger.push(DiffItem {
+                kind: ChangeKind::Removed,
+                node_id,
+                crate_name: crate_name.to_string(),
+                summary: format!("velocity_limit \"{name}\" removed"),
+                details: Vec::new(),
+            });
+        }
+        (Some(b), Some(h)) if b != h => {
+            out.ledger.push(DiffItem {
+                kind: ChangeKind::Modified,
+                node_id,
+                crate_name: crate_name.to_string(),
+                summary: format!("velocity_limit \"{name}\" changed"),
+                details: vec![format!("- {}", fmt(b)), format!("+ {}", fmt(h))],
+            });
+        }
+        _ => {}
     }
 }

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use archetype_ir::{
     DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EffectAuthz, EffectModel, EffectPause,
     EmittedEvent, EntityMethodModel, EntrypointModel, FieldChange, IdempotencyRule,
-    ServiceMethodModel, ServiceModel, SourceLoc, SourceMap, ValueMethodModel, ValueObjectModel,
+    LedgerTemplateModel, ServiceMethodModel, ServiceModel, SourceLoc, SourceMap, ValueMethodModel,
+    ValueObjectModel, VelocityLimitModel,
 };
 use serde::Serialize;
 
@@ -86,6 +87,8 @@ fn should_embed_source_key(key: &str) -> bool {
         || key.starts_with("svc_query:")
         || key.starts_with("effect:")
         || key.starts_with("entrypoint:")
+        || key.starts_with("ledger_tpl:")
+        || key.starts_with("velocity:")
         || key.starts_with("trigger:")
         || key.starts_with("plan::")
 }
@@ -163,6 +166,22 @@ fn prune_atlas_against(target: &DomainAtlas, other: &DomainAtlas) -> DomainAtlas
                 pruned_crate
                     .entrypoints
                     .insert(epname.clone(), t_ep.clone());
+            }
+        }
+        for (tcode, t_tpl) in &t_crate.ledger_templates {
+            let o_tpl = o_crate.and_then(|c| c.ledger_templates.get(tcode));
+            if o_tpl != Some(t_tpl) {
+                pruned_crate
+                    .ledger_templates
+                    .insert(tcode.clone(), t_tpl.clone());
+            }
+        }
+        for (vname, t_vel) in &t_crate.velocity_limits {
+            let o_vel = o_crate.and_then(|c| c.velocity_limits.get(vname));
+            if o_vel != Some(t_vel) {
+                pruned_crate
+                    .velocity_limits
+                    .insert(vname.clone(), t_vel.clone());
             }
         }
         if !pruned_crate.is_empty() {
@@ -256,6 +275,26 @@ fn collect_pruned_sourcemap(
         }
         for epname in cm.entrypoints.keys() {
             let exact = format!("entrypoint:{cname}::{epname}");
+            if let Some(v) = full_sm.entries.get(&exact) {
+                out.entry(exact).or_insert_with(|| SourceLoc {
+                    file: v.file.clone(),
+                    start_line: v.start_line,
+                    end_line: v.end_line,
+                });
+            }
+        }
+        for tcode in cm.ledger_templates.keys() {
+            let exact = format!("ledger_tpl:{cname}::{tcode}");
+            if let Some(v) = full_sm.entries.get(&exact) {
+                out.entry(exact).or_insert_with(|| SourceLoc {
+                    file: v.file.clone(),
+                    start_line: v.start_line,
+                    end_line: v.end_line,
+                });
+            }
+        }
+        for vname in cm.velocity_limits.keys() {
+            let exact = format!("velocity:{cname}::{vname}");
             if let Some(v) = full_sm.entries.get(&exact) {
                 out.entry(exact).or_insert_with(|| SourceLoc {
                     file: v.file.clone(),
@@ -900,6 +939,14 @@ pub fn render_atlas(atlas: &DomainAtlas, sourcemap: &mut SourceMap) -> String {
             render_entrypoint(&mut w, sourcemap, crate_name, epname, ep);
         }
 
+        for (tcode, tpl) in &cm.ledger_templates {
+            render_ledger_template(&mut w, sourcemap, crate_name, tcode, tpl);
+        }
+
+        for (vname, vel) in &cm.velocity_limits {
+            render_velocity_limit(&mut w, sourcemap, crate_name, vname, vel);
+        }
+
         w.blank();
     }
 
@@ -1329,13 +1376,14 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
         diff.repo_name, diff.base_ref, diff.head_ref
     ));
     w.writeln(&format!(
-        "# summary: entity_changes={} value_changes={} service_changes={} effect_changes={} entrypoint_changes={} plan_changes={} migration_changes={}",
+        "# summary: entity_changes={} value_changes={} service_changes={} effect_changes={} entrypoint_changes={} plan_changes={} ledger_changes={} migration_changes={}",
         diff.entities.len(),
         diff.values.len(),
         diff.services.len(),
         diff.effects.len(),
         diff.entrypoints.len(),
         diff.plans.len(),
+        diff.ledger.len(),
         diff.migrations.len()
     ));
     w.blank();
@@ -1351,6 +1399,7 @@ pub fn render_diff(diff: &DomainDiff, dmap: &mut DiffSourceMap) -> String {
     render_diff_bucket(&mut w, dmap, "effects", &diff.effects);
     render_diff_bucket(&mut w, dmap, "entrypoints", &diff.entrypoints);
     render_diff_bucket(&mut w, dmap, "plans", &diff.plans);
+    render_diff_bucket(&mut w, dmap, "ledger", &diff.ledger);
     render_diff_bucket(&mut w, dmap, "migrations", &diff.migrations);
 
     if !diff.warnings.is_empty() {
@@ -1645,4 +1694,83 @@ fn render_entrypoint(
             st.method
         ));
     }
+}
+
+fn render_ledger_template(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    tcode: &str,
+    tpl: &LedgerTemplateModel,
+) {
+    let mut tags = Vec::new();
+    if let Some(side) = &tpl.side {
+        tags.push(side.clone());
+    }
+    if let Some(et) = &tpl.entity_type {
+        tags.push(format!("entity:{et}"));
+    }
+    let tag_str = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tags.join(", "))
+    };
+    let ln = w.writeln(&format!("  tx_template {tcode}{tag_str}"));
+    sourcemap.set_output_line(&format!("ledger_tpl:{crate_name}::{tcode}"), ln);
+
+    if tpl.journal.is_some() || tpl.effective.is_some() {
+        let mut meta = Vec::new();
+        if let Some(j) = &tpl.journal {
+            meta.push(format!("journal={j}"));
+        }
+        if let Some(eff) = &tpl.effective {
+            meta.push(format!("effective={eff}"));
+        }
+        w.writeln(&format!("    tx: {}", meta.join(", ")));
+    }
+    for e in &tpl.entries {
+        let dir = match e.direction.as_str() {
+            "DEBIT" => "DR",
+            "CREDIT" => "CR",
+            other => other,
+        };
+        let mut line = format!("    {dir} [{}] {}", e.layer, e.account);
+        if let Some(u) = &e.units {
+            line.push_str(&format!(" ({u})"));
+        }
+        if let Some(c) = &e.currency {
+            line.push_str(&format!(" [{c}]"));
+        }
+        if let Some(et) = &e.entry_type {
+            line.push_str(&format!(" #{et}"));
+        }
+        w.writeln(&line);
+    }
+    if !tpl.posted_by.is_empty() {
+        let callers: Vec<String> = tpl
+            .posted_by
+            .iter()
+            .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
+            .collect();
+        w.writeln(&format!("    posted_by: {}", callers.join(", ")));
+    }
+}
+
+fn render_velocity_limit(
+    w: &mut Writer,
+    sourcemap: &mut SourceMap,
+    crate_name: &str,
+    vname: &str,
+    vel: &VelocityLimitModel,
+) {
+    let cond = vel
+        .condition
+        .as_deref()
+        .map(|c| format!(" [{c}]"))
+        .unwrap_or_default();
+    let ln = w.writeln(&format!(
+        "  velocity_limit \"{vname}\": {} [{}] <= {}{cond}",
+        vel.direction, vel.layer, vel.amount
+    ));
+    sourcemap.set_output_line(&format!("velocity:{crate_name}::{vname}"), ln);
 }

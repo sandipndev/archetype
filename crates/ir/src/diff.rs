@@ -19,6 +19,8 @@ pub struct DomainDiff {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plans: Vec<DiffItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ledger: Vec<DiffItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migrations: Vec<DiffItem>,
     pub warnings: Vec<String>,
 }
@@ -31,6 +33,7 @@ impl DomainDiff {
             && self.effects.is_empty()
             && self.entrypoints.is_empty()
             && self.plans.is_empty()
+            && self.ledger.is_empty()
             && self.migrations.is_empty()
     }
 }

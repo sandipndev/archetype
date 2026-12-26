@@ -11,11 +11,13 @@ import type {
   EntrypointModel,
   EventVariantModel,
   FieldChange,
+  LedgerTemplateModel,
   ProcessPlanModel,
   ServiceMethodModel,
   ServiceModel,
   SqlTableModel,
   ValueObjectModel,
+  VelocityLimitModel,
 } from "./types";
 
 export interface EventMeta {
@@ -73,6 +75,18 @@ export interface IndexedEntrypoint {
   stepCount: number;
 }
 
+export interface IndexedLedgerTemplate {
+  crateName: string;
+  key: string;
+  model: LedgerTemplateModel;
+}
+
+export interface IndexedVelocityLimit {
+  crateName: string;
+  key: string;
+  model: VelocityLimitModel;
+}
+
 export interface CrateEdge {
   from: string;
   to: string;
@@ -92,6 +106,7 @@ export type Route =
   | { view: "service"; crate: string; name: string; focusFn?: string }
   | { view: "effect"; crate: string; name: string }
   | { view: "entrypoint"; crate: string; name: string }
+  | { view: "ledger_tpl"; crate: string; code: string }
   | { view: "plan"; name: string }
   | { view: "table"; name: string }
   | { view: "caller"; crate: string }
@@ -99,6 +114,7 @@ export type Route =
   | { view: "services" }
   | { view: "effects" }
   | { view: "entrypoints" }
+  | { view: "ledger" }
   | { view: "plans" }
   | { view: "values" }
   | { view: "events" }
@@ -115,6 +131,7 @@ export interface SearchEntry {
     | "svc_op"
     | "effect"
     | "entrypoint"
+    | "ledger_tpl"
     | "plan"
     | "value"
     | "event"
@@ -146,6 +163,10 @@ export interface AtlasIndex {
   effectsByShort: Map<string, IndexedEffect[]>;
   entrypoints: IndexedEntrypoint[];
   entrypointByKey: Map<string, IndexedEntrypoint>;
+  ledgerTemplates: IndexedLedgerTemplate[];
+  ledgerTemplateByKey: Map<string, IndexedLedgerTemplate>;
+  templatesByLedgerMethod: Map<string, IndexedLedgerTemplate[]>;
+  velocityLimits: IndexedVelocityLimit[];
   plans: ProcessPlanModel[];
   planByName: Map<string, ProcessPlanModel>;
   planByOrchestrator: Map<string, ProcessPlanModel>;
@@ -169,6 +190,8 @@ export interface AtlasIndex {
     services: number;
     effects: number;
     entrypoints: number;
+    ledgerTemplates: number;
+    velocityLimits: number;
     plans: number;
     values: number;
     events: number;
@@ -231,6 +254,10 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
   const effectsByShort = new Map<string, IndexedEffect[]>();
   const entrypoints: IndexedEntrypoint[] = [];
   const entrypointByKey = new Map<string, IndexedEntrypoint>();
+  const ledgerTemplates: IndexedLedgerTemplate[] = [];
+  const ledgerTemplateByKey = new Map<string, IndexedLedgerTemplate>();
+  const templatesByLedgerMethod = new Map<string, IndexedLedgerTemplate[]>();
+  const velocityLimits: IndexedVelocityLimit[] = [];
 
   const tables = Object.values(atlas.migrations?.tables ?? {}).sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -430,6 +457,37 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       entrypoints.push(iep);
       entrypointByKey.set(key, iep);
     }
+
+    const tplList = Object.values(c.ledger_templates ?? {}).sort((a, b) =>
+      a.code.localeCompare(b.code),
+    );
+    for (const tpl of tplList) {
+      const key = `${c.name}::${tpl.code}`;
+      const itpl: IndexedLedgerTemplate = { crateName: c.name, key, model: tpl };
+      ledgerTemplates.push(itpl);
+      ledgerTemplateByKey.set(key, itpl);
+      for (const u of tpl.posted_by ?? []) {
+        if (u.caller_kind === "ledger") {
+          const mkey = `${u.caller_crate}::${u.caller_name}`;
+          const arr = templatesByLedgerMethod.get(mkey) ?? [];
+          if (!arr.some((x) => x.key === itpl.key)) {
+            arr.push(itpl);
+            templatesByLedgerMethod.set(mkey, arr);
+          }
+        }
+      }
+    }
+
+    const velList = Object.values(c.velocity_limits ?? {}).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const vel of velList) {
+      velocityLimits.push({
+        crateName: c.name,
+        key: `${c.name}::${vel.name}`,
+        model: vel,
+      });
+    }
   }
 
   const plans = Object.values(atlas.plans ?? {}).sort((a, b) => a.name.localeCompare(b.name));
@@ -561,6 +619,17 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
 
   // Search corpus
   const searchCorpus: SearchEntry[] = [];
+  for (const itpl of ledgerTemplates) {
+    const t = itpl.model;
+    const accText = (t.entries ?? []).map((e) => `${e.account} ${e.entry_type ?? ""}`).join(" ");
+    searchCorpus.push({
+      kind: "ledger_tpl",
+      name: t.code,
+      sub: `${itpl.crateName}${t.side ? ` · ${t.side}` : ""} · ${(t.entries ?? []).length} legs`,
+      route: { view: "ledger_tpl", crate: itpl.crateName, code: t.code },
+      search: `${t.code} ${itpl.crateName} ${t.side ?? ""} ${t.entity_type ?? ""} ${accText}`.toLowerCase(),
+    });
+  }
   for (const c of crates) {
     searchCorpus.push({
       kind: "crate",
@@ -669,6 +738,17 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       search: `${ep.name} ${iep.crateName} ${ep.kind} ${ep.return_type} ${stepText}`.toLowerCase(),
     });
   }
+  for (const itpl of ledgerTemplates) {
+    const t = itpl.model;
+    const accText = (t.entries ?? []).map((e) => `${e.account} ${e.entry_type ?? ""}`).join(" ");
+    searchCorpus.push({
+      kind: "ledger_tpl",
+      name: t.code,
+      sub: `${itpl.crateName}${t.side ? ` · ${t.side}` : ""} · ${(t.entries ?? []).length} legs`,
+      route: { view: "ledger_tpl", crate: itpl.crateName, code: t.code },
+      search: `${t.code} ${itpl.crateName} ${t.side ?? ""} ${t.entity_type ?? ""} ${accText}`.toLowerCase(),
+    });
+  }
   for (const pl of plans) {
     const phaseText = (pl.phases ?? [])
       .map((ph) => `${ph.name} ${ph.effect ?? ""}`)
@@ -719,6 +799,10 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
     effectsByShort,
     entrypoints,
     entrypointByKey,
+    ledgerTemplates,
+    ledgerTemplateByKey,
+    templatesByLedgerMethod,
+    velocityLimits,
     plans,
     planByName,
     planByOrchestrator,
@@ -739,6 +823,8 @@ export function buildAtlasIndex(atlas: DomainAtlas): AtlasIndex {
       services: services.length,
       effects: effects.length,
       entrypoints: entrypoints.length,
+      ledgerTemplates: ledgerTemplates.length,
+      velocityLimits: velocityLimits.length,
       plans: plans.length,
       values: values.length,
       events: allEvents.length,

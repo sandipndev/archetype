@@ -134,6 +134,8 @@ function routeToHash(r: Route): string {
     return `#/effect/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
   if (r.view === "entrypoint")
     return `#/entrypoint/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
+  if (r.view === "ledger_tpl")
+    return `#/ledger_tpl/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.code)}`;
   if (r.view === "plan") return `#/plan/${encodeURIComponent(r.name)}`;
   if (r.view === "value")
     return `#/value/${encodeURIComponent(r.crate)}/${encodeURIComponent(r.name)}`;
@@ -161,6 +163,8 @@ function parseHash(): Route | null {
     return { view: "effect", crate: parts[1], name: parts[2] };
   if (parts[0] === "entrypoint" && parts[1] && parts[2])
     return { view: "entrypoint", crate: parts[1], name: parts[2] };
+  if (parts[0] === "ledger_tpl" && parts[1] && parts[2])
+    return { view: "ledger_tpl", crate: parts[1], code: parts[2] };
   if (parts[0] === "plan" && parts[1]) return { view: "plan", name: parts[1] };
   if (parts[0] === "value" && parts[1] && parts[2])
     return { view: "value", crate: parts[1], name: parts[2] };
@@ -173,6 +177,7 @@ function parseHash(): Route | null {
       "services",
       "effects",
       "entrypoints",
+      "ledger",
       "plans",
       "values",
       "events",
@@ -587,6 +592,15 @@ export function AtlasIde(props: {
       : []),
     ...(idx().summary.plans > 0
       ? [{ id: "plans" as const, label: "Plans", cnt: idx().summary.plans }]
+      : []),
+    ...(idx().summary.ledgerTemplates + idx().summary.velocityLimits > 0
+      ? [
+          {
+            id: "ledger" as const,
+            label: "Ledger",
+            cnt: idx().summary.ledgerTemplates + idx().summary.velocityLimits,
+          },
+        ]
       : []),
     { id: "values" as const, label: "Values", cnt: idx().summary.values },
     { id: "events" as const, label: "Events", cnt: idx().summary.events },
@@ -4786,6 +4800,335 @@ export function AtlasIde(props: {
     );
   }
 
+  // ── Ledger Template Detail & Catalogue Views ────────────────────────────
+  function LedgerTemplateView(p: { crateName: string; code: string }) {
+    const tpl = createMemo(() => idx().ledgerTemplateByKey.get(`${p.crateName}::${p.code}`));
+    return (
+      <Show
+        when={tpl()}
+        fallback={<div class="mono text-[12px] text-[var(--subtle)]">Template not found.</div>}
+      >
+        {(t) => {
+          const loc = () => sm().ledgerTemplate(t().crateName, t().model.code);
+          return (
+            <div>
+              <div class="flex flex-wrap items-center gap-2 mono text-[11px] text-[var(--subtle)] mb-2">
+                <button
+                  type="button"
+                  class="hover:underline cursor-pointer"
+                  onClick={() => navigate({ view: "ledger" })}
+                >
+                  Ledger
+                </button>
+                <span>/</span>
+                <button
+                  type="button"
+                  class="hover:underline cursor-pointer"
+                  onClick={() => navigate({ view: "crate", crate: t().crateName })}
+                >
+                  {t().crateName}
+                </button>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 mb-3">
+                <h1 class="mono text-[18px] sm:text-[20px] font-bold break-all">
+                  {t().model.code}
+                </h1>
+                <Show when={t().model.side}>
+                  <span class="d-badge">{t().model.side}-bs</span>
+                </Show>
+                <Show when={t().model.entity_type}>
+                  <span class="d-badge">entity: {t().model.entity_type}</span>
+                </Show>
+                <SourceLinks payload={props.payload} loc={loc()} />
+              </div>
+
+              <Show when={t().model.journal || t().model.effective}>
+                <div class="mb-4 flex flex-wrap gap-3 mono text-[11.5px] text-[var(--muted-foreground)]">
+                  <Show when={t().model.journal}>
+                    <span>journal: {t().model.journal}</span>
+                  </Show>
+                  <Show when={t().model.effective}>
+                    <span>effective: {t().model.effective}</span>
+                  </Show>
+                </div>
+              </Show>
+
+              <section class="mb-6">
+                <h2 class="text-[13px] font-bold pb-1.5 mb-2.5 border-b">
+                  T-Account Postings ({(t().model.entries ?? []).length})
+                </h2>
+                <div class="overflow-x-auto rounded-md border bg-[var(--surface)]">
+                  <table class="w-full text-left border-collapse mono text-[11.5px]">
+                    <thead>
+                      <tr class="border-b text-[10.5px] uppercase text-[var(--subtle)]">
+                        <th class="py-1.5 px-2.5">Dir</th>
+                        <th class="py-1.5 px-2.5">Layer</th>
+                        <th class="py-1.5 px-2.5">Account</th>
+                        <th class="py-1.5 px-2.5">Units</th>
+                        <th class="py-1.5 px-2.5">Currency</th>
+                        <th class="py-1.5 px-2.5">Entry Type</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={t().model.entries ?? []}>
+                        {(entry) => (
+                          <tr class="border-b last:border-b-0">
+                            <td class="py-1.5 px-2.5 font-semibold whitespace-nowrap">
+                              <span class="d-badge">
+                                {entry.direction === "DEBIT"
+                                  ? "DR"
+                                  : entry.direction === "CREDIT"
+                                    ? "CR"
+                                    : entry.direction}
+                              </span>
+                            </td>
+                            <td class="py-1.5 px-2.5 whitespace-nowrap text-[var(--muted-foreground)]">
+                              {entry.layer}
+                            </td>
+                            <td class="py-1.5 px-2.5 font-medium">{entry.account}</td>
+                            <td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">
+                              {entry.units ?? "—"}
+                            </td>
+                            <td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">
+                              {entry.currency ?? "—"}
+                            </td>
+                            <td class="py-1.5 px-2.5 text-[var(--subtle)]">
+                              {entry.entry_type ?? "—"}
+                            </td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="mb-6">
+                <h2 class="text-[13px] font-bold pb-1.5 mb-2.5 border-b">
+                  Posted By ({(t().model.posted_by ?? []).length})
+                </h2>
+                <Show
+                  when={(t().model.posted_by ?? []).length > 0}
+                  fallback={
+                    <div class="mono text-[11.5px] text-[var(--subtle)]">
+                      No direct ledger/service/effect callers resolved.
+                    </div>
+                  }
+                >
+                  <div class="flex flex-col gap-1.5">
+                    <For each={t().model.posted_by ?? []}>
+                      {(u) => {
+                        const targetRoute = (): Route | null => {
+                          if (u.caller_kind === "service") {
+                            const sname = u.caller_name.split("::")[0];
+                            return { view: "service", crate: u.caller_crate, name: sname };
+                          }
+                          if (u.caller_kind === "effect") {
+                            return { view: "effect", crate: u.caller_crate, name: u.caller_name };
+                          }
+                          return { view: "crate", crate: u.caller_crate };
+                        };
+                        return (
+                          <div class="flex flex-wrap items-center gap-2 mono text-[11.5px] px-2.5 py-1.5 rounded border bg-[var(--surface)]">
+                            <span class="rule-tag">{u.caller_kind}</span>
+                            <span class="text-[var(--subtle)]">{u.caller_crate}::</span>
+                            <button
+                              type="button"
+                              class="font-semibold hover:underline cursor-pointer text-left"
+                              style={{ color: "var(--accent)" }}
+                              onClick={() => {
+                                const r = targetRoute();
+                                if (r) navigate(r);
+                              }}
+                            >
+                              {u.caller_name}
+                            </button>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+              </section>
+            </div>
+          );
+        }}
+      </Show>
+    );
+  }
+
+  function LedgerCatalogue() {
+    const [tab, setTab] = createSignal<"templates" | "velocity">("templates");
+    const tplRows = createMemo(() => {
+      const q = catQ().trim().toLowerCase();
+      const cr = catCrate();
+      return idx().ledgerTemplates.filter((t) => {
+        if (cr !== "all" && t.crateName !== cr) return false;
+        if (q) {
+          const hay = `${t.model.code} ${t.crateName} ${t.model.entity_type ?? ""} ${(t.model.entries ?? []).map((e) => `${e.direction} ${e.layer} ${e.account}`).join(" ")}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    });
+
+    const velRows = createMemo(() => {
+      const q = catQ().trim().toLowerCase();
+      const cr = catCrate();
+      return idx().velocityLimits.filter((v) => {
+        if (cr !== "all" && v.crateName !== cr) return false;
+        if (q) {
+          const hay = `${v.model.name} ${v.crateName} ${v.model.layer} ${v.model.direction} ${v.model.amount}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    });
+
+    return (
+      <div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 mb-3 border-b">
+          <div class="flex items-center gap-2">
+            <h1 class="text-[18px] font-bold">Ledger</h1>
+            <button
+              type="button"
+              class={`d-badge clickable ${tab() === "templates" ? "font-bold" : ""}`}
+              onClick={() => setTab("templates")}
+            >
+              Tx Templates ({idx().ledgerTemplates.length})
+            </button>
+            <button
+              type="button"
+              class={`d-badge clickable ${tab() === "velocity" ? "font-bold" : ""}`}
+              onClick={() => setTab("velocity")}
+            >
+              Velocity Limits ({idx().velocityLimits.length})
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              class="px-2 py-1 rounded border bg-[var(--surface)] mono text-[11.5px] w-48"
+              placeholder="Filter templates or accounts..."
+              value={catQ()}
+              onInput={(e) => setCatQ(e.currentTarget.value)}
+            />
+            <select
+              class="px-2 py-1 rounded border bg-[var(--surface)] mono text-[11.5px]"
+              value={catCrate()}
+              onChange={(e) => setCatCrate(e.currentTarget.value)}
+            >
+              <option value="all">All crates</option>
+              <For each={idx().crates}>
+                {(c) => <option value={c.name}>{c.name}</option>}
+              </For>
+            </select>
+          </div>
+        </div>
+
+        <Show when={tab() === "templates"}>
+          <div class="overflow-x-auto rounded-md border bg-[var(--surface)]">
+            <table class="w-full text-left border-collapse mono text-[11.5px]">
+              <thead>
+                <tr class="border-b text-[10.5px] uppercase text-[var(--subtle)]">
+                  <th class="py-1.5 px-2.5">Code</th>
+                  <th class="py-1.5 px-2.5">Crate</th>
+                  <th class="py-1.5 px-2.5">Side</th>
+                  <th class="py-1.5 px-2.5">Postings</th>
+                  <th class="py-1.5 px-2.5">Callers</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={tplRows()}>
+                  {(t) => (
+                    <tr
+                      class="border-b last:border-b-0 hover:bg-[var(--hover-bg)] cursor-pointer"
+                      onClick={() =>
+                        navigate({ view: "ledger_tpl", crate: t.crateName, code: t.model.code })
+                      }
+                    >
+                      <td class="py-1.5 px-2.5 font-semibold" style={{ color: "var(--accent)" }}>
+                        {t.model.code}
+                      </td>
+                      <td class="py-1.5 px-2.5 text-[var(--subtle)] whitespace-nowrap">
+                        {t.crateName}
+                      </td>
+                      <td class="py-1.5 px-2.5 whitespace-nowrap">
+                        <Show when={t.model.side} fallback="—">
+                          <span class="d-badge">{t.model.side}</span>
+                        </Show>
+                      </td>
+                      <td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">
+                        {(t.model.entries ?? [])
+                          .map((e) => {
+                            const d =
+                              e.direction === "DEBIT"
+                                ? "DR"
+                                : e.direction === "CREDIT"
+                                  ? "CR"
+                                  : e.direction;
+                            return `${d}[${e.layer}] ${e.account}`;
+                          })
+                          .join(" · ")}
+                      </td>
+                      <td class="py-1.5 px-2.5 text-[var(--subtle)] whitespace-nowrap">
+                        {(t.model.posted_by ?? []).length}
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </Show>
+
+        <Show when={tab() === "velocity"}>
+          <div class="overflow-x-auto rounded-md border bg-[var(--surface)]">
+            <table class="w-full text-left border-collapse mono text-[11.5px]">
+              <thead>
+                <tr class="border-b text-[10.5px] uppercase text-[var(--subtle)]">
+                  <th class="py-1.5 px-2.5">Limit</th>
+                  <th class="py-1.5 px-2.5">Crate</th>
+                  <th class="py-1.5 px-2.5">Layer</th>
+                  <th class="py-1.5 px-2.5">Direction</th>
+                  <th class="py-1.5 px-2.5">Amount</th>
+                  <th class="py-1.5 px-2.5">Condition</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={velRows()}>
+                  {(v) => (
+                    <tr class="border-b last:border-b-0">
+                      <td class="py-1.5 px-2.5 font-semibold flex items-center gap-1.5">
+                        <span>{v.model.name}</span>
+                        <SourceLinks
+                          payload={props.payload}
+                          loc={sm().velocityLimit(v.crateName, v.model.name)}
+                          compact
+                        />
+                      </td>
+                      <td class="py-1.5 px-2.5 text-[var(--subtle)] whitespace-nowrap">
+                        {v.crateName}
+                      </td>
+                      <td class="py-1.5 px-2.5 whitespace-nowrap">
+                        <span class="d-badge">{v.model.layer}</span>
+                      </td>
+                      <td class="py-1.5 px-2.5 whitespace-nowrap">{v.model.direction}</td>
+                      <td class="py-1.5 px-2.5">{v.model.amount}</td>
+                      <td class="py-1.5 px-2.5 text-[var(--subtle)]">
+                        {v.model.condition ?? "—"}
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </Show>
+      </div>
+    );
+  }
+
   function EffectsCatalogue() {
     const rows = createMemo(() => {
       const q = catQ().trim().toLowerCase();
@@ -6534,6 +6877,8 @@ export function AtlasIde(props: {
                   return <EffectView crateName={r.crate} effectName={r.name} />;
                 case "entrypoint":
                   return <EntrypointView crateName={r.crate} name={r.name} />;
+                case "ledger_tpl":
+                  return <LedgerTemplateView crateName={r.crate} code={r.code} />;
                 case "plan":
                   return <PlanView planName={r.name} />;
                 case "value":
@@ -6550,6 +6895,8 @@ export function AtlasIde(props: {
                   return <EffectsCatalogue />;
                 case "entrypoints":
                   return <EntrypointsCatalogue />;
+                case "ledger":
+                  return <LedgerCatalogue />;
                 case "plans":
                   return <PlansCatalogue />;
                 case "values":

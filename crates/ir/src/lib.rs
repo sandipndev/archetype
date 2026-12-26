@@ -129,6 +129,10 @@ pub struct CrateModel {
     pub effects: BTreeMap<String, EffectModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub entrypoints: BTreeMap<String, EntrypointModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ledger_templates: BTreeMap<String, LedgerTemplateModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub velocity_limits: BTreeMap<String, VelocityLimitModel>,
 }
 
 impl CrateModel {
@@ -142,6 +146,8 @@ impl CrateModel {
             services: BTreeMap::new(),
             effects: BTreeMap::new(),
             entrypoints: BTreeMap::new(),
+            ledger_templates: BTreeMap::new(),
+            velocity_limits: BTreeMap::new(),
         }
     }
 
@@ -151,6 +157,8 @@ impl CrateModel {
             && self.services.is_empty()
             && self.effects.is_empty()
             && self.entrypoints.is_empty()
+            && self.ledger_templates.is_empty()
+            && self.velocity_limits.is_empty()
     }
 }
 
@@ -874,6 +882,46 @@ pub struct EntrypointModel {
     pub steps: Vec<ServiceCallStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LedgerPostingEntry {
+    pub direction: String,
+    pub layer: String,
+    pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerTemplateModel {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<LedgerPostingEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub posted_by: Vec<EntityCaller>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VelocityLimitModel {
+    pub name: String,
+    pub layer: String,
+    pub direction: String,
+    pub amount: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

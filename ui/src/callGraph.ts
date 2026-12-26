@@ -513,10 +513,39 @@ export function buildForwardExecutionTree(
         continue;
       }
 
+      if (st.kind === "ledger_call") {
+        const postedTpls = idx.templatesByLedgerMethod.get(`${tc}::${st.target}::${st.method}`) ?? [];
+        const tplChildren: CallGraphNode[] = postedTpls.map((itpl) => ({
+          id: `${nodeKey}|tpl|${itpl.key}`,
+          kind: "ledger" as const,
+          badge: itpl.model.side ? `tx · ${itpl.model.side}` : "tx template",
+          crateName: itpl.crateName,
+          label: itpl.model.code,
+          route: { view: "ledger_tpl", crate: itpl.crateName, code: itpl.model.code },
+          children: (itpl.model.entries ?? []).map((e, ei) => ({
+            id: `${nodeKey}|tpl|${itpl.key}|e|${ei}`,
+            kind: "ledger" as const,
+            badge: e.direction === "DEBIT" ? `DR · ${e.layer}` : e.direction === "CREDIT" ? `CR · ${e.layer}` : `${e.direction} · ${e.layer}`,
+            label: e.account,
+            sublabel: [e.units, e.currency].filter(Boolean).join(" · ") || undefined,
+            children: [],
+          })),
+        }));
+        out.push({
+          id: nodeKey,
+          kind: "ledger",
+          badge: "ledger",
+          crateName: tc,
+          label: `${st.target}::${st.method}`,
+          children: tplChildren,
+        });
+        continue;
+      }
+
       out.push({
         id: nodeKey,
-        kind: st.kind === "ledger_call" ? "ledger" : "repo",
-        badge: st.kind === "ledger_call" ? "ledger" : "repo",
+        kind: "repo",
+        badge: "repo",
         crateName: tc,
         label: `${st.target}::${st.method}`,
         children: [],

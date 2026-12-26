@@ -40,6 +40,8 @@ export interface CrateModel {
   services?: Record<string, ServiceModel>;
   effects?: Record<string, EffectModel>;
   entrypoints?: Record<string, EntrypointModel>;
+  ledger_templates?: Record<string, LedgerTemplateModel>;
+  velocity_limits?: Record<string, VelocityLimitModel>;
 }
 
 export interface EntityModel {
@@ -377,6 +379,33 @@ export interface EntrypointModel {
   events?: string[];
 }
 
+export interface LedgerPostingEntry {
+  direction: string;
+  layer: string;
+  account: string;
+  units?: string | null;
+  currency?: string | null;
+  entry_type?: string | null;
+}
+
+export interface LedgerTemplateModel {
+  code: string;
+  side?: string | null;
+  entity_type?: string | null;
+  journal?: string | null;
+  effective?: string | null;
+  entries?: LedgerPostingEntry[];
+  posted_by?: EntityCaller[];
+}
+
+export interface VelocityLimitModel {
+  name: string;
+  layer: string;
+  direction: string;
+  amount: string;
+  condition?: string | null;
+}
+
 export interface EffectModel {
   name: string;
   effect_name?: string | null;
@@ -466,6 +495,7 @@ export interface DomainDiff {
   effects?: DiffItem[];
   entrypoints?: DiffItem[];
   plans?: DiffItem[];
+  ledger?: DiffItem[];
   migrations?: DiffItem[];
   warnings: string[];
 }

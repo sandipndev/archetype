@@ -264,6 +264,14 @@ export class SourceMapIndex {
     return this.get(`entrypoint:${crateName}::${name}`);
   }
 
+  ledgerTemplate(crateName: string, code: string): SourceLoc | null {
+    return this.get(`ledger_tpl:${crateName}::${code}`);
+  }
+
+  velocityLimit(crateName: string, name: string): SourceLoc | null {
+    return this.get(`velocity:${crateName}::${name}`);
+  }
+
   table(tableName: string): SourceLoc | null {
     return this.get(`table::${tableName}`);
   }

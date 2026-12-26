@@ -36,6 +36,8 @@ import {
   type FieldModel,
   type GuardRule,
   type IdempotencyRule,
+  type LedgerPostingEntry,
+  type LedgerTemplateModel,
   type ParamModel,
   type ProcessPlanModel,
   type RepoCustomFnModel,
@@ -46,6 +48,7 @@ import {
   type UiPayload,
   type ValueMethodModel,
   type ValueObjectModel,
+  type VelocityLimitModel,
   visStr,
 } from "./types";
 
@@ -198,6 +201,24 @@ interface ChangedPlanEntry {
   name: string;
   before: ProcessPlanModel | null;
   after: ProcessPlanModel | null;
+}
+
+interface ChangedLedgerTplEntry {
+  kind: ChangeKind;
+  crateName: string;
+  code: string;
+  key: string;
+  before: LedgerTemplateModel | null;
+  after: LedgerTemplateModel | null;
+}
+
+interface ChangedVelocityEntry {
+  kind: ChangeKind;
+  crateName: string;
+  name: string;
+  key: string;
+  before: VelocityLimitModel | null;
+  after: VelocityLimitModel | null;
 }
 
 interface ChangedTableEntry {
@@ -407,6 +428,58 @@ function computeChangedEntries(
       after: kind === "removed" ? null : (head.plans?.[name] ?? null),
     }));
 
+  const ledgerTplMap = new Map<string, { crateName: string; code: string; kind: ChangeKind }>();
+  const velocityMap = new Map<string, { crateName: string; name: string; kind: ChangeKind }>();
+  for (const item of diff.ledger ?? []) {
+    if (item.node_id.startsWith("ledger_tpl:")) {
+      const parsed = parseEntityOrValueKey(item.node_id);
+      if (parsed) {
+        const key = `${parsed.crateName}::${parsed.name}`;
+        ledgerTplMap.set(key, { crateName: parsed.crateName, code: parsed.name, kind: item.kind });
+      }
+    } else if (item.node_id.startsWith("velocity:")) {
+      const parsed = parseEntityOrValueKey(item.node_id);
+      if (parsed) {
+        const key = `${parsed.crateName}::${parsed.name}`;
+        velocityMap.set(key, { crateName: parsed.crateName, name: parsed.name, kind: item.kind });
+      }
+    }
+  }
+
+  const ledgerTemplates: ChangedLedgerTplEntry[] = Array.from(ledgerTplMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, info]) => ({
+      kind: info.kind,
+      crateName: info.crateName,
+      code: info.code,
+      key,
+      before:
+        info.kind === "added"
+          ? null
+          : (base.crates[info.crateName]?.ledger_templates?.[info.code] ?? null),
+      after:
+        info.kind === "removed"
+          ? null
+          : (head.crates[info.crateName]?.ledger_templates?.[info.code] ?? null),
+    }));
+
+  const velocityLimits: ChangedVelocityEntry[] = Array.from(velocityMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, info]) => ({
+      kind: info.kind,
+      crateName: info.crateName,
+      name: info.name,
+      key,
+      before:
+        info.kind === "added"
+          ? null
+          : (base.crates[info.crateName]?.velocity_limits?.[info.name] ?? null),
+      after:
+        info.kind === "removed"
+          ? null
+          : (head.crates[info.crateName]?.velocity_limits?.[info.name] ?? null),
+    }));
+
   const tblMap = new Map<string, ChangeKind>();
   for (const item of diff.migrations ?? []) {
     if (item.node_id.startsWith("table::")) {
@@ -424,7 +497,17 @@ function computeChangedEntries(
       after: kind === "removed" ? null : (head.migrations?.tables?.[name] ?? null),
     }));
 
-  return { entities, values, services, effects, entrypoints, plans, tables };
+  return {
+    entities,
+    values,
+    services,
+    effects,
+    entrypoints,
+    plans,
+    ledgerTemplates,
+    velocityLimits,
+    tables,
+  };
 }
 
 function keyGuard(g: GuardRule): string {
@@ -470,6 +553,8 @@ export function DiffIde(props: {
       changed().effects.length +
       changed().entrypoints.length +
       changed().plans.length +
+      changed().ledgerTemplates.length +
+      changed().velocityLimits.length +
       changed().values.length +
       changed().tables.length,
   );
@@ -2726,6 +2811,156 @@ export function DiffIde(props: {
     );
   }
 
+  function LedgerTemplateDiffSection(p: { entry: ChangedLedgerTplEntry }) {
+    const [srcOpen, setSrcOpen] = createSignal(false);
+    const tpl = () => (p.entry.after ?? p.entry.before)!;
+    const smKey = () => `ledger_tpl:${p.entry.crateName}::${p.entry.code}`;
+    const baseSrc = () => props.payload.base_sources?.[smKey()] ?? null;
+    const headSrc = () => props.payload.sources?.[smKey()] ?? null;
+    const hasSrc = () => Boolean(baseSrc() || headSrc());
+
+    const fmtLeg = (e: LedgerPostingEntry) => {
+      const dir = e.direction === "DEBIT" ? "DR" : e.direction === "CREDIT" ? "CR" : e.direction;
+      const u = e.units ? ` (${e.units})` : "";
+      const c = e.currency ? ` [${e.currency}]` : "";
+      return `${dir} [${e.layer}] ${e.account}${u}${c}`;
+    };
+
+    const legRows = createMemo(() => {
+      const bList = (p.entry.before?.entries ?? []).map(fmtLeg);
+      const aList = (p.entry.after?.entries ?? []).map(fmtLeg);
+      const bSet = new Set(bList);
+      const aSet = new Set(aList);
+      const out: Array<{ st: "add" | "del" | "same"; text: string }> = [];
+      for (const x of bList) if (!aSet.has(x)) out.push({ st: "del", text: x });
+      for (const x of aList) out.push({ st: bSet.has(x) ? "same" : "add", text: x });
+      return out;
+    });
+
+    return (
+      <article class="rounded-lg border bg-[var(--background)] overflow-hidden mb-6">
+        <header class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3 bg-[var(--surface)] border-b">
+          <div class="flex items-center gap-2 mono flex-wrap min-w-0">
+            <ChangeBadge kind={p.entry.kind} />
+            <span class="text-[12px]" style={{ color: "var(--c-kw)" }}>
+              tx_template
+            </span>
+            <span class="text-[15px] sm:text-[16px] font-bold">{p.entry.code}</span>
+            <Show when={tpl().side}>
+              <span class="d-badge">{tpl().side}</span>
+            </Show>
+            <span class="d-badge">{p.entry.crateName}</span>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <Show when={hasSrc()}>
+              <button
+                type="button"
+                class={`disclosure-btn ${srcOpen() ? "open" : ""}`}
+                onClick={() => setSrcOpen((v) => !v)}
+              >
+                <span>{srcOpen() ? "▾" : "▸"}</span>
+                <span>{baseSrc() && headSrc() ? "Source diff" : "Source"}</span>
+              </button>
+            </Show>
+            <GithubSourceLink
+              payload={props.payload}
+              loc={
+                p.entry.kind === "removed"
+                  ? baseSm().ledgerTemplate(p.entry.crateName, p.entry.code)
+                  : headSm().ledgerTemplate(p.entry.crateName, p.entry.code)
+              }
+              isBase={p.entry.kind === "removed"}
+            />
+          </div>
+        </header>
+        <div class="p-2.5 sm:p-4 flex flex-col gap-1.5 mono text-[11.5px]">
+          <For each={legRows().filter((r) => showUnchanged() || r.st !== "same" || p.entry.kind !== "modified")}>
+            {(r) => (
+              <div
+                class="px-2 py-1 rounded border break-words"
+                style={{
+                  background:
+                    r.st === "add"
+                      ? "var(--add-bg)"
+                      : r.st === "del"
+                        ? "var(--del-bg)"
+                        : "var(--surface)",
+                }}
+              >
+                <span class="font-bold mr-1.5">
+                  {r.st === "add" ? "+" : r.st === "del" ? "−" : "·"}
+                </span>
+                {r.text}
+              </div>
+            )}
+          </For>
+          <Show when={srcOpen() && hasSrc()}>
+            <Show
+              when={baseSrc() && headSrc()}
+              fallback={
+                <SourceCodeViewer
+                  code={(headSrc() ?? baseSrc())!}
+                  startLine={
+                    (p.entry.kind === "removed"
+                      ? baseSm().ledgerTemplate(p.entry.crateName, p.entry.code)
+                      : headSm().ledgerTemplate(p.entry.crateName, p.entry.code)
+                    )?.start_line ?? 1
+                  }
+                />
+              }
+            >
+              <SourceDiffViewer before={baseSrc()!} after={headSrc()!} />
+            </Show>
+          </Show>
+        </div>
+      </article>
+    );
+  }
+
+  function VelocityLimitDiffSection(p: { entry: ChangedVelocityEntry }) {
+    const fmt = (v: VelocityLimitModel) =>
+      `${v.direction} [${v.layer}] <= ${v.amount}${v.condition ? ` (${v.condition})` : ""}`;
+    return (
+      <article class="rounded-lg border bg-[var(--background)] overflow-hidden mb-6">
+        <header class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3 bg-[var(--surface)] border-b">
+          <div class="flex items-center gap-2 mono flex-wrap min-w-0">
+            <ChangeBadge kind={p.entry.kind} />
+            <span class="text-[12px]" style={{ color: "var(--c-kw)" }}>
+              velocity_limit
+            </span>
+            <span class="text-[15px] sm:text-[16px] font-bold">{p.entry.name}</span>
+            <span class="d-badge">{p.entry.crateName}</span>
+          </div>
+          <GithubSourceLink
+            payload={props.payload}
+            loc={
+              p.entry.kind === "removed"
+                ? baseSm().velocityLimit(p.entry.crateName, p.entry.name)
+                : headSm().velocityLimit(p.entry.crateName, p.entry.name)
+            }
+            isBase={p.entry.kind === "removed"}
+          />
+        </header>
+        <div class="p-2.5 sm:p-4 flex flex-col gap-1 mono text-[11.5px]">
+          <Show when={p.entry.before}>
+            {(b) => (
+              <div class="px-2 py-1 rounded border" style={{ background: "var(--del-bg)" }}>
+                − {fmt(b())}
+              </div>
+            )}
+          </Show>
+          <Show when={p.entry.after}>
+            {(a) => (
+              <div class="px-2 py-1 rounded border" style={{ background: "var(--add-bg)" }}>
+                + {fmt(a())}
+              </div>
+            )}
+          </Show>
+        </div>
+      </article>
+    );
+  }
+
   function PlanDiffSection(p: { entry: ChangedPlanEntry }) {
     const [srcOpen, setSrcOpen] = createSignal(false);
     const pl = () => (p.entry.after ?? p.entry.before)!;
@@ -3100,6 +3335,64 @@ export function DiffIde(props: {
               </For>
             </Show>
 
+            <Show when={changed().ledgerTemplates.length + changed().velocityLimits.length > 0}>
+              <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
+                Ledger ({changed().ledgerTemplates.length + changed().velocityLimits.length})
+              </div>
+              <For each={changed().ledgerTemplates}>
+                {(lt) => {
+                  const id = `ledger_tpl:${lt.key}`;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("diff");
+                        setSelectedId(id);
+                        setMobileMenuOpen(false);
+                      }}
+                      class={`flex items-center gap-1.5 px-2 py-1.5 rounded text-left mono text-[11.5px] cursor-pointer ${
+                        selectedId() === id
+                          ? "bg-[var(--accent-bg)] text-[var(--accent)] font-semibold"
+                          : "hover:bg-[var(--hover-bg)]"
+                      }`}
+                    >
+                      <ChangeBadge kind={lt.kind} />
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate">{lt.code}</div>
+                        <div class="text-[10px] text-[var(--subtle)] truncate">{lt.crateName}</div>
+                      </div>
+                    </button>
+                  );
+                }}
+              </For>
+              <For each={changed().velocityLimits}>
+                {(vl) => {
+                  const id = `velocity:${vl.key}`;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("diff");
+                        setSelectedId(id);
+                        setMobileMenuOpen(false);
+                      }}
+                      class={`flex items-center gap-1.5 px-2 py-1.5 rounded text-left mono text-[11.5px] cursor-pointer ${
+                        selectedId() === id
+                          ? "bg-[var(--accent-bg)] text-[var(--accent)] font-semibold"
+                          : "hover:bg-[var(--hover-bg)]"
+                      }`}
+                    >
+                      <ChangeBadge kind={vl.kind} />
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate">{vl.name}</div>
+                        <div class="text-[10px] text-[var(--subtle)] truncate">{vl.crateName}</div>
+                      </div>
+                    </button>
+                  );
+                }}
+              </For>
+            </Show>
+
             <Show when={changed().values.length > 0}>
               <div class="px-2 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--subtle)]">
                 Values ({changed().values.length})
@@ -3217,6 +3510,11 @@ export function DiffIde(props: {
                 <Show when={changed().plans.length > 0}>
                   <span class="d-badge effect">{changed().plans.length} plans</span>
                 </Show>
+                <Show when={changed().ledgerTemplates.length + changed().velocityLimits.length > 0}>
+                  <span class="d-badge">
+                    {changed().ledgerTemplates.length + changed().velocityLimits.length} ledger
+                  </span>
+                </Show>
                 <span class="d-badge">{changed().values.length} values</span>
                 <span class="d-badge">{changed().tables.length} tables</span>
                 <button
@@ -3279,6 +3577,22 @@ export function DiffIde(props: {
                   )}
                 >
                   {(entry) => <PlanDiffSection entry={entry} />}
+                </For>
+
+                <For
+                  each={changed().ledgerTemplates.filter(
+                    (lt) => selectedId() === "all" || selectedId() === `ledger_tpl:${lt.key}`,
+                  )}
+                >
+                  {(entry) => <LedgerTemplateDiffSection entry={entry} />}
+                </For>
+
+                <For
+                  each={changed().velocityLimits.filter(
+                    (vl) => selectedId() === "all" || selectedId() === `velocity:${vl.key}`,
+                  )}
+                >
+                  {(entry) => <VelocityLimitDiffSection entry={entry} />}
                 </For>
 
                 <For

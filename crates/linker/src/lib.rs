@@ -17,6 +17,7 @@ mod callers;
 mod effects;
 mod event_order;
 mod ingress;
+mod ledger;
 mod migrations;
 mod services;
 mod transitions;
@@ -126,6 +127,16 @@ fn link_internal(
     let mut all_entrypoints: Vec<(String, archetype_hooks::ingress::EntrypointFact)> = Vec::new();
     let mut all_external_io_methods: Vec<(String, archetype_hooks::ingress::ExternalIoMethodFact)> =
         Vec::new();
+    let mut all_ledger_templates: Vec<(String, archetype_hooks::ledger::LedgerTemplateFact)> =
+        Vec::new();
+    let mut all_account_structs: Vec<(String, archetype_hooks::ledger::AccountStructFact)> =
+        Vec::new();
+    let mut all_velocity_limits: Vec<(String, archetype_hooks::ledger::VelocityLimitFact)> =
+        Vec::new();
+    let mut all_ledger_method_postings: Vec<(
+        String,
+        archetype_hooks::ledger::LedgerMethodPostingFact,
+    )> = Vec::new();
 
     for f in facts {
         for (node_id, loc) in f.source_locs {
@@ -265,6 +276,18 @@ fn link_internal(
         }
         for eio in f.external_io_methods {
             all_external_io_methods.push((f.crate_name.clone(), eio));
+        }
+        for lt in f.ledger_templates {
+            all_ledger_templates.push((f.crate_name.clone(), lt));
+        }
+        for ast in f.account_structs {
+            all_account_structs.push((f.crate_name.clone(), ast));
+        }
+        for vl in f.velocity_limits {
+            all_velocity_limits.push((f.crate_name.clone(), vl));
+        }
+        for lmp in f.ledger_method_postings {
+            all_ledger_method_postings.push((f.crate_name.clone(), lmp));
         }
 
         if let Some(cm) = atlas.crates.get_mut(&f.crate_name) {
@@ -1316,7 +1339,7 @@ fn link_internal(
         all_handle_aliases,
         all_field_bindings,
         all_field_call_bindings,
-        all_str_consts,
+        all_str_consts.clone(),
         all_trigger_impls,
         all_trigger_regs,
         all_phase_defs,
@@ -1335,6 +1358,18 @@ fn link_internal(
         &all_fn_calls,
         &handle_field_to_effect,
         all_entrypoints,
+    );
+
+    // 9f. Attach Ledger Transaction Templates, T-Account Postings, and Velocity Limits
+    ledger::attach_ledger(
+        &mut atlas,
+        &mut sourcemap,
+        &crate_deps,
+        &all_str_consts,
+        all_ledger_templates,
+        all_account_structs,
+        all_velocity_limits,
+        all_ledger_method_postings,
     );
 
     // 10. Parse SQL migration schema (`*/migrations/*.sql`)
