@@ -203,17 +203,12 @@ impl Hook for IngressHook {
                         .map(|s| s.ident.to_string())
                         .unwrap_or_default();
                     if mname == "rejection_scalar" || mname.ends_with("_scalar") {
-                        let toks = compact_tokens(&m.mac.tokens);
-                        let first_ident = toks
-                            .split(|c: char| !c.is_alphanumeric() && c != '_')
-                            .find(|s| !s.is_empty() && s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                            .map(|s| s.to_string());
-                        if let Some(sname) = first_ident {
+                        if let Some((sname, def_str)) = extract_scalar_macro_info(&m.mac.tokens) {
                             out.gql_schema.push((
                                 GqlSchemaItem {
                                     name: sname,
                                     kind: GqlSchemaKind::Scalar,
-                                    domain_type: Some(toks),
+                                    domain_type: Some(def_str),
                                     fields: Vec::new(),
                                     variants: Vec::new(),
                                     rejects: Vec::new(),
@@ -279,6 +274,50 @@ fn sig_takes_io_permit(sig: &syn::Signature) -> bool {
             false
         }
     })
+}
+
+fn extract_scalar_macro_info(tokens: &proc_macro2::TokenStream) -> Option<(String, String)> {
+    // Strip leading `#[...]` attributes (like `#[doc = "..."]`) and `pub(...)` visibility
+    // so we grab the actual scalar type identifier (e.g. `RiskWeightPct`, `DecisionReason`).
+    let tts: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+    let mut i = 0;
+    while i < tts.len() {
+        if let proc_macro2::TokenTree::Punct(p) = &tts[i]
+            && p.as_char() == '#'
+            && matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Group(_)))
+        {
+            i += 2;
+            continue;
+        }
+        if let proc_macro2::TokenTree::Ident(id) = &tts[i]
+            && id == "pub"
+        {
+            i += 1;
+            if matches!(tts.get(i), Some(proc_macro2::TokenTree::Group(_))) {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let mut name: Option<String> = None;
+    let mut rest_stream = proc_macro2::TokenStream::new();
+    for tt in &tts[i..] {
+        if name.is_none()
+            && let proc_macro2::TokenTree::Ident(id) = tt
+        {
+            let s = id.to_string();
+            if s.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                name = Some(s);
+            }
+        }
+        rest_stream.extend(std::iter::once(tt.clone()));
+    }
+
+    let sname = name?;
+    let def_str = compact_tokens(&rest_stream);
+    Some((sname, def_str))
 }
 
 fn extract_gql_params(sig: &syn::Signature) -> Vec<ParamModel> {

@@ -27,27 +27,204 @@ pub fn link(repo: &LoadedRepo, facts: Vec<FileFacts>) -> (DomainAtlas, SourceMap
 }
 
 /// Fast incremental linker for `diff`: skips symbolic transition exploration for
-/// crates whose source files are byte-for-byte identical between `base` and `head`,
-/// and builds both sides in parallel.
+/// entities whose crate/module sources and referenced value types are byte-for-byte
+/// identical between `base` and `head`, and builds both sides in parallel.
 pub fn link_diff_pair(
     base_repo: &LoadedRepo,
     base_facts: Vec<FileFacts>,
     head_repo: &LoadedRepo,
     head_facts: Vec<FileFacts>,
 ) -> ((DomainAtlas, SourceMap), (DomainAtlas, SourceMap)) {
-    let base_by_crate = group_crate_sources(base_repo);
-    let head_by_crate = group_crate_sources(head_repo);
-    let unchanged_crates: BTreeSet<String> = base_by_crate
-        .iter()
-        .filter(|(c, bf)| head_by_crate.get(*c) == Some(*bf))
-        .map(|(c, _)| (*c).to_string())
-        .collect();
+    let run_transitions_for =
+        compute_entities_needing_transitions(base_repo, &base_facts, head_repo, &head_facts);
 
     std::thread::scope(|s| {
-        let base_h = s.spawn(|| link_internal(base_repo, base_facts, Some(&unchanged_crates)));
-        let head_h = s.spawn(|| link_internal(head_repo, head_facts, Some(&unchanged_crates)));
+        let base_h =
+            s.spawn(|| link_internal(base_repo, base_facts, Some(&run_transitions_for)));
+        let head_h =
+            s.spawn(|| link_internal(head_repo, head_facts, Some(&run_transitions_for)));
         (base_h.join().unwrap(), head_h.join().unwrap())
     })
+}
+
+/// Determine the exact set of `(crate_name, entity_name)` pairs that need symbolic
+/// transition exploration during `diff`. An entity is skipped (on BOTH sides, symmetrically)
+/// when neither its crate-local entity files nor any changed value/helper symbols referenced
+/// by its module changed between `base` and `head`.
+fn compute_entities_needing_transitions(
+    base_repo: &LoadedRepo,
+    base_facts: &[FileFacts],
+    head_repo: &LoadedRepo,
+    head_facts: &[FileFacts],
+) -> BTreeSet<(String, String)> {
+    let base_by_crate = group_crate_sources(base_repo);
+    let head_by_crate = group_crate_sources(head_repo);
+
+    // Map (crate, entity_name) -> defining file paths (across both base & head)
+    let mut entity_dirs: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut dir_to_entities: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut changed_facts_by_file: BTreeMap<(String, String), Vec<&FileFacts>> = BTreeMap::new();
+
+    for ff in base_facts.iter().chain(head_facts.iter()) {
+        changed_facts_by_file
+            .entry((ff.crate_name.clone(), ff.rel_path.clone()))
+            .or_default()
+            .push(ff);
+        let dir = parent_dir(&ff.rel_path);
+        for ent in &ff.entities {
+            entity_dirs
+                .entry((ff.crate_name.clone(), ent.name.clone()))
+                .or_default()
+                .insert(dir.clone());
+            dir_to_entities
+                .entry((ff.crate_name.clone(), dir.clone()))
+                .or_default()
+                .insert(ent.name.clone());
+        }
+        for imp in &ff.entity_impls {
+            entity_dirs
+                .entry((ff.crate_name.clone(), imp.struct_name.clone()))
+                .or_default()
+                .insert(dir.clone());
+            dir_to_entities
+                .entry((ff.crate_name.clone(), dir.clone()))
+                .or_default()
+                .insert(imp.struct_name.clone());
+        }
+    }
+
+    let mut needed: BTreeSet<(String, String)> = BTreeSet::new();
+    let all_crates: BTreeSet<&str> = base_by_crate
+        .keys()
+        .chain(head_by_crate.keys())
+        .copied()
+        .collect();
+
+    for cname in all_crates {
+        let empty: BTreeMap<&str, &str> = BTreeMap::new();
+        let bf = base_by_crate.get(cname).unwrap_or(&empty);
+        let hf = head_by_crate.get(cname).unwrap_or(&empty);
+        if bf == hf {
+            continue;
+        }
+
+        // Collect every changed `.rs` file in this crate
+        let all_files: BTreeSet<&str> = bf.keys().chain(hf.keys()).copied().collect();
+        let mut changed_files: Vec<&str> = Vec::new();
+        for f in all_files {
+            if f.ends_with(".rs") && bf.get(f) != hf.get(f) {
+                changed_files.push(f);
+            }
+        }
+        if changed_files.is_empty() {
+            continue;
+        }
+
+        // Collect all entities in this crate and their source texts (for symbol reference checks)
+        let crate_entities: Vec<String> = entity_dirs
+            .keys()
+            .filter(|(c, _)| c == cname)
+            .map(|(_, e)| e.clone())
+            .collect();
+        if crate_entities.is_empty() {
+            continue;
+        }
+
+        for cf in changed_files {
+            let dir = parent_dir(cf);
+            let ffs = changed_facts_by_file
+                .get(&(cname.to_string(), cf.to_string()))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+
+            // 1. If the changed file directly touches specific entities (or sits in an entity's directory),
+            //    mark only those entities!
+            let mut directly_matched = false;
+            if let Some(ents) = dir_to_entities.get(&(cname.to_string(), dir.clone())) {
+                for e in ents {
+                    needed.insert((cname.to_string(), e.clone()));
+                }
+                directly_matched = true;
+            }
+            for ff in ffs {
+                for ent in &ff.entities {
+                    needed.insert((cname.to_string(), ent.name.clone()));
+                    directly_matched = true;
+                }
+                for imp in &ff.entity_impls {
+                    needed.insert((cname.to_string(), imp.struct_name.clone()));
+                    directly_matched = true;
+                }
+                for cr in &ff.entity_creations {
+                    if let Some(e) = cr.builder_struct.strip_prefix("New") {
+                        needed.insert((cname.to_string(), e.to_string()));
+                        directly_matched = true;
+                    }
+                }
+            }
+            if directly_matched {
+                continue;
+            }
+
+            // 2. Skip pure non-entity files (jobs, triggers, effects, services, outbox, ledger, repos, graphql)
+            //    when they define no values or helper functions that an entity could invoke.
+            let has_domain_types = ffs.iter().any(|ff| {
+                !ff.events.is_empty()
+                    || !ff.value_defs.is_empty()
+                    || !ff.value_impls.is_empty()
+                    || !ff.helper_fns.is_empty()
+                    || !ff.branch_rules.is_empty()
+            });
+            if !has_domain_types {
+                continue;
+            }
+
+            // 3. Shared value/helper file changed: mark any entity in this crate whose directory
+            //    sources mention one of the changed type/helper names (or all if unnamed).
+            let mut changed_names: BTreeSet<String> = BTreeSet::new();
+            for ff in ffs {
+                for (ev, _) in &ff.events {
+                    changed_names.insert(ev.name.clone());
+                }
+                for vd in &ff.value_defs {
+                    changed_names.insert(vd.name.clone());
+                }
+                for vi in &ff.value_impls {
+                    changed_names.insert(vi.type_name.clone());
+                }
+                for h in &ff.helper_fns {
+                    changed_names.insert(h.name.clone());
+                }
+            }
+
+            for ename in &crate_entities {
+                if changed_names.is_empty() {
+                    needed.insert((cname.to_string(), ename.clone()));
+                    continue;
+                }
+                let dirs = entity_dirs
+                    .get(&(cname.to_string(), ename.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let referenced = hf.iter().chain(bf.iter()).any(|(p, src)| {
+                    dirs.contains(&parent_dir(p))
+                        && changed_names.iter().any(|sym| src.contains(sym.as_str()))
+                });
+                if referenced {
+                    needed.insert((cname.to_string(), ename.clone()));
+                }
+            }
+        }
+    }
+
+    needed
+}
+
+fn parent_dir(rel_path: &str) -> String {
+    rel_path
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_string())
+        .unwrap_or_default()
 }
 
 fn group_crate_sources(repo: &LoadedRepo) -> BTreeMap<&str, BTreeMap<&str, &str>> {
@@ -63,7 +240,7 @@ fn group_crate_sources(repo: &LoadedRepo) -> BTreeMap<&str, BTreeMap<&str, &str>
 fn link_internal(
     repo: &LoadedRepo,
     facts: Vec<FileFacts>,
-    skip_transitions_for_crates: Option<&BTreeSet<String>>,
+    only_transitions_for_entities: Option<&BTreeSet<(String, String)>>,
 ) -> (DomainAtlas, SourceMap) {
     let mut atlas = DomainAtlas::new(repo.repo_name.clone(), repo.git_ref.clone());
     let mut sourcemap = SourceMap {
@@ -899,10 +1076,12 @@ fn link_internal(
     // 8. Run deterministic symbolic transition explorer across all (non-skipped) entities!
     let mut targets: Vec<transitions::EntityTarget> = Vec::new();
     for (cname, cm) in &atlas.crates {
-        if skip_transitions_for_crates.is_some_and(|skip| skip.contains(cname)) {
-            continue;
-        }
         for (ename, ent) in &cm.entities {
+            if let Some(allowed) = only_transitions_for_entities
+                && !allowed.contains(&(cname.clone(), ename.clone()))
+            {
+                continue;
+            }
             let Some(ev_enum) = &ent.event_enum else {
                 continue;
             };
@@ -1051,7 +1230,9 @@ fn link_internal(
                         ),
                     });
                 }
-            } else if !skip_transitions_for_crates.is_some_and(|skip| skip.contains(cname)) {
+            } else if only_transitions_for_entities
+                .is_none_or(|allowed| allowed.contains(&(cname.clone(), ename.clone())))
+            {
                 ent.event_order = event_order::infer_event_order(ent);
             }
 

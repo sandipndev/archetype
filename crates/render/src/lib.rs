@@ -9,8 +9,13 @@ use archetype_ir::{
 use serde::Serialize;
 
 pub mod domain_dir;
+pub mod review_spec;
 pub mod spec_blocks;
-pub use domain_dir::{DomainDirStats, write_domain_dir};
+pub use domain_dir::{DomainDirStats, DomainProjection, render_domain_files, write_domain_dir};
+pub use review_spec::{
+    PrReviewBundle, RadarAlert, ResolvedStacks, ReviewContext, ReviewSourceMap, ReviewSummary,
+    SpecFileDiff, build_review_bundle, format_review_spec, render_review_spec, write_review_dir,
+};
 use spec_blocks::SpecDiffBlock;
 
 const UI_TEMPLATE_HTML: &str = include_str!("../../../ui/dist/index.html");

@@ -2490,3 +2490,254 @@ impl CreditService {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn domain_atlas_and_review_spec_bundle_work() {
+    let tmp = std::env::temp_dir().join(format!("archetype-e2e-review-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    write(
+        &tmp,
+        "Cargo.toml",
+        r#"[workspace]
+members = ["core/credit", "lana/admin-server"]
+"#,
+    );
+    write(
+        &tmp,
+        "core/credit/Cargo.toml",
+        r#"[package]
+name = "core-credit"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+es-entity = "0.24"
+"#,
+    );
+    write(
+        &tmp,
+        "core/credit/src/lib.rs",
+        r#"
+#[derive(EsEvent)]
+pub enum ProductEvent {
+    Initialized {
+        id: ProductId,
+        name: String,
+    },
+    Activated,
+}
+
+#[derive(EsEntity)]
+pub struct Product {
+    pub id: ProductId,
+    pub name: String,
+    pub active: bool,
+    events: EntityEvents<ProductEvent>,
+}
+
+impl TryFromEvents<ProductEvent> for Product {
+    fn try_from_events(events: EntityEvents<ProductEvent>) -> Result<Self, EsEntityError> {
+        let mut id = None;
+        let mut name = None;
+        let mut active = false;
+        for ev in events.iter_all() {
+            match ev {
+                ProductEvent::Initialized { id: i, name: n } => {
+                    id = Some(*i);
+                    name = Some(n.clone());
+                }
+                ProductEvent::Activated => {
+                    active = true;
+                }
+            }
+        }
+        Ok(Self { id: id.unwrap(), name: name.unwrap(), active, events })
+    }
+}
+
+impl Product {
+    pub fn activate(&mut self) -> Result<Idempotent<()>, ProductError> {
+        idempotency_guard!(self.events.iter_all(), already_applied: ProductEvent::Activated);
+        self.events.push(ProductEvent::Activated);
+        Ok(Idempotent::Executed(()))
+    }
+}
+"#,
+    );
+    write(
+        &tmp,
+        "lana/admin-server/Cargo.toml",
+        r#"[package]
+name = "admin-server"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+core-credit = { path = "../../core/credit" }
+async-graphql = "7"
+"#,
+    );
+    write(
+        &tmp,
+        "lana/admin-server/src/lib.rs",
+        r#"
+rejection_scalar!(
+    #[doc = " A risk weight percentage."]
+    pub RiskWeightPct(core_credit::RiskWeightPct): Decimal, display
+);
+
+#[derive(InputObject)]
+pub struct CreateProductInput {
+    pub name: String,
+}
+"#,
+    );
+
+    run_git(&tmp, &["init"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "base review"]);
+
+    write(
+        &tmp,
+        "core/credit/src/lib.rs",
+        r#"
+#[derive(EsEvent)]
+pub enum ProductEvent {
+    Initialized {
+        id: ProductId,
+        name: String,
+        risk_weight: RiskWeightPct,
+    },
+    Activated,
+}
+
+#[derive(EsEntity)]
+pub struct Product {
+    pub id: ProductId,
+    pub name: String,
+    pub risk_weight: RiskWeightPct,
+    pub active: bool,
+    events: EntityEvents<ProductEvent>,
+}
+
+impl TryFromEvents<ProductEvent> for Product {
+    fn try_from_events(events: EntityEvents<ProductEvent>) -> Result<Self, EsEntityError> {
+        let mut id = None;
+        let mut name = None;
+        let mut risk_weight = None;
+        let mut active = false;
+        for ev in events.iter_all() {
+            match ev {
+                ProductEvent::Initialized { id: i, name: n, risk_weight: rw } => {
+                    id = Some(*i);
+                    name = Some(n.clone());
+                    risk_weight = Some(*rw);
+                }
+                ProductEvent::Activated => {
+                    active = true;
+                }
+            }
+        }
+        Ok(Self { id: id.unwrap(), name: name.unwrap(), risk_weight: risk_weight.unwrap(), active, events })
+    }
+}
+
+impl Product {
+    pub fn activate(&mut self) -> Result<Idempotent<()>, ProductError> {
+        idempotency_guard!(self.events.iter_all(), already_applied: ProductEvent::Activated);
+        self.events.push(ProductEvent::Activated);
+        Ok(Idempotent::Executed(()))
+    }
+}
+"#,
+    );
+    write(
+        &tmp,
+        "lana/admin-server/src/lib.rs",
+        r#"
+rejection_scalar!(
+    #[doc = " A risk weight percentage."]
+    pub RiskWeightPct(core_credit::RiskWeightPct): Decimal, display
+);
+
+#[derive(InputObject)]
+pub struct CreateProductInput {
+    pub name: String,
+    pub risk_weight: RiskWeightPct,
+}
+"#,
+    );
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "add required risk_weight"]);
+
+    let bin = env!("CARGO_BIN_EXE_archetype");
+
+    // 1. Test `--domain <dir>`
+    let dom_dir = tmp.join(".domain");
+    let status = Command::new(bin)
+        .arg("--domain")
+        .arg(&dom_dir)
+        .arg(&tmp)
+        .status()
+        .expect("run archetype --domain");
+    assert!(status.success());
+    assert!(dom_dir.join("entities/core-credit/Product.spec").exists());
+    assert!(dom_dir.join("graphql/admin-server/_schema.spec").exists());
+    assert!(dom_dir.join("crates.spec").exists());
+    assert!(dom_dir.join("index.json").exists());
+    assert!(dom_dir.join("sourcemap.json").exists());
+
+    let schema_spec =
+        std::fs::read_to_string(dom_dir.join("graphql/admin-server/_schema.spec")).unwrap();
+    assert!(
+        schema_spec.contains("scalar RiskWeightPct ="),
+        "expected scalar name RiskWeightPct (not 'A' from doc comment): {schema_spec}"
+    );
+
+    // 2. Test `diff --review-dir <dir>`
+    let rev_dir = tmp.join("review-out");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD", "--review-dir"])
+        .arg(&rev_dir)
+        .arg(&tmp)
+        .status()
+        .expect("run archetype diff --review-dir");
+    assert!(status.success());
+
+    let rev_spec = std::fs::read_to_string(rev_dir.join("review.spec")).unwrap();
+    assert!(rev_spec.contains("## 1. SUMMARY"), "{rev_spec}");
+    assert!(rev_spec.contains("migrations_changed: 0"), "{rev_spec}");
+    assert!(rev_spec.contains("## 2. UNIFIED SPEC DIFFS"), "{rev_spec}");
+    assert!(rev_spec.contains("## 3. TOUCHED RESOLVED STACKS"), "{rev_spec}");
+    assert!(rev_spec.contains("## 4. OMISSION RADAR"), "{rev_spec}");
+    assert!(
+        rev_spec.contains("[HIGH] BREAKING_EVENT_SCHEMA_NO_MIGRATION"),
+        "expected event schema breaking alert: {rev_spec}"
+    );
+    assert!(
+        rev_spec.contains("[HIGH] BREAKING_GRAPHQL_REQUIRED_INPUT"),
+        "expected GraphQL required input alert: {rev_spec}"
+    );
+
+    let rev_json_str = std::fs::read_to_string(rev_dir.join("review.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&rev_json_str).unwrap();
+    assert_eq!(parsed["summary"]["high_alerts"].as_u64(), Some(2));
+    assert!(rev_dir.join("sourcemap.json").exists());
+
+    // 3. Test `diff --review-json`
+    let json_out = tmp.join("bundle.json");
+    let status = Command::new(bin)
+        .args(["diff", "HEAD~1..HEAD", "--review-json", "-o"])
+        .arg(&json_out)
+        .arg(&tmp)
+        .status()
+        .expect("run archetype diff --review-json");
+    assert!(status.success());
+    let json_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(json_val["summary"]["spec_files_modified"].as_u64(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

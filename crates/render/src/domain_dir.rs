@@ -12,7 +12,7 @@ use crate::{
     format_emitted_event, format_field_changes, format_idem_rule, guard_verb, returns_unit_result,
 };
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct DomainDirStats {
     pub entity_files: usize,
     pub value_files: usize,
@@ -37,13 +37,24 @@ struct DomainIndex {
     reverse_edges: ReverseEdges,
 }
 
-#[derive(Default, Serialize)]
-struct ReverseEdges {
-    entity_used_by: BTreeMap<String, Vec<String>>,
-    service_called_by: BTreeMap<String, Vec<String>>,
-    effect_called_by: BTreeMap<String, Vec<String>>,
-    template_posted_by: BTreeMap<String, Vec<String>>,
-    job_spawned_by: BTreeMap<String, Vec<String>>,
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ReverseEdges {
+    pub entity_used_by: BTreeMap<String, Vec<String>>,
+    pub service_called_by: BTreeMap<String, Vec<String>>,
+    pub effect_called_by: BTreeMap<String, Vec<String>>,
+    pub template_posted_by: BTreeMap<String, Vec<String>>,
+    pub job_spawned_by: BTreeMap<String, Vec<String>>,
+}
+
+/// Complete in-memory projection of the normalized `.domain/` Atlas tree.
+/// Reused verbatim by both `write_domain_dir` (Atlas) and `render_review_spec` (PR Diff).
+#[derive(Debug, Default, Clone)]
+pub struct DomainProjection {
+    pub files: BTreeMap<String, String>,
+    pub files_by_pillar: BTreeMap<String, Vec<String>>,
+    pub spec_anchors: BTreeMap<String, String>,
+    pub stats: DomainDirStats,
+    pub reverse_edges: ReverseEdges,
 }
 
 #[derive(Serialize)]
@@ -52,11 +63,11 @@ struct DomainSourceMapOut {
     nodes: BTreeMap<String, DomainSourceNode>,
 }
 
-#[derive(Serialize)]
-struct DomainSourceNode {
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainSourceNode {
     #[serde(skip_serializing_if = "Option::is_none")]
-    spec: Option<String>,
-    src: SourceLoc,
+    pub spec: Option<String>,
+    pub src: SourceLoc,
 }
 
 struct SpecWriter {
@@ -90,6 +101,230 @@ impl SpecWriter {
     }
 }
 
+/// Render the complete, normalized `.domain/` Atlas projection in memory (zero duplication).
+/// Both `write_domain_dir` (Atlas) and `render_review_spec` (PR Diff) use this exact projector.
+pub fn render_domain_files(atlas: &DomainAtlas) -> DomainProjection {
+    let mut stats = DomainDirStats::default();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut files_by_pillar: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut spec_anchors: BTreeMap<String, String> = BTreeMap::new();
+    let mut rev = ReverseEdges::default();
+
+    let mut emit_file = |pillar: &str, rel_path: String, content: String| {
+        stats.total_bytes += content.len();
+        stats.total_files += 1;
+        files.insert(rel_path.clone(), content);
+        files_by_pillar
+            .entry(pillar.to_string())
+            .or_default()
+            .push(rel_path);
+    };
+
+    // Pre-index every entity's command names so parent entities can emit first-class `mutates_child:` links
+    let mut entity_cmd_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for cm in atlas.crates.values() {
+        for (ename, ent) in &cm.entities {
+            entity_cmd_map
+                .entry(ename.clone())
+                .or_default()
+                .extend(ent.commands.keys().cloned());
+        }
+    }
+
+    // 1. Entities (`entities/<crate>/<Entity>.spec`) & Values (`entities/<crate>/_values.spec`)
+    for (cname, cm) in &atlas.crates {
+        for (ename, ent) in &cm.entities {
+            let rel = format!("entities/{cname}/{ename}.spec");
+            let content =
+                render_entity_spec_file(cname, ent, &entity_cmd_map, &rel, &mut spec_anchors);
+            emit_file("entities", rel, content);
+            stats.entity_files += 1;
+
+            if !ent.used_by.is_empty() {
+                let callers: Vec<String> = ent
+                    .used_by
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "[{}] {}::{} -> {}()",
+                            c.caller_kind, c.caller_crate, c.caller_name, c.method
+                        )
+                    })
+                    .collect();
+                rev.entity_used_by
+                    .insert(format!("{cname}::{ename}"), callers);
+            }
+        }
+
+        if !cm.entities.is_empty() && (!cm.values.is_empty() || !cm.rejections.is_empty()) {
+            let rel = format!("entities/{cname}/_values.spec");
+            let content = render_values_spec_file(cname, cm, &rel, &mut spec_anchors);
+            if !content.trim().is_empty() {
+                emit_file("entities", rel, content);
+                stats.value_files += 1;
+            }
+        }
+    }
+
+    // 2. DB (`db/<crate>.spec`) — DDL + EsRepo columns + custom SQL queries
+    let mut db_crates: BTreeSet<String> = BTreeSet::new();
+    for (cname, cm) in &atlas.crates {
+        if cm.entities.values().any(|e| e.persistence.is_some()) {
+            db_crates.insert(cname.clone());
+        }
+    }
+    for t in atlas.migrations.tables.values() {
+        db_crates.insert(t.crate_name.clone());
+    }
+    for e in atlas.migrations.enums.values() {
+        db_crates.insert(e.crate_name.clone());
+    }
+    for o in atlas.migrations.objects.values() {
+        db_crates.insert(o.crate_name.clone());
+    }
+    for cname in db_crates {
+        let rel = format!("db/{cname}.spec");
+        let content = render_db_spec_file(&cname, atlas, &rel, &mut spec_anchors);
+        if !content.trim().is_empty() {
+            emit_file("db", rel, content);
+            stats.db_files += 1;
+        }
+    }
+
+    // 3. Accounting (`accounting/<crate>.spec`)
+    for (cname, cm) in &atlas.crates {
+        if cm.ledger_accounts.is_empty()
+            && cm.ledger_templates.is_empty()
+            && cm.velocity_limits.is_empty()
+        {
+            continue;
+        }
+        let rel = format!("accounting/{cname}.spec");
+        let content = render_accounting_spec_file(cname, cm, &rel, &mut spec_anchors);
+        emit_file("accounting", rel, content);
+        stats.accounting_files += 1;
+
+        for (tcode, tpl) in &cm.ledger_templates {
+            if !tpl.posted_by.is_empty() {
+                let callers: Vec<String> = tpl
+                    .posted_by
+                    .iter()
+                    .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
+                    .collect();
+                rev.template_posted_by
+                    .insert(format!("{cname}::{tcode}"), callers);
+            }
+        }
+    }
+
+    // 4. Public Events (`events/<enum_or_crate>.spec`) — joined emitter + consumer registry
+    let event_files = build_public_event_files(atlas);
+    for (fname, content) in event_files {
+        let rel = format!("events/{fname}.spec");
+        emit_file("events", rel, content);
+        stats.event_files += 1;
+    }
+
+    // 5. Jobs (`jobs/<crate>/<Job>.spec`) + `jobs/_plans.spec`, Sync Effects (`effects/<crate>/<Effect>.spec`), & Services (`services/<crate>/<Service>.spec`)
+    for (cname, cm) in &atlas.crates {
+        for (ename, eff) in &cm.effects {
+            let is_async_job = is_async_effect(eff);
+            if is_async_job {
+                let rel = format!("jobs/{cname}/{ename}.spec");
+                let content = render_job_spec_file(cname, eff, &rel, &mut spec_anchors);
+                emit_file("jobs", rel, content);
+                stats.job_files += 1;
+            } else {
+                let rel = format!("effects/{cname}/{ename}.spec");
+                let content = render_sync_effect_spec_file(cname, eff, &rel, &mut spec_anchors);
+                emit_file("effects", rel, content);
+                stats.effect_files += 1;
+            }
+
+            if !eff.called_by.is_empty() {
+                let callers: Vec<String> = eff
+                    .called_by
+                    .iter()
+                    .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
+                    .collect();
+                if is_async_job {
+                    rev.job_spawned_by
+                        .insert(format!("{cname}::{ename}"), callers);
+                } else {
+                    rev.effect_called_by
+                        .insert(format!("{cname}::{ename}"), callers);
+                }
+            }
+        }
+
+        for (sname, svc) in &cm.services {
+            let rel = format!("services/{cname}/{sname}.spec");
+            let content = render_service_spec_file(cname, svc, &rel, &mut spec_anchors);
+            emit_file("services", rel, content);
+            stats.service_files += 1;
+
+            for (mname, m) in svc.operations.iter().chain(svc.queries.iter()) {
+                if !m.called_by.is_empty() {
+                    let callers: Vec<String> = m
+                        .called_by
+                        .iter()
+                        .map(|c| {
+                            format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name)
+                        })
+                        .collect();
+                    rev.service_called_by
+                        .insert(format!("{cname}::{sname}::{mname}"), callers);
+                }
+            }
+        }
+    }
+
+    if !atlas.plans.is_empty() {
+        let rel = "jobs/_plans.spec".to_string();
+        let content = render_plans_spec_file(atlas, &rel, &mut spec_anchors);
+        emit_file("jobs", rel, content);
+        stats.job_files += 1;
+    }
+
+    // 6. GraphQL & HTTP Ingress (`graphql/<server>/<domain>.spec` + `_schema.spec`)
+    for (cname, cm) in &atlas.crates {
+        if !cm.entrypoints.is_empty() {
+            let mut by_domain: BTreeMap<String, Vec<(&String, &EntrypointModel)>> = BTreeMap::new();
+            for (epname, ep) in &cm.entrypoints {
+                let domain = classify_entrypoint_domain(ep);
+                by_domain.entry(domain).or_default().push((epname, ep));
+            }
+            for (domain, eps) in by_domain {
+                let rel = format!("graphql/{cname}/{domain}.spec");
+                let content =
+                    render_graphql_domain_file(cname, &domain, &eps, &rel, &mut spec_anchors);
+                emit_file("graphql", rel, content);
+                stats.graphql_files += 1;
+            }
+        }
+        if !cm.gql_schema.is_empty() {
+            let rel = format!("graphql/{cname}/_schema.spec");
+            let content = render_graphql_schema_file(cname, cm, &rel, &mut spec_anchors);
+            emit_file("graphql", rel, content);
+            stats.graphql_files += 1;
+        }
+    }
+
+    // 6b. Workspace Crate Dependency Graph (`crates.spec`)
+    if !atlas.crate_graph.is_empty() {
+        let content = render_crates_spec_file(atlas);
+        emit_file("crates", "crates.spec".to_string(), content);
+    }
+
+    DomainProjection {
+        files,
+        files_by_pillar,
+        spec_anchors,
+        stats,
+        reverse_edges: rev,
+    }
+}
+
 /// Emit the complete, normalized `.domain/` Atlas directory tree (zero duplication).
 ///
 /// Layout:
@@ -116,220 +351,14 @@ pub fn write_domain_dir(
     }
     std::fs::create_dir_all(out_dir)?;
 
-    let mut stats = DomainDirStats::default();
-    let mut files_by_pillar: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut spec_anchors: BTreeMap<String, String> = BTreeMap::new();
-    let mut rev = ReverseEdges::default();
+    let proj = render_domain_files(atlas);
 
-    let mut emit_file = |pillar: &str, rel_path: String, content: String| -> std::io::Result<()> {
-        let full = out_dir.join(&rel_path);
+    for (rel_path, content) in &proj.files {
+        let full = out_dir.join(rel_path);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        stats.total_bytes += content.len();
-        stats.total_files += 1;
         std::fs::write(&full, content)?;
-        files_by_pillar
-            .entry(pillar.to_string())
-            .or_default()
-            .push(rel_path);
-        Ok(())
-    };
-
-    // Pre-index every entity's command names so parent entities can emit first-class `mutates_child:` links
-    let mut entity_cmd_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for cm in atlas.crates.values() {
-        for (ename, ent) in &cm.entities {
-            entity_cmd_map
-                .entry(ename.clone())
-                .or_default()
-                .extend(ent.commands.keys().cloned());
-        }
-    }
-
-    // 1. Entities (`entities/<crate>/<Entity>.spec`) & Values (`entities/<crate>/_values.spec`)
-    for (cname, cm) in &atlas.crates {
-        for (ename, ent) in &cm.entities {
-            let rel = format!("entities/{cname}/{ename}.spec");
-            let content =
-                render_entity_spec_file(cname, ent, &entity_cmd_map, &rel, &mut spec_anchors);
-            emit_file("entities", rel, content)?;
-            stats.entity_files += 1;
-
-            if !ent.used_by.is_empty() {
-                let callers: Vec<String> = ent
-                    .used_by
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "[{}] {}::{} -> {}()",
-                            c.caller_kind, c.caller_crate, c.caller_name, c.method
-                        )
-                    })
-                    .collect();
-                rev.entity_used_by
-                    .insert(format!("{cname}::{ename}"), callers);
-            }
-        }
-
-        if !cm.entities.is_empty() && (!cm.values.is_empty() || !cm.rejections.is_empty()) {
-            let rel = format!("entities/{cname}/_values.spec");
-            let content = render_values_spec_file(cname, cm, &rel, &mut spec_anchors);
-            if !content.trim().is_empty() {
-                emit_file("entities", rel, content)?;
-                stats.value_files += 1;
-            }
-        }
-    }
-
-    // 2. DB (`db/<crate>.spec`) — DDL + EsRepo columns + custom SQL queries
-    let mut db_crates: BTreeSet<String> = BTreeSet::new();
-    for (cname, cm) in &atlas.crates {
-        if cm.entities.values().any(|e| e.persistence.is_some()) {
-            db_crates.insert(cname.clone());
-        }
-    }
-    for t in atlas.migrations.tables.values() {
-        db_crates.insert(t.crate_name.clone());
-    }
-    for e in atlas.migrations.enums.values() {
-        db_crates.insert(e.crate_name.clone());
-    }
-    for o in atlas.migrations.objects.values() {
-        db_crates.insert(o.crate_name.clone());
-    }
-    for cname in db_crates {
-        let rel = format!("db/{cname}.spec");
-        let content = render_db_spec_file(&cname, atlas, &rel, &mut spec_anchors);
-        if !content.trim().is_empty() {
-            emit_file("db", rel, content)?;
-            stats.db_files += 1;
-        }
-    }
-
-    // 3. Accounting (`accounting/<crate>.spec`)
-    for (cname, cm) in &atlas.crates {
-        if cm.ledger_accounts.is_empty()
-            && cm.ledger_templates.is_empty()
-            && cm.velocity_limits.is_empty()
-        {
-            continue;
-        }
-        let rel = format!("accounting/{cname}.spec");
-        let content = render_accounting_spec_file(cname, cm, &rel, &mut spec_anchors);
-        emit_file("accounting", rel, content)?;
-        stats.accounting_files += 1;
-
-        for (tcode, tpl) in &cm.ledger_templates {
-            if !tpl.posted_by.is_empty() {
-                let callers: Vec<String> = tpl
-                    .posted_by
-                    .iter()
-                    .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
-                    .collect();
-                rev.template_posted_by
-                    .insert(format!("{cname}::{tcode}"), callers);
-            }
-        }
-    }
-
-    // 4. Public Events (`events/<enum_or_crate>.spec`) — joined emitter + consumer registry
-    let event_files = build_public_event_files(atlas);
-    for (fname, content) in event_files {
-        let rel = format!("events/{fname}.spec");
-        emit_file("events", rel, content)?;
-        stats.event_files += 1;
-    }
-
-    // 5. Jobs (`jobs/<crate>/<Job>.spec`) + `jobs/_plans.spec`, Sync Effects (`effects/<crate>/<Effect>.spec`), & Services (`services/<crate>/<Service>.spec`)
-    for (cname, cm) in &atlas.crates {
-        for (ename, eff) in &cm.effects {
-            let is_async_job = is_async_effect(eff);
-            if is_async_job {
-                let rel = format!("jobs/{cname}/{ename}.spec");
-                let content = render_job_spec_file(cname, eff, &rel, &mut spec_anchors);
-                emit_file("jobs", rel, content)?;
-                stats.job_files += 1;
-            } else {
-                let rel = format!("effects/{cname}/{ename}.spec");
-                let content = render_sync_effect_spec_file(cname, eff, &rel, &mut spec_anchors);
-                emit_file("effects", rel, content)?;
-                stats.effect_files += 1;
-            }
-
-            if !eff.called_by.is_empty() {
-                let callers: Vec<String> = eff
-                    .called_by
-                    .iter()
-                    .map(|c| format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name))
-                    .collect();
-                if is_async_job {
-                    rev.job_spawned_by
-                        .insert(format!("{cname}::{ename}"), callers);
-                } else {
-                    rev.effect_called_by
-                        .insert(format!("{cname}::{ename}"), callers);
-                }
-            }
-        }
-
-        for (sname, svc) in &cm.services {
-            let rel = format!("services/{cname}/{sname}.spec");
-            let content = render_service_spec_file(cname, svc, &rel, &mut spec_anchors);
-            emit_file("services", rel, content)?;
-            stats.service_files += 1;
-
-            for (mname, m) in svc.operations.iter().chain(svc.queries.iter()) {
-                if !m.called_by.is_empty() {
-                    let callers: Vec<String> = m
-                        .called_by
-                        .iter()
-                        .map(|c| {
-                            format!("[{}] {}::{}", c.caller_kind, c.caller_crate, c.caller_name)
-                        })
-                        .collect();
-                    rev.service_called_by
-                        .insert(format!("{cname}::{sname}::{mname}"), callers);
-                }
-            }
-        }
-    }
-
-    if !atlas.plans.is_empty() {
-        let rel = "jobs/_plans.spec".to_string();
-        let content = render_plans_spec_file(atlas, &rel, &mut spec_anchors);
-        emit_file("jobs", rel, content)?;
-        stats.job_files += 1;
-    }
-
-    // 6. GraphQL & HTTP Ingress (`graphql/<server>/<domain>.spec` + `_schema.spec`)
-    for (cname, cm) in &atlas.crates {
-        if !cm.entrypoints.is_empty() {
-            let mut by_domain: BTreeMap<String, Vec<(&String, &EntrypointModel)>> = BTreeMap::new();
-            for (epname, ep) in &cm.entrypoints {
-                let domain = classify_entrypoint_domain(ep);
-                by_domain.entry(domain).or_default().push((epname, ep));
-            }
-            for (domain, eps) in by_domain {
-                let rel = format!("graphql/{cname}/{domain}.spec");
-                let content =
-                    render_graphql_domain_file(cname, &domain, &eps, &rel, &mut spec_anchors);
-                emit_file("graphql", rel, content)?;
-                stats.graphql_files += 1;
-            }
-        }
-        if !cm.gql_schema.is_empty() {
-            let rel = format!("graphql/{cname}/_schema.spec");
-            let content = render_graphql_schema_file(cname, cm, &rel, &mut spec_anchors);
-            emit_file("graphql", rel, content)?;
-            stats.graphql_files += 1;
-        }
-    }
-
-    // 6b. Workspace Crate Dependency Graph (`crates.spec`)
-    if !atlas.crate_graph.is_empty() {
-        let content = render_crates_spec_file(atlas);
-        emit_file("crates", "crates.spec".to_string(), content)?;
     }
 
     // 7. Write out-of-band `sourcemap.json`
@@ -338,7 +367,7 @@ pub fn write_domain_dir(
         nodes.insert(
             node_id.clone(),
             DomainSourceNode {
-                spec: spec_anchors.get(node_id).cloned(),
+                spec: proj.spec_anchors.get(node_id).cloned(),
                 src: SourceLoc {
                     file: entry.file.clone(),
                     start_line: entry.start_line,
@@ -358,30 +387,18 @@ pub fn write_domain_dir(
     let index = DomainIndex {
         repo: atlas.repo_name.clone(),
         git_ref: atlas.git_ref.clone(),
-        stats: DomainDirStats {
-            entity_files: stats.entity_files,
-            value_files: stats.value_files,
-            db_files: stats.db_files,
-            accounting_files: stats.accounting_files,
-            event_files: stats.event_files,
-            job_files: stats.job_files,
-            effect_files: stats.effect_files,
-            service_files: stats.service_files,
-            graphql_files: stats.graphql_files,
-            total_files: stats.total_files,
-            total_bytes: stats.total_bytes,
-        },
+        stats: proj.stats.clone(),
         crates: atlas.crate_graph.clone(),
-        files: files_by_pillar,
-        reverse_edges: rev,
+        files: proj.files_by_pillar,
+        reverse_edges: proj.reverse_edges,
     };
     let idx_json = serde_json::to_string_pretty(&index).unwrap_or_default();
     std::fs::write(out_dir.join("index.json"), idx_json)?;
 
-    Ok(stats)
+    Ok(proj.stats)
 }
 
-fn is_async_effect(eff: &EffectModel) -> bool {
+pub(crate) fn is_async_effect(eff: &EffectModel) -> bool {
     matches!(
         eff.host,
         EffectHostKind::Job

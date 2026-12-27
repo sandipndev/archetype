@@ -385,6 +385,22 @@ impl Hook for EsEntityHook {
                             ));
                         }
                     }
+                } else if (trait_name == "TryFrom" || trait_name == "FromStr")
+                    && !local_event_enums.contains_key(&self_name)
+                    && !excluded_value_types.contains(&self_name)
+                    && !out.entities.iter().any(|e| e.name == self_name)
+                    && is_value_object_candidate(&file.rel_path, &self_name)
+                {
+                    if let Some(vfrag) = extract_value_trait_ctor(
+                        file,
+                        &self_name,
+                        &trait_name,
+                        trait_path,
+                        &file_glob_events,
+                        imp,
+                    ) {
+                        out.value_impls.push(vfrag);
+                    }
                 }
                 continue;
             }
@@ -2906,6 +2922,122 @@ fn is_trivial_struct_ctor(func: &syn::ImplItemFn) -> bool {
     };
     matches!(expr, syn::Expr::Struct(_))
         || matches!(expr, syn::Expr::Call(c) if compact_tokens(&c.func) == "Self")
+}
+
+fn extract_value_trait_ctor(
+    file: &ParsedFile<'_>,
+    type_name: &str,
+    trait_name: &str,
+    trait_path: &syn::Path,
+    file_glob_events: &[String],
+    imp: &syn::ItemImpl,
+) -> Option<ValueImplFact> {
+    let target_fn = if trait_name == "TryFrom" {
+        "try_from"
+    } else {
+        "from_str"
+    };
+    let mut fact = ValueImplFact {
+        rel_path: file.rel_path.clone(),
+        type_name: type_name.to_string(),
+        impl_loc: span_loc(&file.rel_path, imp),
+        constructors: Vec::new(),
+        commands: Vec::new(),
+        assertions: Vec::new(),
+        functions: Vec::new(),
+    };
+
+    // Extract generic argument for `TryFrom<T>` (e.g. `SignedDecimal`) so multiple `TryFrom` impls don't collide
+    let try_from_arg = trait_path.segments.last().and_then(|seg| {
+        if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+            ab.args.first().map(compact_tokens)
+        } else {
+            None
+        }
+    });
+
+    // Resolve `type Error = ...` / `type Err = ...` from the trait impl to get a concrete return type
+    let mut err_ty: Option<String> = None;
+    for item in &imp.items {
+        if let syn::ImplItem::Type(ty_item) = item
+            && (ty_item.ident == "Error" || ty_item.ident == "Err")
+        {
+            err_ty = Some(compact_tokens(&ty_item.ty));
+        }
+    }
+
+    for item in &imp.items {
+        let syn::ImplItem::Fn(func) = item else {
+            continue;
+        };
+        if is_cfg_test(&func.attrs) || func.sig.ident != target_fn {
+            continue;
+        }
+        let params = fn_params(&func.sig);
+        let raw_ret = fn_return_type(&func.sig);
+        let ret = if let Some(et) = &err_ty {
+            raw_ret
+                .replace("Self::Error", et)
+                .replace("Self::Err", et)
+        } else {
+            raw_ret
+        };
+        let loc = span_loc(&file.rel_path, func);
+        let mut inspector = BodyInspector::new(
+            &file.rel_path,
+            None,
+            file_glob_events,
+            &params,
+            is_fault_return_type(&ret),
+        );
+        inspector.visit_block(&func.block);
+        let body_rule = extract_query_rule(&func.block);
+        if body_rule.is_empty() || body_rule == "{}" {
+            continue;
+        }
+        let val_flow = crate::flow_ir::lower_block(
+            &func.block,
+            is_fault_return_type(&ret),
+            &crate::flow_ir::extract_file_consts(&file.ast),
+        );
+        // Only record trait constructors that carry real validation / conversion logic (guards or non-trivial flow)
+        if inspector.guards.is_empty() && val_flow.is_empty() {
+            continue;
+        }
+        let ctor_name = if trait_name == "TryFrom" {
+            match &try_from_arg {
+                Some(t) => format!("try_from<{t}>"),
+                None => "try_from".to_string(),
+            }
+        } else {
+            "from_str".to_string()
+        };
+        let em = ExtractedValueMethod {
+            model: ValueMethodModel {
+                name: ctor_name.clone(),
+                vis: Visibility::Pub,
+                params,
+                return_type: ret,
+                idempotent_if: inspector.idempotent_if,
+                guards: inspector.guards,
+                mutated_fields: Vec::new(),
+                body: Some(body_rule),
+                flow: val_flow,
+            },
+            loc,
+            guard_locs: inspector.guard_locs,
+            idem_locs: inspector.idem_locs,
+            mut_locs: Vec::new(),
+            called_helpers: inspector.called_helpers,
+        };
+        fact.constructors.push((ctor_name, em));
+    }
+
+    if fact.constructors.is_empty() {
+        None
+    } else {
+        Some(fact)
+    }
 }
 
 fn extract_value_impl(

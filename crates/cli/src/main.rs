@@ -59,6 +59,18 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
 
+        /// Emit the self-contained LLM-ready `review.spec` (Summary + Unified Spec Diffs + Touched Stacks + Omission Radar)
+        #[arg(long)]
+        review: bool,
+
+        /// Emit the structured machine-readable `PrReviewBundle` JSON (Layer 4/5 for CI & tool-calling agents)
+        #[arg(long = "review-json")]
+        review_json: bool,
+
+        /// Write `review.spec`, `review.json`, and `sourcemap.json` into this directory
+        #[arg(long = "review-dir")]
+        review_dir: Option<PathBuf>,
+
         /// Emit the self-contained interactive HTML UI (also inferred automatically when `-o` ends with `.html`)
         #[arg(long)]
         html: bool,
@@ -80,6 +92,9 @@ fn main() -> Result<()> {
             range,
             path,
             out,
+            review,
+            review_json,
+            review_dir,
             html,
             github_url,
             sourcemap,
@@ -87,6 +102,9 @@ fn main() -> Result<()> {
             &path,
             &range,
             out.as_deref(),
+            review,
+            review_json,
+            review_dir.as_deref(),
             html,
             github_url.as_deref(),
             sourcemap,
@@ -267,10 +285,14 @@ fn run_atlas(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_diff(
     repo_root: &Path,
     range: &str,
     out_path: Option<&Path>,
+    review_flag: bool,
+    review_json_flag: bool,
+    review_dir: Option<&Path>,
     html_flag: bool,
     github_url_override: Option<&str>,
     sourcemap_opt: Option<Option<PathBuf>>,
@@ -294,6 +316,56 @@ fn run_diff(
 
     let ((base_atlas, base_sm), (head_atlas, head_sm)) =
         archetype_linker::link_diff_pair(&base_loaded, base_facts, &head_loaded, head_facts);
+
+    if review_flag || review_json_flag || review_dir.is_some() {
+        let changed_repo_files =
+            collect_changed_repo_files(repo_root, &base_tree, &head_tree, &base_loaded, &head_loaded);
+        let ctx = archetype_render::ReviewContext { changed_repo_files };
+
+        if let Some(dir) = review_dir {
+            let (changed_specs, spec_bytes) = archetype_render::write_review_dir(
+                &base_atlas,
+                &base_sm,
+                &head_atlas,
+                &head_sm,
+                &ctx,
+                dir,
+            )
+            .with_context(|| format!("failed to write review dir to {}", dir.display()))?;
+            eprintln!(
+                "wrote review.spec + review.json + sourcemap.json to {}: {} changed spec files ({} KB)",
+                dir.display(),
+                changed_specs,
+                (spec_bytes + 1023) / 1024
+            );
+            return Ok(());
+        }
+
+        let bundle = archetype_render::build_review_bundle(
+            &base_atlas,
+            &base_sm,
+            &head_atlas,
+            &head_sm,
+            &ctx,
+        );
+        if review_json_flag {
+            let json = serde_json::to_string_pretty(&bundle)?;
+            write_output(&json, out_path)?;
+        } else {
+            let rendered = archetype_render::format_review_spec(&bundle);
+            write_output(&rendered, out_path)?;
+            if let Some(explicit_sm) = sourcemap_opt {
+                let sm_path =
+                    resolve_sourcemap_path(explicit_sm, out_path, "review.spec.sourcemap.json");
+                let sm_json = serde_json::to_string_pretty(&bundle.sourcemap)?;
+                std::fs::write(&sm_path, sm_json).with_context(|| {
+                    format!("failed to write sourcemap to {}", sm_path.display())
+                })?;
+                eprintln!("wrote sourcemap: {}", sm_path.display());
+            }
+        }
+        return Ok(());
+    }
 
     let (diff, mut diff_sm) = archetype_differ::diff(&base_atlas, &base_sm, &head_atlas, &head_sm);
 
@@ -330,6 +402,51 @@ fn run_diff(
         eprintln!("wrote sourcemap: {}", sm_path.display());
     }
     Ok(())
+}
+
+fn collect_changed_repo_files(
+    repo_root: &Path,
+    base_tree: &SourceTree,
+    head_tree: &SourceTree,
+    base_loaded: &LoadedRepo,
+    head_loaded: &LoadedRepo,
+) -> Vec<String> {
+    let mut changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    // Ask git for the complete list of changed paths (covers tests, UI, docs, GraphQL, SQL, etc.)
+    let git_out = match (base_tree, head_tree) {
+        (SourceTree::GitRef(b), SourceTree::GitRef(h)) => {
+            git_stdout(repo_root, &["diff", "--name-only", b.as_str(), h.as_str()])
+        }
+        (SourceTree::GitRef(b), SourceTree::Worktree) => {
+            git_stdout(repo_root, &["diff", "--name-only", b.as_str()])
+        }
+        _ => None,
+    };
+    if let Some(out) = git_out {
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                changed.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    // Also include untracked / loaded file diffs when comparing against the live worktree (or if git failed)
+    let base_map = loaded_files_map(base_loaded);
+    let head_map = loaded_files_map(head_loaded);
+    for (p, hc) in &head_map {
+        if base_map.get(p) != Some(hc) {
+            changed.insert(p.clone());
+        }
+    }
+    for p in base_map.keys() {
+        if !head_map.contains_key(p) {
+            changed.insert(p.clone());
+        }
+    }
+
+    changed.into_iter().collect()
 }
 
 fn parse_range(range: &str) -> (SourceTree, SourceTree) {
