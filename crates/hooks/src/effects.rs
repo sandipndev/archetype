@@ -39,6 +39,16 @@ pub struct EffectImplFact {
     pub loose_authz: Vec<(usize, EffectAuthz)>,
     pub wakes: Vec<(usize, String)>,
     pub sub_effects: Vec<(usize, String)>,
+    pub run_flow: Vec<archetype_ir::FlowStmt>,
+    pub consts: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpawnerImplFact {
+    pub spawner_struct: String,
+    pub target_effect: Option<String>,
+    pub on_spawn: Vec<archetype_ir::FlowStmt>,
+    pub loc: SourceLoc,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +122,7 @@ pub struct TriggerImplFact {
     pub args_ident: Option<String>,
     pub ephemeral_event: Option<String>,
     pub events: Vec<String>,
+    pub flow: Vec<archetype_ir::FlowStmt>,
     pub loc: SourceLoc,
 }
 
@@ -239,7 +250,8 @@ impl Hook for EffectHook {
             }
         }
 
-        // 2. Extract impl Effect, impl Sweep, impl JobEffectArgs, and host registrations
+        // 2. Extract impl Effect, impl Sweep, impl JobEffectArgs, impl EffectSpawner, and host registrations
+        let file_consts = crate::flow_ir::extract_file_consts(&file.ast);
         for item in &file.ast.items {
             match item {
                 syn::Item::Impl(imp) if !is_cfg_test(&imp.attrs) => {
@@ -258,10 +270,25 @@ impl Hook for EffectHook {
                                     .get(&self_ty)
                                     .copied()
                                     .unwrap_or(Visibility::Pub);
-                                if let Some(fact) =
-                                    extract_effect_impl(&file.rel_path, &self_ty, vis, imp, &str_consts)
-                                {
+                                if let Some(fact) = extract_effect_impl(
+                                    &file.rel_path,
+                                    &self_ty,
+                                    vis,
+                                    imp,
+                                    &str_consts,
+                                    &file_consts,
+                                ) {
                                     out.effect_impls.push(fact);
+                                }
+                            }
+                            "EffectSpawner" => {
+                                if let Some(sf) = extract_spawner_impl(
+                                    &file.rel_path,
+                                    &self_ty,
+                                    imp,
+                                    &file_consts,
+                                ) {
+                                    out.spawner_impls.push(sf);
                                 }
                             }
                             "Sweep" => {
@@ -285,6 +312,7 @@ impl Hook for EffectHook {
                                     "outbox",
                                     imp,
                                     &str_consts,
+                                    &file_consts,
                                 ));
                             }
                             "EphemeralTrigger" => {
@@ -294,6 +322,7 @@ impl Hook for EffectHook {
                                     "ephemeral",
                                     imp,
                                     &str_consts,
+                                    &file_consts,
                                 ));
                             }
                             "KeyedSubscription" => {
@@ -303,6 +332,7 @@ impl Hook for EffectHook {
                                     "keyed",
                                     imp,
                                     &str_consts,
+                                    &file_consts,
                                 ));
                             }
                             _ => {}
@@ -461,6 +491,7 @@ fn extract_effect_impl(
     vis: Visibility,
     imp: &syn::ItemImpl,
     str_consts: &BTreeMap<String, String>,
+    file_consts: &BTreeMap<String, String>,
 ) -> Option<EffectImplFact> {
     let mut effect_name = None;
     let mut io = EffectIo::DbOnly;
@@ -522,6 +553,7 @@ fn extract_effect_impl(
     let mut wakes = Vec::new();
     let mut sub_effects = Vec::new();
 
+    let mut run_flow = Vec::new();
     if let Some(rf) = run_fn {
         let mut rv = RunBodyVisitor {
             str_consts,
@@ -535,7 +567,14 @@ fn extract_effect_impl(
         loose_authz = rv.loose_authz;
         wakes = rv.wakes;
         sub_effects = rv.sub_effects;
+        run_flow = crate::flow_ir::lower_block(&rf.block, rejection.is_none(), file_consts);
     }
+
+    let consts: Vec<(String, String)> = file_consts
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "NAME" | "SUBSCRIBER" | "ACTOR"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
     Some(EffectImplFact {
         struct_name: struct_name.to_string(),
@@ -555,6 +594,44 @@ fn extract_effect_impl(
         loose_authz,
         wakes,
         sub_effects,
+        run_flow,
+        consts,
+    })
+}
+
+fn extract_spawner_impl(
+    rel_path: &str,
+    struct_name: &str,
+    imp: &syn::ItemImpl,
+    file_consts: &BTreeMap<String, String>,
+) -> Option<SpawnerImplFact> {
+    let mut on_spawn = Vec::new();
+    let mut target_effect = None;
+    for item in &imp.items {
+        if let syn::ImplItem::Fn(m) = item
+            && matches!(m.sig.ident.to_string().as_str(), "spawn_in_op" | "spawn")
+        {
+            on_spawn = crate::flow_ir::lower_block(&m.block, true, file_consts);
+            // Try to infer target effect name from struct name or spawn call
+            let body_s = compact_tokens(&m.block);
+            if let Some(pos) = body_s.find("Args {") {
+                let prefix = &body_s[..pos];
+                if let Some(ident) = prefix.split(|c: char| !c.is_alphanumeric() && c != '_').last()
+                    && !ident.is_empty()
+                {
+                    target_effect = Some(ident.to_string());
+                }
+            }
+        }
+    }
+    if on_spawn.is_empty() {
+        return None;
+    }
+    Some(SpawnerImplFact {
+        spawner_struct: struct_name.to_string(),
+        target_effect,
+        on_spawn,
+        loc: span_loc(rel_path, imp),
     })
 }
 
@@ -1354,11 +1431,13 @@ fn extract_trigger_impl(
     trigger_kind: &str,
     imp: &syn::ItemImpl,
     str_consts: &BTreeMap<String, String>,
+    file_consts: &BTreeMap<String, String>,
 ) -> TriggerImplFact {
     let mut subscriber = None;
     let mut args_ident = None;
     let mut ephemeral_event = None;
     let mut events = Vec::new();
+    let mut flow = Vec::new();
 
     for item in &imp.items {
         match item {
@@ -1398,6 +1477,7 @@ fn extract_trigger_impl(
                         }
                     }
                 }
+                flow = crate::flow_ir::lower_block(&m.block, false, file_consts);
             }
             _ => {}
         }
@@ -1416,6 +1496,7 @@ fn extract_trigger_impl(
         args_ident,
         ephemeral_event,
         events,
+        flow,
         loc: span_loc(rel_path, imp),
     }
 }

@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use archetype_ir::{
-    CreationFieldModel, EntityModel, EventEnumModel, FieldChange, ParserWarning, SourceLoc,
+    CreationFieldModel, EntityModel, EventEnumModel, FieldChange, FieldModel, GqlSchemaItem,
+    ParserWarning, RejectionModel, SourceLoc,
 };
 use archetype_loader::{LoadedFile, LoadedRepo};
 use rayon::prelude::*;
@@ -23,6 +24,7 @@ pub mod ast_util;
 pub mod callers;
 pub mod effects;
 pub mod es_entity;
+pub mod flow_ir;
 pub mod ingress;
 pub mod ledger;
 pub mod services;
@@ -72,6 +74,10 @@ pub struct FileFacts {
     pub account_structs: Vec<ledger::AccountStructFact>,
     pub velocity_limits: Vec<ledger::VelocityLimitFact>,
     pub ledger_method_postings: Vec<ledger::LedgerMethodPostingFact>,
+    pub snapshots: Vec<(String, Vec<FieldModel>)>,
+    pub gql_schema: Vec<(GqlSchemaItem, SourceLoc)>,
+    pub rejections: Vec<(RejectionModel, SourceLoc)>,
+    pub spawner_impls: Vec<effects::SpawnerImplFact>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,
 }

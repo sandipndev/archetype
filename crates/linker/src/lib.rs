@@ -72,8 +72,40 @@ fn link_internal(
     };
 
     let mut crate_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let workspace_crate_names: BTreeSet<&str> =
+        repo.crates.values().map(|c| c.name.as_str()).collect();
     for info in repo.crates.values() {
         crate_deps.insert(info.name.clone(), info.deps.clone());
+        let workspace_deps: Vec<String> = info
+            .deps
+            .iter()
+            .filter(|d| workspace_crate_names.contains(d.as_str()))
+            .cloned()
+            .collect();
+        let external_deps: BTreeMap<String, String> = info
+            .dep_versions
+            .iter()
+            .filter(|(k, _)| {
+                !workspace_crate_names.contains(k.as_str())
+                    && (k.starts_with("cala")
+                        || k.starts_with("es-entity")
+                        || k.starts_with("obix")
+                        || k.as_str() == "job"
+                        || k.starts_with("sqlx")
+                        || k.starts_with("async-graphql"))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        atlas.crate_graph.insert(
+            info.name.clone(),
+            archetype_ir::CrateGraphNode {
+                name: info.name.clone(),
+                path: info.rel_dir.clone(),
+                layer: info.layer,
+                workspace_deps,
+                external_deps,
+            },
+        );
         let cm = CrateModel::new(info.name.clone(), info.rel_dir.clone(), info.layer);
         atlas.crates.insert(info.name.clone(), cm);
     }
@@ -137,6 +169,10 @@ fn link_internal(
         String,
         archetype_hooks::ledger::LedgerMethodPostingFact,
     )> = Vec::new();
+    let mut all_snapshots: Vec<(String, String, Vec<archetype_ir::FieldModel>)> = Vec::new();
+    let mut all_gql_schema: Vec<(String, archetype_ir::GqlSchemaItem, SourceLoc)> = Vec::new();
+    let mut all_rejections: Vec<(String, archetype_ir::RejectionModel, SourceLoc)> = Vec::new();
+    let mut all_spawner_impls: Vec<(String, archetype_hooks::effects::SpawnerImplFact)> = Vec::new();
 
     for f in facts {
         for (node_id, loc) in f.source_locs {
@@ -288,6 +324,18 @@ fn link_internal(
         }
         for lmp in f.ledger_method_postings {
             all_ledger_method_postings.push((f.crate_name.clone(), lmp));
+        }
+        for (sname, sfields) in f.snapshots {
+            all_snapshots.push((f.crate_name.clone(), sname, sfields));
+        }
+        for (gitem, gloc) in f.gql_schema {
+            all_gql_schema.push((f.crate_name.clone(), gitem, gloc));
+        }
+        for (rmodel, rloc) in f.rejections {
+            all_rejections.push((f.crate_name.clone(), rmodel, rloc));
+        }
+        for sp in f.spawner_impls {
+            all_spawner_impls.push((f.crate_name.clone(), sp));
         }
 
         if let Some(cm) = atlas.crates.get_mut(&f.crate_name) {
@@ -1252,6 +1300,9 @@ fn link_internal(
                 .remove(&(vc.clone(), vname.clone()))
                 .map(|s| s.into_iter().collect())
                 .unwrap_or_default(),
+            serde_attr: def.and_then(|d| d.serde_attr.clone()),
+            unit_def: def.and_then(|d| d.unit_def.clone()),
+            consts: def.map(|d| d.consts.clone()).unwrap_or_default(),
         };
 
         if let Some(d) = def {
@@ -1345,6 +1396,7 @@ fn link_internal(
         all_phase_defs,
         all_plan_builders,
         all_plan_calls,
+        all_spawner_impls,
     );
 
     // 9e. Attach Ingress Entrypoints (GraphQL Query/Mutation/Subscription + HTTP routes) and back-link Effects/Services
@@ -1374,6 +1426,40 @@ fn link_internal(
 
     // 10. Parse SQL migration schema (`*/migrations/*.sql`)
     atlas.migrations = migrations::extract_migrations(repo, &mut sourcemap);
+
+    // 10b. Attach EsSnapshot fields, GraphQL schema items, and Rejection definitions
+    let mut snap_by_key: BTreeMap<(String, String), Vec<archetype_ir::FieldModel>> =
+        BTreeMap::new();
+    let mut snap_by_short: BTreeMap<String, Vec<archetype_ir::FieldModel>> = BTreeMap::new();
+    for (cname, sname, sfields) in all_snapshots {
+        snap_by_key.insert((cname, sname.clone()), sfields.clone());
+        snap_by_short.entry(sname).or_insert(sfields);
+    }
+    for (cname, cm) in &mut atlas.crates {
+        for ent in cm.entities.values_mut() {
+            if let Some(st) = &ent.snapshot_type {
+                let short = st.rsplit("::").next().unwrap_or(st);
+                if let Some(fields) = snap_by_key
+                    .get(&(cname.clone(), short.to_string()))
+                    .or_else(|| snap_by_short.get(short))
+                {
+                    ent.snapshot_fields = fields.clone();
+                }
+            }
+        }
+    }
+    for (cname, item, loc) in all_gql_schema {
+        if let Some(cm) = atlas.crates.get_mut(&cname) {
+            sourcemap.record(format!("gql_schema:{cname}::{}", item.name), loc);
+            cm.gql_schema.insert(item.name.clone(), item);
+        }
+    }
+    for (cname, rej, loc) in all_rejections {
+        if let Some(cm) = atlas.crates.get_mut(&cname) {
+            sourcemap.record(format!("rejection:{cname}::{}", rej.name), loc);
+            cm.rejections.insert(rej.name.clone(), rej);
+        }
+    }
 
     // 11. Prune crates with no entities and no domain value objects
     atlas.crates.retain(|_, cm| !cm.is_empty());

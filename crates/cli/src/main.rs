@@ -27,6 +27,10 @@ struct Cli {
     #[arg(short, long)]
     out: Option<PathBuf>,
 
+    /// Emit the normalized `.domain/` Atlas directory tree to this path
+    #[arg(long = "domain")]
+    domain_dir: Option<PathBuf>,
+
     /// Emit the self-contained interactive HTML UI (also inferred automatically when `-o` ends with `.html`)
     #[arg(long)]
     html: bool,
@@ -91,6 +95,7 @@ fn main() -> Result<()> {
             &cli.path,
             cli.git_ref.as_deref(),
             cli.out.as_deref(),
+            cli.domain_dir.as_deref(),
             cli.html,
             cli.github_url.as_deref(),
             cli.sourcemap,
@@ -210,6 +215,7 @@ fn run_atlas(
     repo_root: &Path,
     git_ref: Option<&str>,
     out_path: Option<&Path>,
+    domain_dir: Option<&Path>,
     html_flag: bool,
     github_url_override: Option<&str>,
     sourcemap_opt: Option<Option<PathBuf>>,
@@ -219,6 +225,27 @@ fn run_atlas(
         None => SourceTree::Worktree,
     };
     let (loaded, atlas, mut sm) = build_atlas(repo_root, &tree)?;
+
+    if let Some(dir) = domain_dir {
+        let stats = archetype_render::write_domain_dir(&atlas, &sm, dir)
+            .with_context(|| format!("failed to write .domain atlas to {}", dir.display()))?;
+        eprintln!(
+            "wrote .domain atlas to {}: {} files ({} entities, {} values, {} db, {} accounting, {} events, {} jobs, {} effects, {} services, {} graphql; {} KB)",
+            dir.display(),
+            stats.total_files,
+            stats.entity_files,
+            stats.value_files,
+            stats.db_files,
+            stats.accounting_files,
+            stats.event_files,
+            stats.job_files,
+            stats.effect_files,
+            stats.service_files,
+            stats.graphql_files,
+            stats.total_bytes / 1024
+        );
+        return Ok(());
+    }
 
     let rendered = if wants_html(html_flag, out_path) {
         let ctx = detect_html_context(repo_root, None, &tree, github_url_override, None, &loaded);

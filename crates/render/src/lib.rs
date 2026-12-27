@@ -8,7 +8,9 @@ use archetype_ir::{
 };
 use serde::Serialize;
 
+pub mod domain_dir;
 pub mod spec_blocks;
+pub use domain_dir::{DomainDirStats, write_domain_dir};
 use spec_blocks::SpecDiffBlock;
 
 const UI_TEMPLATE_HTML: &str = include_str!("../../../ui/dist/index.html");

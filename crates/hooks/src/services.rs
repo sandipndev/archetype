@@ -44,6 +44,7 @@ pub struct ServiceMethodFact {
     pub scope_bounds: Vec<String>,
     pub grants: Vec<String>,
     pub sub_effects: Vec<String>,
+    pub flow: Vec<archetype_ir::FlowStmt>,
     pub is_query: bool,
 }
 
@@ -57,6 +58,7 @@ impl Hook for ServiceHook {
             || file.rel_path == "service.rs"
             || file.rel_path.ends_with("_service.rs");
 
+        let file_consts = crate::flow_ir::extract_file_consts(&file.ast);
         for item in &file.ast.items {
             match item {
                 syn::Item::Struct(s) if !is_cfg_test(&s.attrs) => {
@@ -106,7 +108,7 @@ impl Hook for ServiceHook {
                         if is_cfg_test(&m.attrs) {
                             continue;
                         }
-                        if let Some(mf) = extract_service_method(&file.rel_path, m) {
+                        if let Some(mf) = extract_service_method(&file.rel_path, m, &file_consts) {
                             methods.push(mf);
                         }
                     }
@@ -177,12 +179,17 @@ fn is_candidate_service_struct(
     !EXCLUDED_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
-fn extract_service_method(rel_path: &str, m: &syn::ImplItemFn) -> Option<ServiceMethodFact> {
+fn extract_service_method(
+    rel_path: &str,
+    m: &syn::ImplItemFn,
+    file_consts: &std::collections::BTreeMap<String, String>,
+) -> Option<ServiceMethodFact> {
     let name = m.sig.ident.to_string();
-    // Skip constructors & builders
+    // Skip constructors, builders, and host-registration wiring boilerplate
     if matches!(name.as_str(), "new" | "init" | "default")
         || name.starts_with("from_")
         || name.starts_with("with_")
+        || name.starts_with("register_")
     {
         return None;
     }
@@ -243,6 +250,9 @@ fn extract_service_method(rel_path: &str, m: &syn::ImplItemFn) -> Option<Service
         ServiceCtxKind::None => is_query_like_name(&name),
     };
 
+    let is_fault = is_fault_return_type(&return_type);
+    let flow = crate::flow_ir::lower_block(&m.block, is_fault, file_consts);
+
     Some(ServiceMethodFact {
         name,
         vis: vis_of(&m.vis),
@@ -254,6 +264,7 @@ fn extract_service_method(rel_path: &str, m: &syn::ImplItemFn) -> Option<Service
         scope_bounds,
         grants: body_visitor.grants,
         sub_effects: body_visitor.sub_effects,
+        flow,
         is_query,
     })
 }

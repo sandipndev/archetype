@@ -4,7 +4,8 @@ use archetype_hooks::ledger::{
     AccountStructFact, LedgerMethodPostingFact, LedgerTemplateFact, VelocityLimitFact,
 };
 use archetype_ir::{
-    DomainAtlas, EntityCaller, LedgerTemplateModel, ServiceStepKind, SourceMap,
+    DomainAtlas, EntityCaller, LedgerAccountSetModel, LedgerTemplateModel, ServiceStepKind,
+    SourceMap,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -23,10 +24,25 @@ pub fn attach_ledger(
         crate_consts.insert((c.clone(), k.clone()), v.clone());
     }
 
-    // 1. Index AccountStructFacts for AccountId<Purpose> enrichment
+    // 1. Index AccountStructFacts for AccountId<Purpose> enrichment AND emit first-class LedgerAccountSetModel
     let mut acc_by_crate: BTreeMap<(String, String), AccountStructFact> = BTreeMap::new();
     let mut acc_by_short: BTreeMap<String, AccountStructFact> = BTreeMap::new();
     for (cname, asf) in account_structs {
+        if let Some(cm) = atlas.crates.get_mut(&cname) {
+            sourcemap.record(
+                format!("ledger_acc:{cname}::{}", asf.struct_name),
+                asf.loc.clone(),
+            );
+            cm.ledger_accounts.insert(
+                asf.struct_name.clone(),
+                LedgerAccountSetModel {
+                    name: asf.struct_name.clone(),
+                    generic_params: asf.generic_params.clone(),
+                    fields: asf.field_purposes.clone(),
+                    groups: asf.groups.clone(),
+                },
+            );
+        }
         acc_by_crate.insert((cname, asf.struct_name.clone()), asf.clone());
         acc_by_short.entry(asf.struct_name.clone()).or_insert(asf);
     }

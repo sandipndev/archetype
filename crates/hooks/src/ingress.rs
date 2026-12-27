@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use archetype_ir::{EntrypointKind, Layer, ParamModel, SourceLoc};
+use archetype_ir::{EntrypointKind, GqlSchemaItem, GqlSchemaKind, Layer, ParamModel, SourceLoc};
 use syn::visit::Visit;
 
-use crate::ast_util::{compact_tokens, is_cfg_test, span_loc, type_last_ident};
+use crate::ast_util::{compact_tokens, has_derive, is_cfg_test, span_loc, type_last_ident};
 use crate::{FileFacts, Hook, ParsedFile};
 
 /// Extracts external ingress entrypoints (GraphQL Query/Mutation/Subscription roots and Axum HTTP routes)
@@ -144,6 +144,84 @@ impl Hook for IngressHook {
                 }
                 syn::Item::Fn(f) if !is_cfg_test(&f.attrs) => {
                     collect_axum_routes(&file.rel_path, &f.block, &free_fns, out);
+                }
+                syn::Item::Struct(s) if !is_cfg_test(&s.attrs) => {
+                    let kind = if has_derive(&s.attrs, "InputObject") {
+                        Some(GqlSchemaKind::Input)
+                    } else if has_derive(&s.attrs, "SimpleObject") {
+                        Some(GqlSchemaKind::Type)
+                    } else {
+                        None
+                    };
+                    if let Some(gk) = kind {
+                        let mut fields = Vec::new();
+                        if let syn::Fields::Named(named) = &s.fields {
+                            for f in &named.named {
+                                if let Some(id) = &f.ident {
+                                    fields.push(ParamModel {
+                                        name: id.to_string(),
+                                        ty: compact_tokens(&f.ty),
+                                    });
+                                }
+                            }
+                        }
+                        out.gql_schema.push((
+                            GqlSchemaItem {
+                                name: s.ident.to_string(),
+                                kind: gk,
+                                domain_type: None,
+                                fields,
+                                variants: Vec::new(),
+                                rejects: Vec::new(),
+                            },
+                            span_loc(&file.rel_path, s),
+                        ));
+                    }
+                }
+                syn::Item::Enum(e) if !is_cfg_test(&e.attrs) => {
+                    if has_derive(&e.attrs, "Enum") {
+                        let variants = e.variants.iter().map(|v| v.ident.to_string()).collect();
+                        out.gql_schema.push((
+                            GqlSchemaItem {
+                                name: e.ident.to_string(),
+                                kind: GqlSchemaKind::Enum,
+                                domain_type: None,
+                                fields: Vec::new(),
+                                variants,
+                                rejects: Vec::new(),
+                            },
+                            span_loc(&file.rel_path, e),
+                        ));
+                    }
+                }
+                syn::Item::Macro(m) if !is_cfg_test(&m.attrs) => {
+                    let mname = m
+                        .mac
+                        .path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default();
+                    if mname == "rejection_scalar" || mname.ends_with("_scalar") {
+                        let toks = compact_tokens(&m.mac.tokens);
+                        let first_ident = toks
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .find(|s| !s.is_empty() && s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                            .map(|s| s.to_string());
+                        if let Some(sname) = first_ident {
+                            out.gql_schema.push((
+                                GqlSchemaItem {
+                                    name: sname,
+                                    kind: GqlSchemaKind::Scalar,
+                                    domain_type: Some(toks),
+                                    fields: Vec::new(),
+                                    variants: Vec::new(),
+                                    rejects: Vec::new(),
+                                },
+                                span_loc(&file.rel_path, m),
+                            ));
+                        }
+                    }
                 }
                 _ => {}
             }

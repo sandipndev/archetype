@@ -6,7 +6,7 @@ use archetype_hooks::callers::{
 use archetype_hooks::effects::{
     EffectImplFact, FieldCallBindingFact, FieldEffectBindingFact, HandleFieldFact,
     HandleTypeAliasFact, HostRegFact, JobArgsFact, PhaseDefFact, PlanBuilderFact, PlanCallFact,
-    SweepImplFact, TriggerImplFact, TriggerRegFact,
+    SpawnerImplFact, SweepImplFact, TriggerImplFact, TriggerRegFact,
 };
 use archetype_hooks::ingress::ExternalIoMethodFact;
 use archetype_ir::{
@@ -39,6 +39,7 @@ pub fn attach_effects(
     phase_defs: Vec<(String, PhaseDefFact)>,
     plan_builders: Vec<(String, PlanBuilderFact)>,
     plan_calls: Vec<(String, PlanCallFact)>,
+    spawner_impls: Vec<(String, SpawnerImplFact)>,
 ) -> BTreeMap<(String, String, String), (String, String)> {
     // 1. Build global type resolution tables
     let mut struct_fields: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
@@ -847,6 +848,10 @@ pub fn attach_effects(
                 rejection: ef.rejection.clone(),
                 scope_bounds: ef.scope_bounds.clone(),
                 stages: final_stages,
+                spawner_struct: None,
+                on_spawn: Vec::new(),
+                run_flow: ef.run_flow.clone(),
+                consts: ef.consts.clone(),
                 triggered_by: Vec::new(),
                 called_by: Vec::new(),
             },
@@ -897,6 +902,10 @@ pub fn attach_effects(
                     authz: sf.authz.clone(),
                     steps,
                 }],
+                spawner_struct: None,
+                on_spawn: Vec::new(),
+                run_flow: Vec::new(),
+                consts: Vec::new(),
                 triggered_by: Vec::new(),
                 called_by: Vec::new(),
             },
@@ -1098,6 +1107,7 @@ pub fn attach_effects(
                 trigger_struct: trig.trigger_struct.clone(),
                 subscriber: trig.subscriber.clone(),
                 events: trig.events.clone(),
+                flow: trig.flow.clone(),
             };
             if !eff.triggered_by.contains(&et) {
                 eff.triggered_by.push(et);
@@ -1105,6 +1115,39 @@ pub fn attach_effects(
             sourcemap.record(
                 format!("trigger:{}::{}::{}", ekey.0, ekey.1, trig.trigger_struct),
                 trig.loc.clone(),
+            );
+        }
+    }
+
+    // 8d-2. Attach `impl EffectSpawner` (`on_spawn`) onto matching EffectModels
+    for (scrate, sp) in &spawner_impls {
+        let target_key = sp
+            .target_effect
+            .as_ref()
+            .and_then(|te| {
+                if built_effects.contains_key(&(scrate.clone(), te.clone())) {
+                    Some((scrate.clone(), te.clone()))
+                } else {
+                    built_effects
+                        .keys()
+                        .find(|(_, en)| en == te)
+                        .cloned()
+                }
+            })
+            .or_else(|| {
+                built_effects
+                    .keys()
+                    .find(|(c, en)| c == scrate && sp.spawner_struct.ends_with(en.as_str()))
+                    .cloned()
+            });
+        if let Some(ekey) = target_key
+            && let Some(eff) = built_effects.get_mut(&ekey)
+        {
+            eff.spawner_struct = Some(sp.spawner_struct.clone());
+            eff.on_spawn = sp.on_spawn.clone();
+            sourcemap.record(
+                format!("spawner:{}::{}::{}", ekey.0, ekey.1, sp.spawner_struct),
+                sp.loc.clone(),
             );
         }
     }

@@ -31,6 +31,8 @@ pub struct AccountStructFact {
     pub struct_name: String,
     pub generic_params: Vec<String>,
     pub field_purposes: BTreeMap<String, String>,
+    pub groups: BTreeMap<String, Vec<String>>,
+    pub loc: SourceLoc,
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +79,7 @@ impl Hook for LedgerHook {
                     }
                 }
                 syn::Item::Struct(s) if !is_cfg_test(&s.attrs) => {
-                    if let Some(asf) = extract_account_struct(s) {
+                    if let Some(asf) = extract_account_struct(&file.rel_path, s) {
                         out.account_structs.push(asf);
                     }
                 }
@@ -213,7 +215,7 @@ fn extract_struct_and_type_args(ty: &syn::Type) -> Option<(String, Vec<String>)>
     Some((name, args))
 }
 
-fn extract_account_struct(s: &syn::ItemStruct) -> Option<AccountStructFact> {
+fn extract_account_struct(rel_path: &str, s: &syn::ItemStruct) -> Option<AccountStructFact> {
     let syn::Fields::Named(named) = &s.fields else {
         return None;
     };
@@ -238,6 +240,8 @@ fn extract_account_struct(s: &syn::ItemStruct) -> Option<AccountStructFact> {
         struct_name: s.ident.to_string(),
         generic_params,
         field_purposes,
+        groups: BTreeMap::new(),
+        loc: span_loc(rel_path, s),
     })
 }
 

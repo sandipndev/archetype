@@ -123,6 +123,9 @@ pub struct ValueDefFact {
     pub kind: ValueKind,
     pub fields: Vec<(FieldModel, SourceLoc)>,
     pub variants: Vec<(EventVariantModel, SourceLoc)>,
+    pub serde_attr: Option<String>,
+    pub unit_def: Option<String>,
+    pub consts: Vec<(String, String)>,
     pub loc: SourceLoc,
 }
 
@@ -156,6 +159,8 @@ impl Hook for EsEntityHook {
         let mut local_event_enums: BTreeMap<String, String> = BTreeMap::new();
         let mut excluded_value_types: BTreeSet<String> = BTreeSet::new();
         let mut file_glob_events: Vec<String> = Vec::new();
+        let file_consts = crate::flow_ir::extract_file_consts(&file.ast);
+        let file_unit_def = extract_file_unit_def(&file.ast);
 
         for item in &file.ast.items {
             if let syn::Item::Use(u) = item
@@ -194,10 +199,25 @@ impl Hook for EsEntityHook {
                             out.creation_structs.insert(sname.clone(), fields);
                         }
                     }
+                    if has_derive(&s.attrs, "EsSnapshot") {
+                        let snap_fields = extract_snapshot_fields(s);
+                        if !snap_fields.is_empty() {
+                            out.snapshots.push((sname.clone(), snap_fields));
+                        }
+                    }
                     let is_error_or_service = has_derive(&s.attrs, "Rejection")
                         || has_derive(&s.attrs, "Error")
                         || has_derive(&s.attrs, "Fault")
                         || has_service_like_fields(s);
+                    if has_derive(&s.attrs, "Rejection")
+                        || has_derive(&s.attrs, "Fault")
+                        || s.attrs.iter().any(|a| a.path().is_ident("classify"))
+                    {
+                        out.rejections.push((
+                            extract_rejection_struct(s),
+                            span_loc(&file.rel_path, s),
+                        ));
+                    }
                     if is_error_or_service {
                         excluded_value_types.insert(sname.clone());
                     }
@@ -207,7 +227,12 @@ impl Hook for EsEntityHook {
                         && !is_error_or_service
                         && is_value_object_candidate(&file.rel_path, &sname)
                     {
-                        out.value_defs.push(extract_value_struct(file, s));
+                        out.value_defs.push(extract_value_struct(
+                            file,
+                            s,
+                            &file_consts,
+                            file_unit_def.as_deref(),
+                        ));
                     }
                 }
                 syn::Item::Enum(e) if !is_cfg_test(&e.attrs) => {
@@ -223,6 +248,12 @@ impl Hook for EsEntityHook {
                         let is_error_enum = has_derive(&e.attrs, "Rejection")
                             || has_derive(&e.attrs, "Error")
                             || has_derive(&e.attrs, "Fault");
+                        if has_derive(&e.attrs, "Rejection") || has_derive(&e.attrs, "Fault") {
+                            out.rejections.push((
+                                extract_rejection_enum(e),
+                                span_loc(&file.rel_path, e),
+                            ));
+                        }
                         if is_error_enum {
                             excluded_value_types.insert(ename.clone());
                         }
@@ -541,6 +572,7 @@ fn extract_entity_struct(
         id_type,
         event_enum,
         snapshot_type,
+        snapshot_fields: Vec::new(),
         fields,
         nested,
         events: Vec::new(),
@@ -582,13 +614,20 @@ fn extract_event_enum(
     let mut variants = Vec::new();
     let mut var_locs = BTreeMap::new();
     for v in &e.variants {
+        let mut field_serde = BTreeMap::new();
         let fields = match &v.fields {
             syn::Fields::Named(named) => named
                 .named
                 .iter()
-                .map(|f| ParamModel {
-                    name: f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default(),
-                    ty: compact_tokens(&f.ty),
+                .map(|f| {
+                    let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
+                    if let Some(sa) = extract_serde_attr(&f.attrs) {
+                        field_serde.insert(fname.clone(), sa);
+                    }
+                    ParamModel {
+                        name: fname,
+                        ty: compact_tokens(&f.ty),
+                    }
                 })
                 .collect(),
             syn::Fields::Unnamed(unnamed) => unnamed
@@ -607,6 +646,7 @@ fn extract_event_enum(
         variants.push(EventVariantModel {
             name: vname,
             fields,
+            field_serde,
         });
     }
 
@@ -1150,6 +1190,11 @@ fn extract_inherent_impl(
                 is_fault_return_type(&ret),
             );
             inspector.visit_block(&func.block);
+            let flow = crate::flow_ir::lower_block(
+                &func.block,
+                is_fault_return_type(&ret),
+                &crate::flow_ir::extract_file_consts(&file.ast),
+            );
             let model = EntityMethodModel {
                 name: fn_name.clone(),
                 vis: vis_of(&func.vis),
@@ -1160,6 +1205,7 @@ fn extract_inherent_impl(
                 emitted_events: Vec::new(),
                 mutated_fields: inspector.mutated_fields,
                 contracts,
+                flow,
             };
             frag.assoc_fns.push((
                 fn_name,
@@ -1214,6 +1260,11 @@ fn extract_inherent_impl(
         );
         inspector.visit_block(&func.block);
 
+        let flow = crate::flow_ir::lower_block(
+            &func.block,
+            is_fault_return_type(&ret),
+            &crate::flow_ir::extract_file_consts(&file.ast),
+        );
         let model = EntityMethodModel {
             name: fn_name.clone(),
             vis: vis_of(&func.vis),
@@ -1224,6 +1275,7 @@ fn extract_inherent_impl(
             emitted_events: Vec::new(),
             mutated_fields: inspector.mutated_fields,
             contracts,
+            flow,
         };
         let extracted = ExtractedMethod {
             model,
@@ -2653,7 +2705,96 @@ fn is_value_object_candidate(rel_path: &str, name: &str) -> bool {
     !bad_name
 }
 
-fn extract_value_struct(file: &ParsedFile<'_>, s: &syn::ItemStruct) -> ValueDefFact {
+fn extract_serde_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    let mut parts = Vec::new();
+    for attr in attrs {
+        if attr.path().is_ident("serde") {
+            let s = compact_tokens(&attr.meta);
+            if let Some(inner) = s.strip_prefix("serde(").and_then(|x| x.strip_suffix(')')) {
+                parts.push(inner.trim().to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn extract_file_unit_def(ast: &syn::File) -> Option<String> {
+    for item in &ast.items {
+        if let syn::Item::Macro(m) = item
+            && m.mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "define_unit")
+        {
+            return Some(compact_tokens(&m.mac.tokens));
+        }
+    }
+    None
+}
+
+fn extract_snapshot_fields(s: &syn::ItemStruct) -> Vec<FieldModel> {
+    let mut fields = Vec::new();
+    if let syn::Fields::Named(named) = &s.fields {
+        for f in &named.named {
+            let Some(id) = &f.ident else {
+                continue;
+            };
+            let ty = compact_tokens(&f.ty);
+            let is_default = extract_serde_attr(&f.attrs)
+                .is_some_and(|sa| sa.contains("default"));
+            fields.push(FieldModel {
+                name: id.to_string(),
+                is_optional: is_option_type(&ty),
+                ty,
+                vis: vis_of(&f.vis),
+                is_default,
+            });
+        }
+    }
+    fields
+}
+
+fn extract_classify_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr.path().is_ident("classify") || attr.path().is_ident("rejection") {
+            return Some(compact_tokens(&attr.meta));
+        }
+    }
+    None
+}
+
+fn extract_rejection_struct(s: &syn::ItemStruct) -> archetype_ir::RejectionModel {
+    archetype_ir::RejectionModel {
+        name: s.ident.to_string(),
+        classify: extract_classify_attr(&s.attrs),
+        variants: Vec::new(),
+    }
+}
+
+fn extract_rejection_enum(e: &syn::ItemEnum) -> archetype_ir::RejectionModel {
+    let variants = e
+        .variants
+        .iter()
+        .map(|v| (v.ident.to_string(), extract_classify_attr(&v.attrs)))
+        .collect();
+    archetype_ir::RejectionModel {
+        name: e.ident.to_string(),
+        classify: extract_classify_attr(&e.attrs),
+        variants,
+    }
+}
+
+fn extract_value_struct(
+    file: &ParsedFile<'_>,
+    s: &syn::ItemStruct,
+    file_consts: &BTreeMap<String, String>,
+    file_unit_def: Option<&str>,
+) -> ValueDefFact {
     let mut fields = Vec::new();
     match &s.fields {
         syn::Fields::Named(named) => {
@@ -2698,6 +2839,12 @@ fn extract_value_struct(file: &ParsedFile<'_>, s: &syn::ItemStruct) -> ValueDefF
         kind: ValueKind::Struct,
         fields,
         variants: Vec::new(),
+        serde_attr: extract_serde_attr(&s.attrs),
+        unit_def: file_unit_def.map(|u| u.to_string()),
+        consts: file_consts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         loc: span_loc(&file.rel_path, s),
     }
 }
@@ -2731,6 +2878,7 @@ fn extract_value_enum(file: &ParsedFile<'_>, e: &syn::ItemEnum) -> ValueDefFact 
             EventVariantModel {
                 name: v.ident.to_string(),
                 fields,
+                field_serde: BTreeMap::new(),
             },
             span_loc(&file.rel_path, v),
         ));
@@ -2742,6 +2890,9 @@ fn extract_value_enum(file: &ParsedFile<'_>, e: &syn::ItemEnum) -> ValueDefFact 
         kind: ValueKind::Enum,
         fields: Vec::new(),
         variants,
+        serde_attr: extract_serde_attr(&e.attrs),
+        unit_def: None,
+        consts: Vec::new(),
         loc: span_loc(&file.rel_path, e),
     }
 }
@@ -2823,6 +2974,11 @@ fn extract_value_impl(
                         || fname.starts_with("validate")
                         || fname.starts_with("from_")
                         || fname == "new");
+                let val_flow = crate::flow_ir::lower_block(
+                    &func.block,
+                    is_fault_return_type(&ret),
+                    &crate::flow_ir::extract_file_consts(&file.ast),
+                );
                 if is_ctor {
                     if !is_result && is_trivial_struct_ctor(func) {
                         continue;
@@ -2837,6 +2993,7 @@ fn extract_value_impl(
                             guards: inspector.guards,
                             mutated_fields: Vec::new(),
                             body: Some(body_rule),
+                            flow: val_flow,
                         },
                         loc,
                         guard_locs: inspector.guard_locs,
@@ -2856,6 +3013,7 @@ fn extract_value_impl(
                             guards: inspector.guards,
                             mutated_fields: Vec::new(),
                             body: Some(body_rule),
+                            flow: val_flow,
                         },
                         loc,
                         guard_locs: inspector.guard_locs,
@@ -2867,6 +3025,11 @@ fn extract_value_impl(
                 }
             }
             Some(ReceiverKind::RefMut) => {
+                let val_flow = crate::flow_ir::lower_block(
+                    &func.block,
+                    is_fault_return_type(&ret),
+                    &crate::flow_ir::extract_file_consts(&file.ast),
+                );
                 let em = ExtractedValueMethod {
                     model: ValueMethodModel {
                         name: fname.clone(),
@@ -2877,6 +3040,7 @@ fn extract_value_impl(
                         guards: inspector.guards,
                         mutated_fields: inspector.mutated_fields,
                         body: Some(body_rule),
+                        flow: val_flow,
                     },
                     loc,
                     guard_locs: inspector.guard_locs,
@@ -2887,6 +3051,11 @@ fn extract_value_impl(
                 fact.commands.push((fname, em));
             }
             Some(ReceiverKind::Ref) if returns_unit_result => {
+                let val_flow = crate::flow_ir::lower_block(
+                    &func.block,
+                    is_fault_return_type(&ret),
+                    &crate::flow_ir::extract_file_consts(&file.ast),
+                );
                 let em = ExtractedValueMethod {
                     model: ValueMethodModel {
                         name: fname.clone(),
@@ -2897,6 +3066,7 @@ fn extract_value_impl(
                         guards: inspector.guards,
                         mutated_fields: Vec::new(),
                         body: None,
+                        flow: val_flow,
                     },
                     loc,
                     guard_locs: inspector.guard_locs,
@@ -2907,6 +3077,11 @@ fn extract_value_impl(
                 fact.assertions.push((fname, em));
             }
             Some(ReceiverKind::Ref | ReceiverKind::Value) => {
+                let val_flow = crate::flow_ir::lower_block(
+                    &func.block,
+                    is_fault_return_type(&ret),
+                    &crate::flow_ir::extract_file_consts(&file.ast),
+                );
                 let em = ExtractedValueMethod {
                     model: ValueMethodModel {
                         name: fname.clone(),
@@ -2917,6 +3092,7 @@ fn extract_value_impl(
                         guards: inspector.guards,
                         mutated_fields: Vec::new(),
                         body: Some(body_rule),
+                        flow: val_flow,
                     },
                     loc,
                     guard_locs: inspector.guard_locs,

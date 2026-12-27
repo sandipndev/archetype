@@ -389,6 +389,7 @@ pub fn attach_services(
                 scope_bounds: scope_bounds.clone(),
                 grants: m.grants.clone(),
                 steps,
+                flow: m.flow.clone(),
                 called_by: Vec::new(),
             };
 

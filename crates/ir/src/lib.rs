@@ -99,7 +99,20 @@ pub struct DomainAtlas {
     pub plans: BTreeMap<String, ProcessPlanModel>,
     #[serde(default, skip_serializing_if = "MigrationSchema::is_empty")]
     pub migrations: MigrationSchema,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crate_graph: BTreeMap<String, CrateGraphNode>,
     pub warnings: Vec<ParserWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrateGraphNode {
+    pub name: String,
+    pub path: String,
+    pub layer: Layer,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_deps: BTreeMap<String, String>,
 }
 
 impl DomainAtlas {
@@ -110,6 +123,7 @@ impl DomainAtlas {
             crates: BTreeMap::new(),
             plans: BTreeMap::new(),
             migrations: MigrationSchema::default(),
+            crate_graph: BTreeMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -132,7 +146,13 @@ pub struct CrateModel {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ledger_templates: BTreeMap<String, LedgerTemplateModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ledger_accounts: BTreeMap<String, LedgerAccountSetModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub velocity_limits: BTreeMap<String, VelocityLimitModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gql_schema: BTreeMap<String, GqlSchemaItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejections: BTreeMap<String, RejectionModel>,
 }
 
 impl CrateModel {
@@ -147,7 +167,10 @@ impl CrateModel {
             effects: BTreeMap::new(),
             entrypoints: BTreeMap::new(),
             ledger_templates: BTreeMap::new(),
+            ledger_accounts: BTreeMap::new(),
             velocity_limits: BTreeMap::new(),
+            gql_schema: BTreeMap::new(),
+            rejections: BTreeMap::new(),
         }
     }
 
@@ -158,7 +181,10 @@ impl CrateModel {
             && self.effects.is_empty()
             && self.entrypoints.is_empty()
             && self.ledger_templates.is_empty()
+            && self.ledger_accounts.is_empty()
             && self.velocity_limits.is_empty()
+            && self.gql_schema.is_empty()
+            && self.rejections.is_empty()
     }
 }
 
@@ -169,6 +195,8 @@ pub struct EntityModel {
     pub id_type: Option<String>,
     pub event_enum: Option<String>,
     pub snapshot_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_fields: Vec<FieldModel>,
     /// 1. Fields (type, optional or not) & nested child entities
     pub fields: Vec<FieldModel>,
     pub nested: Vec<NestedChildModel>,
@@ -243,6 +271,8 @@ pub struct EntityMethodModel {
     pub emitted_events: Vec<EmittedEvent>,
     pub mutated_fields: Vec<FieldChange>,
     pub contracts: Vec<CreusotContract>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow: Vec<FlowStmt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +357,8 @@ pub struct EventEnumModel {
 pub struct EventVariantModel {
     pub name: String,
     pub fields: Vec<ParamModel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_serde: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -429,6 +461,12 @@ pub struct ValueObjectModel {
     pub ordering: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serde_attr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_def: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consts: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +483,8 @@ pub struct ValueMethodModel {
     pub mutated_fields: Vec<FieldChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow: Vec<FlowStmt>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +696,8 @@ pub struct ServiceMethodModel {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<ServiceCallStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow: Vec<FlowStmt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub called_by: Vec<EntityCaller>,
 }
 
@@ -812,6 +854,14 @@ pub struct EffectModel {
     pub scope_bounds: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<EffectStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawner_struct: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_spawn: Vec<FlowStmt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_flow: Vec<FlowStmt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consts: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggered_by: Vec<EffectTrigger>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -825,6 +875,8 @@ pub struct EffectTrigger {
     pub subscriber: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow: Vec<FlowStmt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -930,4 +982,123 @@ pub struct ParserWarning {
     pub crate_name: String,
     pub message: String,
     pub file: Option<String>,
+}
+
+/// Universal 9-primitive Flow IR for deterministic lowering of entity methods,
+/// value object invariants, service operations, effects (`run` / `on_spawn`),
+/// and outbox/ephemeral triggers (`from_event`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FlowStmt {
+    IdempotentOn {
+        rule: String,
+    },
+    Computes {
+        binding: String,
+        expr: String,
+    },
+    If {
+        cond: String,
+        then_branch: Vec<FlowStmt>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        else_branch: Vec<FlowStmt>,
+    },
+    Match {
+        expr: String,
+        arms: Vec<FlowMatchArm>,
+    },
+    For {
+        pat: String,
+        iter: String,
+        body: Vec<FlowStmt>,
+    },
+    Loop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cond: Option<String>,
+        body: Vec<FlowStmt>,
+    },
+    Reject {
+        err: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
+    Fault {
+        err: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
+    Emit {
+        event: String,
+    },
+    Call {
+        expr: String,
+    },
+    Pause {
+        expr: String,
+    },
+    Return {
+        expr: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FlowMatchArm {
+    pub pat: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
+    pub body: Vec<FlowStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerAccountSetModel {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generic_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GqlSchemaKind {
+    Scalar,
+    Type,
+    Input,
+    Enum,
+}
+
+impl GqlSchemaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Type => "type",
+            Self::Input => "input",
+            Self::Enum => "enum",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GqlSchemaItem {
+    pub name: String,
+    pub kind: GqlSchemaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ParamModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejects: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectionModel {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classify: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<(String, Option<String>)>,
 }
