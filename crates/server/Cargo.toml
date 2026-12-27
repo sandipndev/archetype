@@ -1,0 +1,33 @@
+[package]
+name = "archetype-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "archetype-server"
+path = "src/main.rs"
+
+[dependencies]
+archetype-ir = { workspace = true }
+archetype-loader = { workspace = true }
+archetype-hooks = { workspace = true }
+archetype-linker = { workspace = true }
+archetype-render = { workspace = true }
+
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

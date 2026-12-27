@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use archetype_ir::{
     DiffItem, DiffSourceMap, DomainAtlas, DomainDiff, EffectAuthz, EffectModel, EffectPause,
     EmittedEvent, EntityMethodModel, EntrypointModel, FieldChange, IdempotencyRule,

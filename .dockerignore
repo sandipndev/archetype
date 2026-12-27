@@ -1,0 +1,6 @@
+target/
+.git/
+.domain/
+data/
+domain-atlas.zip
+*.html

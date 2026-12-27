@@ -1,0 +1,882 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use serde::Deserialize;
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedTarget {
+    Repo {
+        owner: String,
+        repo: String,
+        git_ref: Option<String>,
+    },
+    Commit {
+        owner: String,
+        repo: String,
+        sha: String,
+    },
+    PullRequest {
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+    Compare {
+        owner: String,
+        repo: String,
+        base: String,
+        head: String,
+        three_dot: bool,
+    },
+    Local {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedAtlasTarget {
+    pub repo_path: PathBuf,
+    pub owner: String,
+    pub repo: String,
+    pub git_ref: String,
+    pub sha: String,
+    pub github_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedReviewTarget {
+    pub repo_path: PathBuf,
+    pub owner: String,
+    pub repo: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub pr_number: Option<u64>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub github_url: Option<String>,
+}
+
+/// Parse a GitHub URL (repo, tree, commit, pull, compare), `owner/repo[#pr|@sha]`, or local path.
+pub fn parse_target(raw: &str) -> Result<ParsedTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("target URL or repo cannot be empty");
+    }
+
+    // Local filesystem path (if it exists on disk)
+    let as_path = Path::new(trimmed);
+    if (trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../"))
+        && as_path.exists()
+    {
+        return Ok(ParsedTarget::Local {
+            path: std::fs::canonicalize(as_path).unwrap_or_else(|_| as_path.to_path_buf()),
+        });
+    }
+
+    // Strip query string / fragment
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let has_hash_pr = !trimmed.starts_with("http") && trimmed.contains('#');
+
+    if has_hash_pr {
+        let (repo_part, pr_str) = trimmed
+            .split_once('#')
+            .ok_or_else(|| anyhow!("invalid PR shorthand: {trimmed}"))?;
+        let (owner, repo) = parse_owner_repo(repo_part)?;
+        let number: u64 = pr_str
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid PR number in `{trimmed}`"))?;
+        return Ok(ParsedTarget::PullRequest {
+            owner,
+            repo,
+            number,
+        });
+    }
+
+    // Normalize `git@github.com:owner/repo.git`
+    if let Some(rest) = without_frag.strip_prefix("git@github.com:") {
+        let (owner, repo) = parse_owner_repo(rest)?;
+        return Ok(ParsedTarget::Repo {
+            owner,
+            repo,
+            git_ref: None,
+        });
+    }
+
+    // Normalize `https://github.com/...` or `github.com/...`
+    let clean_url = without_frag.split('?').next().unwrap_or(without_frag);
+    let gh_path = clean_url
+        .strip_prefix("https://github.com/")
+        .or_else(|| clean_url.strip_prefix("http://github.com/"))
+        .or_else(|| clean_url.strip_prefix("github.com/"));
+
+    if let Some(path) = gh_path {
+        let segs: Vec<&str> = path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segs.len() < 2 {
+            bail!("invalid GitHub URL `{raw}`: expected at least owner/repo");
+        }
+        let owner = validate_slug(segs[0], "owner")?;
+        let repo = validate_slug(segs[1].trim_end_matches(".git"), "repo")?;
+
+        if segs.len() == 2 {
+            return Ok(ParsedTarget::Repo {
+                owner,
+                repo,
+                git_ref: None,
+            });
+        }
+        match segs[2] {
+            "pull" | "pulls" if segs.len() >= 4 => {
+                let number: u64 = segs[3]
+                    .parse()
+                    .with_context(|| format!("invalid PR number in `{raw}`"))?;
+                return Ok(ParsedTarget::PullRequest {
+                    owner,
+                    repo,
+                    number,
+                });
+            }
+            "commit" | "commits" if segs.len() >= 4 => {
+                let sha = validate_ref(segs[3])?;
+                return Ok(ParsedTarget::Commit { owner, repo, sha });
+            }
+            "compare" if segs.len() >= 4 => {
+                let range_str = segs[3..].join("/");
+                if let Some((b, h)) = range_str.split_once("...") {
+                    return Ok(ParsedTarget::Compare {
+                        owner,
+                        repo,
+                        base: validate_ref(b)?,
+                        head: validate_ref(h)?,
+                        three_dot: true,
+                    });
+                } else if let Some((b, h)) = range_str.split_once("..") {
+                    return Ok(ParsedTarget::Compare {
+                        owner,
+                        repo,
+                        base: validate_ref(b)?,
+                        head: validate_ref(h)?,
+                        three_dot: false,
+                    });
+                } else {
+                    bail!("invalid GitHub compare range `{range_str}`");
+                }
+            }
+            "tree" | "blob" if segs.len() >= 4 => {
+                let git_ref = validate_ref(segs[3])?;
+                return Ok(ParsedTarget::Repo {
+                    owner,
+                    repo,
+                    git_ref: Some(git_ref),
+                });
+            }
+            _ => {
+                return Ok(ParsedTarget::Repo {
+                    owner,
+                    repo,
+                    git_ref: None,
+                });
+            }
+        }
+    }
+
+    // Shorthand `owner/repo@ref` or `owner/repo`
+    if let Some((repo_part, r)) = clean_url.split_once('@') {
+        let (owner, repo) = parse_owner_repo(repo_part)?;
+        let r = validate_ref(r)?;
+        if is_likely_sha(&r) {
+            return Ok(ParsedTarget::Commit {
+                owner,
+                repo,
+                sha: r,
+            });
+        }
+        return Ok(ParsedTarget::Repo {
+            owner,
+            repo,
+            git_ref: Some(r),
+        });
+    }
+
+    let (owner, repo) = parse_owner_repo(clean_url)?;
+    Ok(ParsedTarget::Repo {
+        owner,
+        repo,
+        git_ref: None,
+    })
+}
+
+fn parse_owner_repo(s: &str) -> Result<(String, String)> {
+    let trimmed = s.trim().trim_matches('/');
+    let (owner, repo) = trimmed
+        .split_once('/')
+        .ok_or_else(|| anyhow!("expected `owner/repo` or GitHub URL, got `{s}`"))?;
+    let repo = repo.trim_end_matches(".git");
+    if repo.contains('/') {
+        bail!("unexpected extra path segments in `{s}`");
+    }
+    Ok((validate_slug(owner, "owner")?, validate_slug(repo, "repo")?))
+}
+
+fn validate_slug(s: &str, kind: &str) -> Result<String> {
+    if s.is_empty()
+        || s.len() > 120
+        || s == "."
+        || s == ".."
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("invalid GitHub {kind} `{s}`");
+    }
+    Ok(s.to_string())
+}
+
+fn validate_ref(s: &str) -> Result<String> {
+    let t = s.trim();
+    if t.is_empty()
+        || t.len() > 200
+        || t.starts_with('-')
+        || t.contains("..")
+        || t.chars().any(|c| c.is_whitespace() || c == '\0')
+    {
+        bail!("invalid git ref `{s}`");
+    }
+    Ok(t.to_string())
+}
+
+fn is_likely_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub struct GitManager {
+    repos_dir: PathBuf,
+    gh_token: Option<String>,
+    http: reqwest::Client,
+    repo_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+#[derive(Deserialize)]
+struct GhPrResponse {
+    title: Option<String>,
+    body: Option<String>,
+    html_url: Option<String>,
+    base: GhPrRef,
+    head: GhPrRef,
+}
+
+#[derive(Deserialize)]
+struct GhPrRef {
+    sha: String,
+}
+
+impl GitManager {
+    pub fn new(repos_dir: PathBuf, gh_token: Option<String>) -> Result<Self> {
+        std::fs::create_dir_all(&repos_dir)?;
+        let http = reqwest::Client::builder()
+            .user_agent("archetype-server/0.1")
+            .build()?;
+        Ok(Self {
+            repos_dir,
+            gh_token: gh_token.filter(|t| !t.trim().is_empty()),
+            http,
+            repo_locks: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn has_gh_token(&self) -> bool {
+        self.gh_token.is_some()
+    }
+
+    async fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.repo_locks.lock().await;
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn mirror_path(&self, owner: &str, repo: &str) -> PathBuf {
+        self.repos_dir.join(format!("{owner}__{repo}.git"))
+    }
+
+    fn auth_header_value(&self) -> Option<String> {
+        let tok = self.gh_token.as_deref()?;
+        let creds = format!("x-access-token:{tok}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
+        Some(format!("AUTHORIZATION: basic {encoded}"))
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        if let Some(tok) = &self.gh_token {
+            out = out.replace(tok, "***");
+        }
+        if let Some(hdr) = self.auth_header_value() {
+            out = out.replace(&hdr, "AUTHORIZATION: ***");
+        }
+        out
+    }
+
+    async fn run_git_network(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(dir) = cwd {
+            cmd.arg("-C").arg(dir);
+        }
+        if let Some(hdr) = self.auth_header_value() {
+            cmd.arg("-c")
+                .arg(format!("http.https://github.com/.extraheader={hdr}"));
+        }
+        cmd.args(args);
+        let out = cmd
+            .output()
+            .await
+            .with_context(|| format!("failed to spawn git {:?}", args))?;
+        if !out.status.success() {
+            let stderr = self.redact(&String::from_utf8_lossy(&out.stderr));
+            bail!("git {:?} failed: {}", args, stderr.trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    async fn run_git_local(&self, repo_path: &Path, args: &[&str]) -> Result<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(args)
+            .output()
+            .await
+            .with_context(|| format!("failed to spawn git {:?}", args))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("git {:?} failed: {}", args, stderr.trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Ensure a bare mirror exists on disk for `owner/repo` (never embeds GH_TOKEN in git config).
+    async fn ensure_mirror(&self, owner: &str, repo: &str) -> Result<PathBuf> {
+        let mirror = self.mirror_path(owner, repo);
+        if mirror.join("HEAD").exists() {
+            return Ok(mirror);
+        }
+        if mirror.exists() {
+            let _ = std::fs::remove_dir_all(&mirror);
+        }
+        let tmp_mirror = self
+            .repos_dir
+            .join(format!(".tmp-{owner}__{repo}-{}", uuid::Uuid::new_v4()));
+        let url = format!("https://github.com/{owner}/{repo}.git");
+        tracing::info!(owner, repo, "cloning bare mirror");
+        let res = self
+            .run_git_network(
+                None,
+                &[
+                    "clone",
+                    "--bare",
+                    "--no-tags",
+                    &url,
+                    tmp_mirror.to_string_lossy().as_ref(),
+                ],
+            )
+            .await;
+        if let Err(e) = res {
+            let _ = std::fs::remove_dir_all(&tmp_mirror);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_mirror, &mirror) {
+            let _ = std::fs::remove_dir_all(&tmp_mirror);
+            if !mirror.join("HEAD").exists() {
+                return Err(e.into());
+            }
+        }
+        Ok(mirror)
+    }
+
+    async fn has_commit(&self, repo_path: &Path, rev: &str) -> bool {
+        self.run_git_local(repo_path, &["cat-file", "-e", &format!("{rev}^{{commit}}")])
+            .await
+            .is_ok()
+    }
+
+    async fn resolve_rev(&self, repo_path: &Path, rev: &str) -> Result<String> {
+        // Try exact rev, then `refs/heads/<rev>`, then `refs/tags/<rev>`
+        for candidate in [
+            rev.to_string(),
+            format!("refs/heads/{rev}"),
+            format!("refs/tags/{rev}"),
+        ] {
+            if let Ok(sha) = self
+                .run_git_local(repo_path, &["rev-parse", "--verify", &format!("{candidate}^{{commit}}")])
+                .await
+                && !sha.is_empty()
+            {
+                return Ok(sha);
+            }
+        }
+        bail!("could not resolve git ref `{rev}` in {}", repo_path.display())
+    }
+
+    async fn fetch_for_ref(&self, mirror: &Path, target_ref: &str) -> Result<()> {
+        // Try targeted fetch first (works for branches, tags, PR refs, and reachable SHAs on GitHub)
+        let refspec = if target_ref.starts_with("refs/") {
+            target_ref.to_string()
+        } else if is_likely_sha(target_ref) {
+            target_ref.to_string()
+        } else {
+            format!("+refs/heads/{target_ref}:refs/heads/{target_ref}")
+        };
+        if self
+            .run_git_network(Some(mirror), &["fetch", "--no-tags", "origin", &refspec])
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Fallback: refresh all heads from origin
+        self.run_git_network(
+            Some(mirror),
+            &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn fetch_github_pr(&self, owner: &str, repo: &str, number: u64) -> Result<GhPrResponse> {
+        let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{number}");
+        let mut req = self
+            .http
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = &self.gh_token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("GitHub API request failed for {owner}/{repo}#{number}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!(
+                "GitHub API returned {status} for {owner}/{repo}#{number}: {}",
+                self.redact(&text)
+            );
+        }
+        let pr: GhPrResponse = resp
+            .json()
+            .await
+            .context("failed to decode GitHub PR API response")?;
+        Ok(pr)
+    }
+
+    async fn commit_title_and_body(
+        &self,
+        repo_path: &Path,
+        sha: &str,
+    ) -> (Option<String>, Option<String>) {
+        let title = self
+            .run_git_local(repo_path, &["log", "-1", "--format=%s", sha])
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+        let body = self
+            .run_git_local(repo_path, &["log", "-1", "--format=%b", sha])
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+        (title, body)
+    }
+
+    pub async fn resolve_atlas_target(
+        &self,
+        input: &str,
+        ref_override: Option<&str>,
+    ) -> Result<ResolvedAtlasTarget> {
+        let parsed = parse_target(input)?;
+        match parsed {
+            ParsedTarget::Local { path } => {
+                let r = ref_override.unwrap_or("HEAD");
+                let sha = self.resolve_rev(&path, r).await?;
+                let repo = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().trim_end_matches(".git").to_string())
+                    .unwrap_or_else(|| "local".to_string());
+                Ok(ResolvedAtlasTarget {
+                    repo_path: path,
+                    owner: "local".to_string(),
+                    repo,
+                    git_ref: r.to_string(),
+                    sha,
+                    github_url: None,
+                })
+            }
+            ParsedTarget::Repo {
+                owner,
+                repo,
+                git_ref,
+            } => {
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+                let wanted = ref_override
+                    .map(|s| s.to_string())
+                    .or(git_ref)
+                    .unwrap_or_else(|| "HEAD".to_string());
+                if wanted == "HEAD" {
+                    let _ = self
+                        .run_git_network(
+                            Some(&mirror),
+                            &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
+                        )
+                        .await;
+                } else if !is_likely_sha(&wanted) || !self.has_commit(&mirror, &wanted).await {
+                    let _ = self.fetch_for_ref(&mirror, &wanted).await;
+                }
+                let sha = self.resolve_rev(&mirror, &wanted).await?;
+                Ok(ResolvedAtlasTarget {
+                    repo_path: mirror,
+                    github_url: Some(format!("https://github.com/{owner}/{repo}")),
+                    owner,
+                    repo,
+                    git_ref: wanted,
+                    sha,
+                })
+            }
+            ParsedTarget::Commit { owner, repo, sha } => {
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+                if !self.has_commit(&mirror, &sha).await {
+                    self.fetch_for_ref(&mirror, &sha).await?;
+                }
+                let full_sha = self.resolve_rev(&mirror, &sha).await?;
+                Ok(ResolvedAtlasTarget {
+                    repo_path: mirror,
+                    github_url: Some(format!("https://github.com/{owner}/{repo}")),
+                    owner,
+                    repo,
+                    git_ref: sha,
+                    sha: full_sha,
+                })
+            }
+            ParsedTarget::PullRequest {
+                owner,
+                repo,
+                number,
+            } => {
+                let pr = self.fetch_github_pr(&owner, &repo, number).await?;
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+                if !self.has_commit(&mirror, &pr.head.sha).await {
+                    let _ = self
+                        .fetch_for_ref(&mirror, &format!("+refs/pull/{number}/head:refs/pull/{number}/head"))
+                        .await;
+                    if !self.has_commit(&mirror, &pr.head.sha).await {
+                        let _ = self.fetch_for_ref(&mirror, &pr.head.sha).await;
+                    }
+                }
+                let full_sha = self.resolve_rev(&mirror, &pr.head.sha).await?;
+                Ok(ResolvedAtlasTarget {
+                    repo_path: mirror,
+                    github_url: Some(format!("https://github.com/{owner}/{repo}")),
+                    owner,
+                    repo,
+                    git_ref: format!("pull/{number}"),
+                    sha: full_sha,
+                })
+            }
+            ParsedTarget::Compare {
+                owner, repo, head, ..
+            } => {
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+                if !self.has_commit(&mirror, &head).await {
+                    self.fetch_for_ref(&mirror, &head).await?;
+                }
+                let full_sha = self.resolve_rev(&mirror, &head).await?;
+                Ok(ResolvedAtlasTarget {
+                    repo_path: mirror,
+                    github_url: Some(format!("https://github.com/{owner}/{repo}")),
+                    owner,
+                    repo,
+                    git_ref: head,
+                    sha: full_sha,
+                })
+            }
+        }
+    }
+
+    pub async fn resolve_review_target(
+        &self,
+        input: &str,
+        range_override: Option<&str>,
+    ) -> Result<ResolvedReviewTarget> {
+        let parsed = parse_target(input)?;
+        match parsed {
+            ParsedTarget::Local { path } => {
+                let range = range_override.unwrap_or("HEAD~1..HEAD");
+                let (base_sha, head_sha) = self.resolve_range(&path, range).await?;
+                let (title, body) = self.commit_title_and_body(&path, &head_sha).await;
+                let repo = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().trim_end_matches(".git").to_string())
+                    .unwrap_or_else(|| "local".to_string());
+                Ok(ResolvedReviewTarget {
+                    repo_path: path,
+                    owner: "local".to_string(),
+                    repo,
+                    base_sha,
+                    head_sha,
+                    pr_number: None,
+                    title,
+                    body,
+                    github_url: None,
+                })
+            }
+            ParsedTarget::PullRequest {
+                owner,
+                repo,
+                number,
+            } => {
+                let pr = self.fetch_github_pr(&owner, &repo, number).await?;
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+
+                // Ensure both base and head SHAs are present in the bare mirror
+                if !self.has_commit(&mirror, &pr.head.sha).await {
+                    let _ = self
+                        .run_git_network(
+                            Some(&mirror),
+                            &[
+                                "fetch",
+                                "--no-tags",
+                                "origin",
+                                &format!("+refs/pull/{number}/head:refs/pull/{number}/head"),
+                            ],
+                        )
+                        .await;
+                }
+                if !self.has_commit(&mirror, &pr.base.sha).await {
+                    let _ = self.fetch_for_ref(&mirror, &pr.base.sha).await;
+                }
+                if !self.has_commit(&mirror, &pr.head.sha).await {
+                    let _ = self.fetch_for_ref(&mirror, &pr.head.sha).await;
+                }
+
+                let head_sha = self.resolve_rev(&mirror, &pr.head.sha).await?;
+                let raw_base = self.resolve_rev(&mirror, &pr.base.sha).await?;
+                // Use merge-base so PR review shows ONLY the PR's own changes (not unrelated base commits)
+                let base_sha = self
+                    .run_git_local(&mirror, &["merge-base", &raw_base, &head_sha])
+                    .await
+                    .unwrap_or(raw_base);
+
+                Ok(ResolvedReviewTarget {
+                    repo_path: mirror,
+                    github_url: pr
+                        .html_url
+                        .or_else(|| Some(format!("https://github.com/{owner}/{repo}/pull/{number}"))),
+                    owner,
+                    repo,
+                    base_sha,
+                    head_sha,
+                    pr_number: Some(number),
+                    title: pr.title,
+                    body: pr.body,
+                })
+            }
+            ParsedTarget::Commit { owner, repo, sha } => {
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+                if !self.has_commit(&mirror, &sha).await {
+                    self.fetch_for_ref(&mirror, &sha).await?;
+                }
+                let head_sha = self.resolve_rev(&mirror, &sha).await?;
+                let base_sha = self
+                    .resolve_rev(&mirror, &format!("{head_sha}~1"))
+                    .await
+                    .with_context(|| format!("commit {head_sha} has no parent commit"))?;
+                let (title, body) = self.commit_title_and_body(&mirror, &head_sha).await;
+                Ok(ResolvedReviewTarget {
+                    repo_path: mirror,
+                    github_url: Some(format!("https://github.com/{owner}/{repo}/commit/{head_sha}")),
+                    owner,
+                    repo,
+                    base_sha,
+                    head_sha,
+                    pr_number: None,
+                    title,
+                    body,
+                })
+            }
+            ParsedTarget::Compare {
+                owner,
+                repo,
+                base,
+                head,
+                three_dot,
+            } => {
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+                for r in [&base, &head] {
+                    if !is_likely_sha(r) || !self.has_commit(&mirror, r).await {
+                        let _ = self.fetch_for_ref(&mirror, r).await;
+                    }
+                }
+                let head_sha = self.resolve_rev(&mirror, &head).await?;
+                let raw_base = self.resolve_rev(&mirror, &base).await?;
+                let base_sha = if three_dot {
+                    self.run_git_local(&mirror, &["merge-base", &raw_base, &head_sha])
+                        .await
+                        .unwrap_or(raw_base)
+                } else {
+                    raw_base
+                };
+                let (title, body) = self.commit_title_and_body(&mirror, &head_sha).await;
+                Ok(ResolvedReviewTarget {
+                    repo_path: mirror,
+                    github_url: Some(format!(
+                        "https://github.com/{owner}/{repo}/compare/{base_sha}..{head_sha}"
+                    )),
+                    owner,
+                    repo,
+                    base_sha,
+                    head_sha,
+                    pr_number: None,
+                    title,
+                    body,
+                })
+            }
+            ParsedTarget::Repo {
+                owner,
+                repo,
+                git_ref,
+            } => {
+                let lock = self.lock_for(&format!("{owner}/{repo}")).await;
+                let _guard = lock.lock().await;
+                let mirror = self.ensure_mirror(&owner, &repo).await?;
+                let range = range_override
+                    .map(|s| s.to_string())
+                    .or_else(|| git_ref.map(|r| format!("{r}~1..{r}")))
+                    .unwrap_or_else(|| "HEAD~1..HEAD".to_string());
+                let _ = self
+                    .run_git_network(
+                        Some(&mirror),
+                        &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
+                    )
+                    .await;
+                let (base_sha, head_sha) = self.resolve_range(&mirror, &range).await?;
+                let (title, body) = self.commit_title_and_body(&mirror, &head_sha).await;
+                Ok(ResolvedReviewTarget {
+                    repo_path: mirror,
+                    github_url: Some(format!(
+                        "https://github.com/{owner}/{repo}/compare/{base_sha}..{head_sha}"
+                    )),
+                    owner,
+                    repo,
+                    base_sha,
+                    head_sha,
+                    pr_number: None,
+                    title,
+                    body,
+                })
+            }
+        }
+    }
+
+    async fn resolve_range(&self, repo_path: &Path, range: &str) -> Result<(String, String)> {
+        let trimmed = range.trim();
+        if let Some((b, h)) = trimmed.split_once("...") {
+            let head_sha = self.resolve_rev(repo_path, if h.is_empty() { "HEAD" } else { h }).await?;
+            let raw_base = self.resolve_rev(repo_path, if b.is_empty() { "HEAD~1" } else { b }).await?;
+            let base_sha = self
+                .run_git_local(repo_path, &["merge-base", &raw_base, &head_sha])
+                .await
+                .unwrap_or(raw_base);
+            return Ok((base_sha, head_sha));
+        }
+        if let Some((b, h)) = trimmed.split_once("..") {
+            let head_sha = self.resolve_rev(repo_path, if h.is_empty() { "HEAD" } else { h }).await?;
+            let base_sha = self.resolve_rev(repo_path, if b.is_empty() { "HEAD~1" } else { b }).await?;
+            return Ok((base_sha, head_sha));
+        }
+        // Single commit SHA or ref -> diff against its parent
+        let head_sha = self.resolve_rev(repo_path, trimmed).await?;
+        let base_sha = self.resolve_rev(repo_path, &format!("{head_sha}~1")).await?;
+        Ok((base_sha, head_sha))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_github_url_formats() {
+        assert_eq!(
+            parse_target("https://github.com/org/lana-bank/pull/12526/files").unwrap(),
+            ParsedTarget::PullRequest {
+                owner: "org".into(),
+                repo: "lana-bank".into(),
+                number: 12526
+            }
+        );
+        assert_eq!(
+            parse_target("org/lana-bank#12526").unwrap(),
+            ParsedTarget::PullRequest {
+                owner: "org".into(),
+                repo: "lana-bank".into(),
+                number: 12526
+            }
+        );
+        assert_eq!(
+            parse_target("https://github.com/org/lana-bank/commit/df739613cd").unwrap(),
+            ParsedTarget::Commit {
+                owner: "org".into(),
+                repo: "lana-bank".into(),
+                sha: "df739613cd".into()
+            }
+        );
+        assert_eq!(
+            parse_target("https://github.com/org/lana-bank/compare/main...feat/risk").unwrap(),
+            ParsedTarget::Compare {
+                owner: "org".into(),
+                repo: "lana-bank".into(),
+                base: "main".into(),
+                head: "feat/risk".into(),
+                three_dot: true
+            }
+        );
+        assert_eq!(
+            parse_target("https://github.com/org/lana-bank/tree/main").unwrap(),
+            ParsedTarget::Repo {
+                owner: "org".into(),
+                repo: "lana-bank".into(),
+                git_ref: Some("main".into())
+            }
+        );
+        assert_eq!(
+            parse_target("org/lana-bank@df739613cd").unwrap(),
+            ParsedTarget::Commit {
+                owner: "org".into(),
+                repo: "lana-bank".into(),
+                sha: "df739613cd".into()
+            }
+        );
+    }
+}

@@ -70,6 +70,7 @@ impl LoadedRepo {
             .canonicalize()
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .map(|n| n.strip_suffix(".git").unwrap_or(&n).to_string())
             .unwrap_or_else(|| "repo".to_string());
 
         let (git_ref, raw_files) = match source_tree {
