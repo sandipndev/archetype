@@ -674,63 +674,31 @@ impl Obligation {
     let diff_sm_txt = std::fs::read_to_string(tmp.join("diff.archetype.sourcemap")).unwrap();
     assert!(diff_sm_txt.contains("cmd:core-credit::Obligation::allocate_payment"));
 
-    // 3. Test self-contained HTML output (Atlas + Diff) and deterministic GitHub sourcemap export
-    run_git(&tmp, &["remote", "add", "origin", "git@github.com:acme/lana-test.git"]);
-
-    let atlas_html_out = tmp.join("atlas.html");
-    let atlas_html_status = Command::new(bin)
-        .arg(&tmp)
-        .arg("--ref")
-        .arg("HEAD")
-        .arg("-o")
-        .arg(&atlas_html_out)
-        .status()
-        .expect("run archetype atlas html");
-    assert!(atlas_html_status.success());
-    let atlas_html = std::fs::read_to_string(&atlas_html_out).unwrap();
-    assert!(atlas_html.contains("<!doctype html>") || atlas_html.contains("<!DOCTYPE html>"));
-    assert!(atlas_html.contains(r#""mode":"atlas""#));
-    assert!(atlas_html.contains("WrittenOff"));
-    assert!(atlas_html.contains(r#""github_url":"https://github.com/acme/lana-test""#));
-    assert!(atlas_html.contains(r#""repo_root":null"#));
-    assert!(atlas_html.contains(r#""atlas":{"#));
-    assert!(atlas_html.contains(r#""sourcemap":{"#));
-    assert!(atlas_html.contains(r#""entity:core-credit::Obligation""#));
-    assert!(atlas_html.contains(r#""cmd:core-credit::Obligation::allocate_payment""#));
-    assert!(atlas_html.contains(r#""query:core-credit::Obligation::is_due_for_liquidation""#));
-
-    // Re-running on the same ref must be byte-for-byte deterministic
-    let atlas_html_out2 = tmp.join("atlas2.html");
-    let atlas_html_status2 = Command::new(bin)
-        .arg(&tmp)
-        .arg("--ref")
-        .arg("HEAD")
-        .arg("-o")
-        .arg(&atlas_html_out2)
-        .status()
-        .expect("run archetype atlas html second time");
-    assert!(atlas_html_status2.success());
-    let atlas_html2 = std::fs::read_to_string(&atlas_html_out2).unwrap();
-    assert_eq!(atlas_html, atlas_html2, "HTML atlas export must be byte-for-byte deterministic");
-
-    let diff_html_out = tmp.join("diff.html");
-    let diff_html_status = Command::new(bin)
-        .arg("diff")
-        .arg("HEAD~1..HEAD")
-        .arg(&tmp)
-        .arg("-o")
-        .arg(&diff_html_out)
-        .status()
-        .expect("run archetype diff html");
-    assert!(diff_html_status.success());
-    let diff_html = std::fs::read_to_string(&diff_html_out).unwrap();
-    assert!(diff_html.contains(r#""mode":"diff""#));
-    assert!(diff_html.contains("AlreadyWrittenOff"));
-    assert!(diff_html.contains(r#""github_url":"https://github.com/acme/lana-test""#));
-    assert!(diff_html.contains(r#""base_sha":"#));
-    assert!(diff_html.contains(r#""base_atlas":{"#));
-    assert!(diff_html.contains(r#""diff":{"#));
-    assert!(diff_html.contains(r#""base_sourcemap":{"#));
+    // 3. Verify `--domain` atlas export is byte-for-byte deterministic across runs
+    let dom1 = tmp.join("domain1");
+    let dom2 = tmp.join("domain2");
+    assert!(
+        Command::new(bin)
+            .arg(&tmp)
+            .args(["--ref", "HEAD", "--domain"])
+            .arg(&dom1)
+            .status()
+            .expect("run archetype --domain 1")
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .arg(&tmp)
+            .args(["--ref", "HEAD", "--domain"])
+            .arg(&dom2)
+            .status()
+            .expect("run archetype --domain 2")
+            .success()
+    );
+    let spec1 = std::fs::read_to_string(dom1.join("entities/core-credit/Obligation.spec")).unwrap();
+    let spec2 = std::fs::read_to_string(dom2.join("entities/core-credit/Obligation.spec")).unwrap();
+    assert_eq!(spec1, spec2, ".domain atlas export must be byte-for-byte deterministic");
+    assert!(spec1.contains("WrittenOff"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1198,7 +1166,7 @@ CREATE INDEX idx_core_props_open
 }
 
 #[test]
-fn domain_services_extract_link_diff_and_render_html() {
+fn domain_services_extract_link_diff_and_review() {
     let tmp = std::env::temp_dir().join(format!("archetype-e2e-svc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -1414,24 +1382,24 @@ impl CreditService {
         "{atlas_txt}"
     );
 
-    let diff_html = tmp.join("diff.html");
+    let review_json = tmp.join("review.json");
     let status = Command::new(bin)
-        .args(["diff", "HEAD~1..HEAD", "--html"])
+        .args(["diff", "HEAD~1..HEAD", "--review-json"])
         .arg(&tmp)
         .arg("-o")
-        .arg(&diff_html)
+        .arg(&review_json)
         .status()
-        .expect("run archetype diff html");
+        .expect("run archetype diff --review-json");
     assert!(status.success());
 
-    let html = std::fs::read_to_string(&diff_html).unwrap();
+    let rj = std::fs::read_to_string(&review_json).unwrap();
     assert!(
-        html.contains("svc_op:core-credit::CreditService::accept_proposal"),
-        "expected svc_op sourcemap/source key in diff html"
+        rj.contains("svc_op:core-credit::CreditService::accept_proposal"),
+        "expected svc_op sourcemap key in review json: {rj}"
     );
     assert!(
-        html.contains("post_activation"),
-        "expected ledger step in diff html"
+        rj.contains("post_activation"),
+        "expected ledger step in review json: {rj}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

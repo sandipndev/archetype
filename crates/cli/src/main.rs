@@ -3,7 +3,6 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use archetype_loader::{LoadedRepo, SourceTree};
-use archetype_render::HtmlContext;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -23,21 +22,13 @@ struct Cli {
     #[arg(long = "ref")]
     git_ref: Option<String>,
 
-    /// Output file path (defaults to stdout; `.html` outputs the self-contained interactive UI)
+    /// Output file path (defaults to stdout)
     #[arg(short, long)]
     out: Option<PathBuf>,
 
     /// Emit the normalized `.domain/` Atlas directory tree to this path
     #[arg(long = "domain")]
     domain_dir: Option<PathBuf>,
-
-    /// Emit the self-contained interactive HTML UI (also inferred automatically when `-o` ends with `.html`)
-    #[arg(long)]
-    html: bool,
-
-    /// Override GitHub repository URL for HTML source links (defaults to `origin` remote)
-    #[arg(long)]
-    github_url: Option<String>,
 
     /// Generate a companion .sourcemap file (or specify an explicit sourcemap path)
     #[arg(long)]
@@ -55,7 +46,7 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
 
-        /// Output file path (defaults to stdout; `.html` outputs the self-contained interactive UI)
+        /// Output file path (defaults to stdout)
         #[arg(short, long)]
         out: Option<PathBuf>,
 
@@ -70,14 +61,6 @@ enum Commands {
         /// Write `review.spec`, `review.json`, and `sourcemap.json` into this directory
         #[arg(long = "review-dir")]
         review_dir: Option<PathBuf>,
-
-        /// Emit the self-contained interactive HTML UI (also inferred automatically when `-o` ends with `.html`)
-        #[arg(long)]
-        html: bool,
-
-        /// Override GitHub repository URL for HTML source links (defaults to `origin` remote)
-        #[arg(long)]
-        github_url: Option<String>,
 
         /// Generate a companion .sourcemap file (or specify an explicit sourcemap path)
         #[arg(long)]
@@ -95,8 +78,6 @@ fn main() -> Result<()> {
             review,
             review_json,
             review_dir,
-            html,
-            github_url,
             sourcemap,
         }) => run_diff(
             &path,
@@ -105,8 +86,6 @@ fn main() -> Result<()> {
             review,
             review_json,
             review_dir.as_deref(),
-            html,
-            github_url.as_deref(),
             sourcemap,
         ),
         None => run_atlas(
@@ -114,8 +93,6 @@ fn main() -> Result<()> {
             cli.git_ref.as_deref(),
             cli.out.as_deref(),
             cli.domain_dir.as_deref(),
-            cli.html,
-            cli.github_url.as_deref(),
             cli.sourcemap,
         ),
     }
@@ -139,68 +116,6 @@ fn loaded_files_map(loaded: &LoadedRepo) -> std::collections::BTreeMap<String, S
         .collect()
 }
 
-fn wants_html(html_flag: bool, out_path: Option<&Path>) -> bool {
-    if html_flag {
-        return true;
-    }
-    out_path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
-        .unwrap_or(false)
-}
-
-fn detect_html_context(
-    repo_root: &Path,
-    base_tree: Option<&SourceTree>,
-    head_tree: &SourceTree,
-    github_url_override: Option<&str>,
-    base_loaded: Option<&LoadedRepo>,
-    head_loaded: &LoadedRepo,
-) -> HtmlContext {
-    // Only embed machine-local `repo_root` when inspecting the live working tree;
-    // `--ref <git-ref>` exports omit `repo_root` so HTML is byte-for-byte deterministic across machines.
-    let repo_root_opt = match head_tree {
-        SourceTree::Worktree => Some(
-            std::fs::canonicalize(repo_root)
-                .unwrap_or_else(|_| repo_root.to_path_buf())
-                .to_string_lossy()
-                .to_string(),
-        ),
-        SourceTree::GitRef(_) => None,
-    };
-
-    let github_url = github_url_override
-        .and_then(normalize_github_url)
-        .or_else(|| {
-            git_stdout(repo_root, &["remote", "get-url", "origin"])
-                .and_then(|raw| normalize_github_url(&raw))
-        });
-
-    let base_sha = base_tree.and_then(|bt| {
-        let r = match bt {
-            SourceTree::GitRef(s) => s.as_str(),
-            SourceTree::Worktree => "HEAD",
-        };
-        git_stdout(repo_root, &["rev-parse", r])
-    });
-
-    let ref_to_resolve = match head_tree {
-        SourceTree::GitRef(r) => r.as_str(),
-        SourceTree::Worktree => "HEAD",
-    };
-    let head_sha = git_stdout(repo_root, &["rev-parse", ref_to_resolve]);
-
-    HtmlContext {
-        repo_root: repo_root_opt,
-        github_url,
-        base_sha,
-        head_sha,
-        head_files: loaded_files_map(head_loaded),
-        base_files: base_loaded.map(loaded_files_map).unwrap_or_default(),
-    }
-}
-
 fn git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -215,34 +130,18 @@ fn git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-fn normalize_github_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
-    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        return Some(format!("https://github.com/{rest}"));
-    }
-    if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
-        return Some(format!("https://github.com/{rest}"));
-    }
-    if trimmed.starts_with("https://github.com/") || trimmed.starts_with("http://github.com/") {
-        return Some(trimmed.replace("http://", "https://"));
-    }
-    None
-}
-
 fn run_atlas(
     repo_root: &Path,
     git_ref: Option<&str>,
     out_path: Option<&Path>,
     domain_dir: Option<&Path>,
-    html_flag: bool,
-    github_url_override: Option<&str>,
     sourcemap_opt: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let tree = match git_ref {
         Some(r) => SourceTree::GitRef(r.to_string()),
         None => SourceTree::Worktree,
     };
-    let (loaded, atlas, mut sm) = build_atlas(repo_root, &tree)?;
+    let (_loaded, atlas, mut sm) = build_atlas(repo_root, &tree)?;
 
     if let Some(dir) = domain_dir {
         let stats = archetype_render::write_domain_dir(&atlas, &sm, dir)
@@ -265,14 +164,7 @@ fn run_atlas(
         return Ok(());
     }
 
-    let rendered = if wants_html(html_flag, out_path) {
-        let ctx = detect_html_context(repo_root, None, &tree, github_url_override, None, &loaded);
-        archetype_render::render_atlas_html(&atlas, &sm, &ctx)
-            .context("failed to serialize HTML atlas payload")?
-    } else {
-        archetype_render::render_atlas(&atlas, &mut sm)
-    };
-
+    let rendered = archetype_render::render_atlas(&atlas, &mut sm);
     write_output(&rendered, out_path)?;
 
     if let Some(explicit_sm) = sourcemap_opt {
@@ -285,7 +177,6 @@ fn run_atlas(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_diff(
     repo_root: &Path,
     range: &str,
@@ -293,8 +184,6 @@ fn run_diff(
     review_flag: bool,
     review_json_flag: bool,
     review_dir: Option<&Path>,
-    html_flag: bool,
-    github_url_override: Option<&str>,
     sourcemap_opt: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let (base_tree, head_tree) = parse_range(range);
@@ -368,30 +257,7 @@ fn run_diff(
     }
 
     let (diff, mut diff_sm) = archetype_differ::diff(&base_atlas, &base_sm, &head_atlas, &head_sm);
-
-    let rendered = if wants_html(html_flag, out_path) {
-        let ctx = detect_html_context(
-            repo_root,
-            Some(&base_tree),
-            &head_tree,
-            github_url_override,
-            Some(&base_loaded),
-            &head_loaded,
-        );
-        archetype_render::render_diff_html(
-            &base_atlas,
-            &head_atlas,
-            &diff,
-            &base_sm,
-            &head_sm,
-            &diff_sm,
-            &ctx,
-        )
-        .context("failed to serialize HTML diff payload")?
-    } else {
-        archetype_render::render_diff(&diff, &mut diff_sm)
-    };
-
+    let rendered = archetype_render::render_diff(&diff, &mut diff_sm);
     write_output(&rendered, out_path)?;
 
     if let Some(explicit_sm) = sourcemap_opt {
