@@ -173,6 +173,7 @@ fn link_internal(
     let mut all_gql_schema: Vec<(String, archetype_ir::GqlSchemaItem, SourceLoc)> = Vec::new();
     let mut all_rejections: Vec<(String, archetype_ir::RejectionModel, SourceLoc)> = Vec::new();
     let mut all_spawner_impls: Vec<(String, archetype_hooks::effects::SpawnerImplFact)> = Vec::new();
+    let mut crate_scalar_consts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     for f in facts {
         for (node_id, loc) in f.source_locs {
@@ -336,6 +337,15 @@ fn link_internal(
         }
         for sp in f.spawner_impls {
             all_spawner_impls.push((f.crate_name.clone(), sp));
+        }
+        for (ck, cv) in f.file_consts {
+            if !matches!(ck.as_str(), "NAME" | "SUBSCRIBER" | "ACTOR" | "CODE") {
+                crate_scalar_consts
+                    .entry(f.crate_name.clone())
+                    .or_default()
+                    .entry(ck)
+                    .or_insert(cv);
+            }
         }
 
         if let Some(cm) = atlas.crates.get_mut(&f.crate_name) {
@@ -1458,6 +1468,54 @@ fn link_internal(
         if let Some(cm) = atlas.crates.get_mut(&cname) {
             sourcemap.record(format!("rejection:{cname}::{}", rej.name), loc);
             cm.rejections.insert(rej.name.clone(), rej);
+        }
+    }
+
+    // 10c. Propagate crate-level scalar/duration/string constants into all Flow IR statements
+    // (resolving cross-file constants like `CREDIT_FACILITY_TENANT ("credit_facility")` and `EC_ROLLUP_DEADLINE (6h)`).
+    for (cname, cm) in &mut atlas.crates {
+        let Some(cconsts) = crate_scalar_consts.get(cname) else {
+            continue;
+        };
+        if cconsts.is_empty() {
+            continue;
+        }
+        for ent in cm.entities.values_mut() {
+            for m in ent
+                .commands
+                .values_mut()
+                .chain(ent.guards.values_mut())
+                .chain(ent.factories.values_mut())
+            {
+                archetype_hooks::flow_ir::inline_consts_in_flow(&mut m.flow, cconsts);
+            }
+        }
+        for vo in cm.values.values_mut() {
+            for m in vo
+                .constructors
+                .values_mut()
+                .chain(vo.commands.values_mut())
+                .chain(vo.assertions.values_mut())
+                .chain(vo.functions.values_mut())
+            {
+                archetype_hooks::flow_ir::inline_consts_in_flow(&mut m.flow, cconsts);
+            }
+        }
+        for svc in cm.services.values_mut() {
+            for m in svc
+                .operations
+                .values_mut()
+                .chain(svc.queries.values_mut())
+            {
+                archetype_hooks::flow_ir::inline_consts_in_flow(&mut m.flow, cconsts);
+            }
+        }
+        for eff in cm.effects.values_mut() {
+            archetype_hooks::flow_ir::inline_consts_in_flow(&mut eff.on_spawn, cconsts);
+            archetype_hooks::flow_ir::inline_consts_in_flow(&mut eff.run_flow, cconsts);
+            for tr in &mut eff.triggered_by {
+                archetype_hooks::flow_ir::inline_consts_in_flow(&mut tr.flow, cconsts);
+            }
         }
     }
 

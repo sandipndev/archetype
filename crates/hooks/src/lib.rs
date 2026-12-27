@@ -78,6 +78,7 @@ pub struct FileFacts {
     pub gql_schema: Vec<(GqlSchemaItem, SourceLoc)>,
     pub rejections: Vec<(RejectionModel, SourceLoc)>,
     pub spawner_impls: Vec<effects::SpawnerImplFact>,
+    pub file_consts: Vec<(String, String)>,
     pub source_locs: Vec<(String, SourceLoc)>,
     pub warnings: Vec<ParserWarning>,
 }
@@ -119,6 +120,9 @@ pub fn run_all_hooks(repo: &LoadedRepo) -> Vec<FileFacts> {
                 }
             };
             let pf = ParsedFile { file, ast };
+            out.file_consts = flow_ir::extract_file_consts(&pf.ast)
+                .into_iter()
+                .collect();
             for hook in &hooks {
                 hook.extract_file(&pf, &mut out);
             }

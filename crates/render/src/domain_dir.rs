@@ -136,11 +136,23 @@ pub fn write_domain_dir(
         Ok(())
     };
 
+    // Pre-index every entity's command names so parent entities can emit first-class `mutates_child:` links
+    let mut entity_cmd_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for cm in atlas.crates.values() {
+        for (ename, ent) in &cm.entities {
+            entity_cmd_map
+                .entry(ename.clone())
+                .or_default()
+                .extend(ent.commands.keys().cloned());
+        }
+    }
+
     // 1. Entities (`entities/<crate>/<Entity>.spec`) & Values (`entities/<crate>/_values.spec`)
     for (cname, cm) in &atlas.crates {
         for (ename, ent) in &cm.entities {
             let rel = format!("entities/{cname}/{ename}.spec");
-            let content = render_entity_spec_file(cname, ent, &rel, &mut spec_anchors);
+            let content =
+                render_entity_spec_file(cname, ent, &entity_cmd_map, &rel, &mut spec_anchors);
             emit_file("entities", rel, content)?;
             stats.entity_files += 1;
 
@@ -417,6 +429,7 @@ fn to_kebab(s: &str) -> String {
 fn render_entity_spec_file(
     cname: &str,
     ent: &EntityModel,
+    entity_cmd_map: &BTreeMap<String, BTreeSet<String>>,
     rel_path: &str,
     anchors: &mut BTreeMap<String, String>,
 ) -> String {
@@ -545,7 +558,7 @@ fn render_entity_spec_file(
         }
     }
 
-    // 4. transitions: (grouped by (via, to, condition) + terminal gates!)
+    // 4. transitions: (grouped by (via, to, condition), suppressing false-positive outgoing edges from terminal states!)
     if !ent.event_order.is_empty() {
         w.blank();
         if ent.event_order_incomplete {
@@ -553,12 +566,34 @@ fn render_entity_spec_file(
         } else {
             w.writeln("transitions:");
         }
+        // Deterministically identify known terminal lifecycle events (unless a reopen/reactivate/reset command exists)
+        let has_reopen_cmd = ent.commands.keys().any(|k| {
+            k.contains("reopen")
+                || k.contains("reactivate")
+                || k.contains("reinstate")
+                || k.contains("resume")
+                || k.contains("unfreeze")
+                || k.contains("reset")
+                || k.contains("draft")
+        });
+        let terminal_events: BTreeSet<String> = ent
+            .events
+            .iter()
+            .map(|e| e.name.clone())
+            .filter(|name| !has_reopen_cmd && is_terminal_event_name(name))
+            .collect();
+
         // Group pairwise edges by (via, to, condition) -> sorted unique `from` states
         let mut grouped: BTreeMap<(String, String, Option<String>), BTreeSet<String>> =
             BTreeMap::new();
         let mut has_outgoing: BTreeSet<String> = BTreeSet::new();
         let mut all_states: BTreeSet<String> = BTreeSet::new();
         for tr in &ent.event_order {
+            // Suppress spurious outgoing edges from known terminal events when symbolic exploration is partial or imprecise
+            if terminal_events.contains(&tr.from) && tr.from != tr.to {
+                all_states.insert(tr.from.clone());
+                continue;
+            }
             if tr.from != tr.to {
                 has_outgoing.insert(tr.from.clone());
             }
@@ -585,7 +620,7 @@ fn render_entity_spec_file(
         }
         let terminals: Vec<String> = all_states
             .into_iter()
-            .filter(|s| !has_outgoing.contains(s) && s != "[new]")
+            .filter(|s| (terminal_events.contains(s) || !has_outgoing.contains(s)) && s != "[new]")
             .collect();
         if !terminals.is_empty() {
             w.writeln(&format!("  terminal: {}", terminals.join(", ")));
@@ -665,7 +700,19 @@ fn render_entity_spec_file(
         w.blank();
         w.writeln("commands:");
         for (mname, m) in &ent.commands {
-            render_entity_command(&mut w, cname, &ent.name, "cmd", mname, m, &ent.guards, &inlined_helpers, rel_path, anchors);
+            render_entity_command(
+                &mut w,
+                cname,
+                ent,
+                entity_cmd_map,
+                "cmd",
+                mname,
+                m,
+                &ent.guards,
+                &inlined_helpers,
+                rel_path,
+                anchors,
+            );
         }
     }
 
@@ -679,7 +726,19 @@ fn render_entity_spec_file(
         w.blank();
         w.writeln("assertions:");
         for (mname, m) in assertions {
-            render_entity_command(&mut w, cname, &ent.name, "guard", mname, m, &BTreeMap::new(), &BTreeSet::new(), rel_path, anchors);
+            render_entity_command(
+                &mut w,
+                cname,
+                ent,
+                entity_cmd_map,
+                "guard",
+                mname,
+                m,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                rel_path,
+                anchors,
+            );
         }
     }
 
@@ -728,11 +787,34 @@ fn render_entity_spec_file(
     w.finish()
 }
 
+fn is_terminal_event_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Completed"
+            | "Closed"
+            | "Cancelled"
+            | "Canceled"
+            | "Declined"
+            | "Denied"
+            | "Withdrawn"
+            | "Expired"
+            | "Forgotten"
+            | "Rejected"
+            | "Failed"
+            | "Terminated"
+            | "Revoked"
+            | "Settled"
+            | "Voided"
+            | "Deleted"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_entity_command(
     w: &mut SpecWriter,
     cname: &str,
-    ename: &str,
+    ent: &EntityModel,
+    entity_cmd_map: &BTreeMap<String, BTreeSet<String>>,
     node_kind: &str,
     mname: &str,
     m: &EntityMethodModel,
@@ -741,6 +823,7 @@ fn render_entity_command(
     rel_path: &str,
     anchors: &mut BTreeMap<String, String>,
 ) {
+    let ename = &ent.name;
     let params = fmt_params(&m.params);
     let ret = clean_ret(&m.return_type);
     let sig = if ret == "()" {
@@ -774,31 +857,178 @@ fn render_entity_command(
         ));
     }
 
+    // First-class nested child aggregate mutations (`mutates_child: ChildEntity::cmd`)
+    if !ent.nested.is_empty() {
+        let child_muts = detect_nested_child_mutations(ent, m, entity_cmd_map);
+        for cm in child_muts {
+            w.writeln(&format!("    mutates_child: {cm}"));
+        }
+    }
+
     // Inline single-caller private helpers called by this command (e.g. `build_activation`)
     for hname in inlined_helpers {
         if flow_references_method(&m.flow, hname)
             && let Some(hm) = guards_map.get(hname)
         {
-            let binding = find_binding_for_call(&m.flow, hname).unwrap_or_else(|| "result".to_string());
+            let binding =
+                find_binding_for_call(&m.flow, hname).unwrap_or_else(|| "result".to_string());
             let hparams = fmt_params(&hm.params);
             w.writeln(&format!("    computes {binding} via {hname}({hparams}):"));
             render_flow_block(w, &hm.flow, 6);
         }
     }
 
-    // Emit structured events
+    // For multi-branch / looped commands (multiple return outcomes or looped/branched emits),
+    // preserve the full structured Flow IR so no alternative outcome or loop semantics are lost.
+    if node_kind == "cmd" && is_complex_command_flow(&m.flow) {
+        w.writeln("    flow:");
+        render_flow_block(w, &m.flow, 6);
+        return;
+    }
+
+    // Simple linear commands: compact flat emit / mut / return view
     for ev in &m.emitted_events {
         w.writeln(&format!("    emit {}", format_emitted_event(ev)));
     }
     if !m.mutated_fields.is_empty() {
         w.writeln(&format!("    mut: {}", format_field_changes(&m.mutated_fields)));
     }
-    // Emit non-unit return expression if present in Flow IR
     if ret != "()" {
         for st in &m.flow {
             if let FlowStmt::Return { expr } = st {
                 w.writeln(&format!("    return {expr}"));
             }
+        }
+    }
+}
+
+fn detect_nested_child_mutations(
+    ent: &EntityModel,
+    m: &EntityMethodModel,
+    entity_cmd_map: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for nested in &ent.nested {
+        let child_ty = nested
+            .child_type
+            .rsplit("::")
+            .next()
+            .unwrap_or(&nested.child_type);
+        let child_ty_base = child_ty.split('<').next().unwrap_or(child_ty).trim();
+        let Some(cmds) = entity_cmd_map.get(child_ty_base) else {
+            continue;
+        };
+        for cmd in cmds {
+            let needle = format!(".{cmd}(");
+            let in_flow = flow_references_method(&m.flow, cmd);
+            let in_idem = m
+                .idempotent_if
+                .iter()
+                .any(|i| i.already_applied.contains(&needle));
+            if in_flow || in_idem {
+                found.insert(format!("{child_ty_base}::{cmd}"));
+            }
+        }
+        // Also detect adding new nested children (`self.<nested>.add_new(...)`)
+        let add_needle = format!("{}.add_new(", nested.field);
+        if flow_contains_substr(&m.flow, &add_needle) {
+            found.insert(format!("{child_ty_base}::create (add_new)"));
+        }
+    }
+    found.into_iter().collect()
+}
+
+fn flow_contains_substr(flow: &[FlowStmt], needle: &str) -> bool {
+    for st in flow {
+        match st {
+            FlowStmt::Computes { expr, .. }
+            | FlowStmt::Call { expr }
+            | FlowStmt::Return { expr }
+            | FlowStmt::Pause { expr } => {
+                if expr.contains(needle) {
+                    return true;
+                }
+            }
+            FlowStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                if cond.contains(needle)
+                    || flow_contains_substr(then_branch, needle)
+                    || flow_contains_substr(else_branch, needle)
+                {
+                    return true;
+                }
+            }
+            FlowStmt::Match { expr, arms } => {
+                if expr.contains(needle)
+                    || arms.iter().any(|a| flow_contains_substr(&a.body, needle))
+                {
+                    return true;
+                }
+            }
+            FlowStmt::For { iter, body, .. } => {
+                if iter.contains(needle) || flow_contains_substr(body, needle) {
+                    return true;
+                }
+            }
+            FlowStmt::Loop { cond, body } => {
+                if cond.as_deref().is_some_and(|c| c.contains(needle))
+                    || flow_contains_substr(body, needle)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_complex_command_flow(flow: &[FlowStmt]) -> bool {
+    let mut returns = 0usize;
+    let mut branched_or_looped_emit = false;
+    count_flow_complexity(flow, false, &mut returns, &mut branched_or_looped_emit);
+    returns >= 2 || branched_or_looped_emit
+}
+
+fn count_flow_complexity(
+    flow: &[FlowStmt],
+    in_branch_or_loop: bool,
+    returns: &mut usize,
+    branched_or_looped_emit: &mut bool,
+) {
+    for st in flow {
+        match st {
+            FlowStmt::Return { expr } => {
+                // Don't count `AlreadyApplied` early no-op returns as distinct business outcomes
+                if !expr.contains("AlreadyApplied") {
+                    *returns += 1;
+                }
+            }
+            FlowStmt::Emit { .. } => {
+                if in_branch_or_loop {
+                    *branched_or_looped_emit = true;
+                }
+            }
+            FlowStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                count_flow_complexity(then_branch, true, returns, branched_or_looped_emit);
+                count_flow_complexity(else_branch, true, returns, branched_or_looped_emit);
+            }
+            FlowStmt::Match { arms, .. } => {
+                for arm in arms {
+                    count_flow_complexity(&arm.body, true, returns, branched_or_looped_emit);
+                }
+            }
+            FlowStmt::For { body, .. } | FlowStmt::Loop { body, .. } => {
+                count_flow_complexity(body, true, returns, branched_or_looped_emit);
+            }
+            _ => {}
         }
     }
 }

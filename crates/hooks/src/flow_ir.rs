@@ -542,6 +542,57 @@ pub fn inline_consts(text: &str, consts: &BTreeMap<String, String>) -> String {
     result
 }
 
+/// Recursively inline known crate-level `const` literal values across all Flow IR expressions.
+pub fn inline_consts_in_flow(stmts: &mut [FlowStmt], consts: &BTreeMap<String, String>) {
+    if consts.is_empty() {
+        return;
+    }
+    for st in stmts {
+        match st {
+            FlowStmt::IdempotentOn { rule } => *rule = inline_consts(rule, consts),
+            FlowStmt::Computes { expr, .. }
+            | FlowStmt::Call { expr }
+            | FlowStmt::Pause { expr }
+            | FlowStmt::Return { expr } => *expr = inline_consts(expr, consts),
+            FlowStmt::Emit { event } => *event = inline_consts(event, consts),
+            FlowStmt::Reject { err, when } | FlowStmt::Fault { err, when } => {
+                *err = inline_consts(err, consts);
+                if let Some(w) = when {
+                    *w = inline_consts(w, consts);
+                }
+            }
+            FlowStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                *cond = inline_consts(cond, consts);
+                inline_consts_in_flow(then_branch, consts);
+                inline_consts_in_flow(else_branch, consts);
+            }
+            FlowStmt::Match { expr, arms } => {
+                *expr = inline_consts(expr, consts);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        *g = inline_consts(g, consts);
+                    }
+                    inline_consts_in_flow(&mut arm.body, consts);
+                }
+            }
+            FlowStmt::For { iter, body, .. } => {
+                *iter = inline_consts(iter, consts);
+                inline_consts_in_flow(body, consts);
+            }
+            FlowStmt::Loop { cond, body } => {
+                if let Some(c) = cond {
+                    *c = inline_consts(c, consts);
+                }
+                inline_consts_in_flow(body, consts);
+            }
+        }
+    }
+}
+
 /// Extract file-level scalar/duration/string constants (`const FOO: T = ...;`)
 /// for deterministic inline annotation.
 pub fn extract_file_consts(file: &syn::File) -> BTreeMap<String, String> {
@@ -557,6 +608,26 @@ pub fn extract_file_consts(file: &syn::File) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+fn eval_simple_int(expr: &syn::Expr) -> Option<u64> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(i),
+            ..
+        }) => i.base10_parse::<u64>().ok(),
+        syn::Expr::Paren(p) => eval_simple_int(&p.expr),
+        syn::Expr::Binary(b) => {
+            let l = eval_simple_int(&b.left)?;
+            let r = eval_simple_int(&b.right)?;
+            match b.op {
+                syn::BinOp::Mul(_) => l.checked_mul(r),
+                syn::BinOp::Add(_) => l.checked_add(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn format_const_expr(expr: &syn::Expr) -> Option<String> {
@@ -584,36 +655,31 @@ fn format_const_expr(expr: &syn::Expr) -> Option<String> {
         }
         syn::Expr::Call(c) => {
             let f = compact_tokens(&c.func);
-            if f.contains("Duration::from_secs")
-                || f.contains("TimeDelta::")
-                || f.contains("Duration::from_millis")
-                || f.contains("Duration::from_hours")
-            {
-                let arg = c.args.first().map(compact_tokens)?;
-                if f.contains("from_secs") {
-                    if let Ok(n) = arg.replace('_', "").parse::<u64>() {
-                        if n >= 3600 && n % 3600 == 0 {
-                            return Some(format!("{}h", n / 3600));
+            let last_seg = f.rsplit("::").next().unwrap_or(&f);
+            let is_dur = f.contains("Duration::") || f.contains("TimeDelta::");
+            if is_dur && let Some(first_arg) = c.args.first() {
+                let num_opt = eval_simple_int(first_arg);
+                let arg_s = compact_tokens(first_arg);
+                return match last_seg {
+                    "from_secs" | "seconds" => {
+                        if let Some(n) = num_opt {
+                            if n >= 3600 && n % 3600 == 0 {
+                                Some(format!("{}h", n / 3600))
+                            } else if n >= 60 && n % 60 == 0 {
+                                Some(format!("{}m", n / 60))
+                            } else {
+                                Some(format!("{n}s"))
+                            }
+                        } else {
+                            Some(format!("{arg_s}s"))
                         }
-                        if n >= 60 && n % 60 == 0 {
-                            return Some(format!("{}m", n / 60));
-                        }
-                        return Some(format!("{n}s"));
                     }
-                    return Some(format!("{arg}s"));
-                }
-                if f.contains("from_millis") {
-                    return Some(format!("{arg}ms"));
-                }
-                if f.contains("hours") {
-                    return Some(format!("{arg}h"));
-                }
-                if f.contains("minutes") {
-                    return Some(format!("{arg}m"));
-                }
-                if f.contains("seconds") {
-                    return Some(format!("{arg}s"));
-                }
+                    "from_millis" | "milliseconds" => Some(format!("{arg_s}ms")),
+                    "from_mins" | "minutes" => Some(format!("{arg_s}m")),
+                    "from_hours" | "hours" => Some(format!("{arg_s}h")),
+                    "days" => Some(format!("{arg_s}d")),
+                    _ => None,
+                };
             }
             None
         }
