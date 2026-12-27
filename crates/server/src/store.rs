@@ -66,6 +66,8 @@ pub struct ReviewMeta {
     pub repo: String,
     pub base_sha: String,
     pub head_sha: String,
+    #[serde(default)]
+    pub has_base: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -387,6 +389,7 @@ impl Store {
             repo: target.repo,
             base_sha: target.base_sha,
             head_sha: target.head_sha,
+            has_base: tmp_dir.join("base").join("index.json").exists(),
             pr_number: target.pr_number,
             title: target.title,
             body: target.body,
@@ -492,6 +495,64 @@ impl Store {
         let dir = self.review_dir(id)?;
         let raw = std::fs::read_to_string(dir.join("meta.json"))
             .with_context(|| format!("review `{id}` not found"))?;
+        let mut meta: ReviewMeta = serde_json::from_str(&raw)?;
+        if !meta.has_base {
+            meta.has_base = self.resolve_review_base_dir(id, &meta).is_some();
+        }
+        Ok(meta)
+    }
+
+    fn resolve_review_base_dir(&self, id: &str, meta: &ReviewMeta) -> Option<PathBuf> {
+        // Prefer a full compiled repo atlas at the exact base commit if one exists
+        let full_id = format!(
+            "{}__{}@{}",
+            meta.owner,
+            meta.repo,
+            short_sha(&meta.base_sha)
+        );
+        let full_dir = self.atlases_dir.join(&full_id);
+        if full_dir.join("index.json").exists() {
+            return Some(full_dir);
+        }
+        // Otherwise use the review's embedded base snapshot (`reviews/<id>/base/`)
+        if let Ok(rev_dir) = self.review_dir(id) {
+            let embedded = rev_dir.join("base");
+            if embedded.join("index.json").exists() {
+                return Some(embedded);
+            }
+        }
+        None
+    }
+
+    pub fn read_review_base_index(&self, id: &str) -> Result<(AtlasMeta, serde_json::Value)> {
+        let rev_meta = self.read_review_meta(id)?;
+        let base_dir = self
+            .resolve_review_base_dir(id, &rev_meta)
+            .ok_or_else(|| anyhow!("base snapshot not found for review `{id}`"))?;
+        let meta_raw = std::fs::read_to_string(base_dir.join("meta.json"))
+            .with_context(|| format!("base meta.json missing for review `{id}`"))?;
+        let idx_raw = std::fs::read_to_string(base_dir.join("index.json"))
+            .with_context(|| format!("base index.json missing for review `{id}`"))?;
+        Ok((serde_json::from_str(&meta_raw)?, serde_json::from_str(&idx_raw)?))
+    }
+
+    pub fn read_review_base_file(&self, id: &str, rel_path: &str) -> Result<String> {
+        let rev_meta = self.read_review_meta(id)?;
+        let base_dir = self
+            .resolve_review_base_dir(id, &rev_meta)
+            .ok_or_else(|| anyhow!("base snapshot not found for review `{id}`"))?;
+        let full = safe_join_relative(&base_dir, rel_path)?;
+        std::fs::read_to_string(&full)
+            .with_context(|| format!("base file `{rel_path}` not found for review `{id}`"))
+    }
+
+    pub fn read_review_base_sourcemap(&self, id: &str) -> Result<serde_json::Value> {
+        let rev_meta = self.read_review_meta(id)?;
+        let base_dir = self
+            .resolve_review_base_dir(id, &rev_meta)
+            .ok_or_else(|| anyhow!("base snapshot not found for review `{id}`"))?;
+        let raw = std::fs::read_to_string(base_dir.join("sourcemap.json"))
+            .with_context(|| format!("base sourcemap.json missing for review `{id}`"))?;
         Ok(serde_json::from_str(&raw)?)
     }
 
@@ -714,6 +775,32 @@ fn compile_review_blocking(
 
     let ((base_atlas, base_sm), (head_atlas, head_sm)) =
         archetype_linker::link_diff_pair(&base_loaded, base_facts, &head_loaded, head_facts);
+
+    // Persist the PR's base snapshot inside the review bundle (`reviews/<id>/base/`)
+    // so human reviewers get full in-context diffs without polluting full repo builds in `data/atlases/`.
+    let embedded_base = out_dir.join("base");
+    if let Ok(base_stats) =
+        archetype_render::write_domain_dir(&base_atlas, &base_sm, &embedded_base)
+    {
+        let b10 = short_sha(&target.base_sha);
+        let base_meta = AtlasMeta {
+            id: format!("{}__{}@{b10}", target.owner, target.repo),
+            owner: target.owner.clone(),
+            repo: target.repo.clone(),
+            git_ref: b10.to_string(),
+            sha: target.base_sha.clone(),
+            github_url: Some(format!(
+                "https://github.com/{}/{}/tree/{}",
+                target.owner, target.repo, target.base_sha
+            )),
+            created_at: Utc::now(),
+            compile_ms: t0.elapsed().as_millis() as u64,
+            stats: base_stats.into(),
+        };
+        if let Ok(meta_json) = serde_json::to_string_pretty(&base_meta) {
+            let _ = std::fs::write(embedded_base.join("meta.json"), meta_json);
+        }
+    }
 
     let changed_repo_files = collect_changed_repo_files_sync(
         &target.repo_path,

@@ -10,20 +10,31 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::Router;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::store::Store;
 
-pub fn build_app(store: Arc<Store>) -> Router {
+pub fn build_app(store: Arc<Store>, web_dist: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    Router::new()
+    let mut router = Router::new()
         .merge(api::router())
-        .merge(mcp::router())
+        .merge(mcp::router());
+
+    if let Some(dist) = web_dist
+        && dist.join("index.html").exists()
+    {
+        tracing::info!(dist = %dist.display(), "serving web UI static assets");
+        let index = dist.join("index.html");
+        router = router.fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index)));
+    }
+
+    router
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(store)
@@ -50,9 +61,16 @@ async fn main() -> Result<()> {
         .ok()
         .or_else(|| std::env::var("GITHUB_TOKEN").ok());
     let public_url = std::env::var("PUBLIC_URL").ok();
+    let web_dist = std::env::var("WEB_DIST_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            let p = PathBuf::from("web/dist");
+            p.join("index.html").exists().then_some(p)
+        });
 
     let store = Arc::new(Store::new(data_dir.clone(), gh_token, public_url)?);
-    let app = build_app(Arc::clone(&store));
+    let app = build_app(Arc::clone(&store), web_dist);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     tracing::info!(
@@ -226,7 +244,7 @@ impl Item {
         make_sample_repo(&repo_dir);
 
         let store = Arc::new(Store::new(data_dir, None, None).unwrap());
-        let app = build_app(store);
+        let app = build_app(store, None);
 
         // 1. Health check
         let (st, val) = send_json(&app, Method::GET, "/health", None).await;

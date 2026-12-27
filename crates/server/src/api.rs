@@ -12,7 +12,7 @@ use crate::store::{AtlasMeta, JobKind, JobRecord, JobStatus, ReviewMeta, SourceM
 
 pub fn router() -> Router<Arc<Store>> {
     Router::new()
-        .route("/", get(landing))
+        .route("/api", get(landing))
         .route("/health", get(health))
         .route("/api/compile/atlas", post(compile_atlas))
         .route("/api/compile/review", post(compile_review))
@@ -26,6 +26,9 @@ pub fn router() -> Router<Arc<Store>> {
         .route("/api/review/{id}", get(get_review))
         .route("/api/review/{id}/spec", get(get_review_spec))
         .route("/api/review/{id}/sourcemap", get(get_review_sourcemap))
+        .route("/api/review/{id}/base", get(get_review_base))
+        .route("/api/review/{id}/base/file/{*path}", get(get_review_base_file))
+        .route("/api/review/{id}/base/sourcemap", get(get_review_base_sourcemap))
         .route("/api/source/{kind}/{id}", get(lookup_source))
 }
 
@@ -404,6 +407,44 @@ async fn get_review_sourcemap(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let sm = store
         .read_review_sourcemap(&id)
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok(Json(sm))
+}
+
+async fn get_review_base(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (meta, index) = store
+        .read_review_base_index(&id)
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok(Json(json!({ "meta": meta, "index": index })))
+}
+
+async fn get_review_base_file(
+    State(store): State<Arc<Store>>,
+    Path((id, path)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let content = store
+        .read_review_base_file(&id, &path)
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )],
+        content,
+    )
+        .into_response())
+}
+
+async fn get_review_base_sourcemap(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sm = store
+        .read_review_base_sourcemap(&id)
         .map_err(|e| ApiError::not_found(e.to_string()))?;
     Ok(Json(sm))
 }

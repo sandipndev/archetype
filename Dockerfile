@@ -1,4 +1,12 @@
-FROM rust:1.88-slim-bookworm AS builder
+FROM node:22-slim AS web-builder
+
+WORKDIR /app/web
+COPY web/package.json web/package-lock.json* ./
+RUN npm install
+COPY web ./
+RUN npm run build
+
+FROM rust:1.88-slim-bookworm AS rust-builder
 
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && rm -rf /var/lib/apt/lists/*
@@ -15,12 +23,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /app/target/release/archetype-server /usr/local/bin/archetype-server
-COPY --from=builder /app/target/release/archetype /usr/local/bin/archetype
+COPY --from=rust-builder /app/target/release/archetype-server /usr/local/bin/archetype-server
+COPY --from=rust-builder /app/target/release/archetype /usr/local/bin/archetype
+COPY --from=web-builder /app/web/dist /app/web/dist
 
 ENV HOST=0.0.0.0 \
     PORT=8080 \
-    DATA_DIR=/data
+    DATA_DIR=/data \
+    WEB_DIST_DIR=/app/web/dist
 
 VOLUME ["/data"]
 EXPOSE 8080

@@ -1230,9 +1230,10 @@ fn link_internal(
                         ),
                     });
                 }
-            } else if only_transitions_for_entities
-                .is_none_or(|allowed| allowed.contains(&(cname.clone(), ename.clone())))
-            {
+            } else {
+                // Fast deterministic FSM inference (~<1ms/entity) so even untouched entities
+                // in PR base snapshots have complete lifecycle transitions without adding
+                // symbolic-exploration latency or spurious diff noise (identical on base & head).
                 ent.event_order = event_order::infer_event_order(ent);
             }
 
