@@ -1,0 +1,136 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web UI bundle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  build:
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            asset: archetype-linux-x86_64.tar.gz
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            asset: archetype-linux-arm64.tar.gz
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            asset: archetype-darwin-arm64.tar.gz
+            musl: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            asset: archetype-darwin-x86_64.tar.gz
+            musl: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools (Linux static builds)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Download web-dist bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Build release binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p archetype-server -p archetype
+
+      - name: Package tarball
+        run: |
+          set -euo pipefail
+          STAGE=$(mktemp -d)
+          cp "target/${{ matrix.target }}/release/archetype-server" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/archetype" "$STAGE/"
+          mkdir -p "$STAGE/web"
+          cp -R web/dist "$STAGE/web/dist"
+          chmod +x "$STAGE/archetype-server" "$STAGE/archetype"
+          file "$STAGE/archetype-server"
+          tar -czf "${{ matrix.asset }}" -C "$STAGE" archetype-server archetype web
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ matrix.asset }}
+          retention-days: 1
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum archetype-*.tar.gz > checksums.txt
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/archetype-*.tar.gz dist/checksums.txt \
+            --title "Archetype $TAG" \
+            --generate-notes \
+            --latest || \
+          gh release upload "$TAG" dist/archetype-*.tar.gz dist/checksums.txt --clobber

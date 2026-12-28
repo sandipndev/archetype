@@ -68,6 +68,11 @@ async fn main() -> Result<()> {
         .or_else(|| {
             let p = PathBuf::from("web/dist");
             p.join("index.html").exists().then_some(p)
+        })
+        .or_else(|| {
+            let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+            let p = exe_dir.join("web/dist");
+            p.join("index.html").exists().then_some(p)
         });
 
     let store = Arc::new(Store::new(data_dir.clone(), gh_auth, public_url)?);
