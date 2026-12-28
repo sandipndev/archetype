@@ -18,7 +18,17 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::*;
 
-const STEP_BUDGET: usize = 250_000_000;
+const DEFAULT_STEP_BUDGET: usize = 15_000_000;
+
+fn step_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("ARCHETYPE_STEP_BUDGET")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_STEP_BUDGET)
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct EntityTarget {
@@ -2211,7 +2221,7 @@ impl Run<'_> {
         {
             let mut b = self.budget.borrow_mut();
             *b = b.saturating_add(1);
-            if *b > STEP_BUDGET {
+            if *b > step_budget() {
                 self.over = true;
                 return Err(Ctl::Stop);
             }
@@ -3424,7 +3434,7 @@ fn analyze_entity(k: &Krate, target: &EntityTarget) -> TransitionAnalysis {
         .collect();
 
     while let Some(i) = queue.pop_front() {
-        if *budget.borrow() > STEP_BUDGET {
+        if *budget.borrow() > step_budget() {
             capped = true;
             break;
         }
