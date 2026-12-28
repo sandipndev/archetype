@@ -1,6 +1,9 @@
 target/
 .git/
 .domain/
+.ovis/
 data/
 domain-atlas.zip
 *.html
+web/node_modules/
+web/dist/
