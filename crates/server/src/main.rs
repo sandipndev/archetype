@@ -278,7 +278,7 @@ impl Item {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
 
-        // 3. MCP compile_review using explicit base_ref + head_ref on local sample repo
+        // 3. MCP compile_business_diff using explicit base_ref + head_ref on local sample repo
         let (st, rev) = send_json(
             &app,
             Method::POST,
@@ -288,7 +288,7 @@ impl Item {
                 "id": 3,
                 "method": "tools/call",
                 "params": {
-                    "name": "compile_review",
+                    "name": "compile_business_diff",
                     "arguments": {
                         "url": repo_dir.to_string_lossy(),
                         "base_ref": "HEAD~1",
@@ -303,14 +303,14 @@ impl Item {
         let text = rev["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("feat: add weight to Item"), "{text}");
         assert!(text.contains("BREAKING_EVENT_SCHEMA_NO_MIGRATION"), "{text}");
-        let review_id = text
+        let diff_id = text
             .lines()
-            .find_map(|l| l.strip_prefix("review_id: "))
+            .find_map(|l| l.strip_prefix("diff_id: "))
             .unwrap()
             .trim()
             .to_string();
 
-        // 3b. MCP progressive disclosure: pillar-filtered diffs, flow diff, list & batched read_review_files
+        // 3b. MCP progressive disclosure: pillar-filtered diffs, flow diff, list & batched read_business_context
         let (st, diff_resp) = send_json(
             &app,
             Method::POST,
@@ -320,8 +320,8 @@ impl Item {
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "get_review",
-                    "arguments": { "review_id": &review_id, "section": "diffs", "pillar": "entities" }
+                    "name": "get_business_diff",
+                    "arguments": { "diff_id": &diff_id, "section": "diffs", "pillar": "entities" }
                 }
             })),
         )
@@ -338,8 +338,8 @@ impl Item {
                 "id": 5,
                 "method": "tools/call",
                 "params": {
-                    "name": "get_flow_diff",
-                    "arguments": { "review_id": &review_id }
+                    "name": "get_business_flow_diff",
+                    "arguments": { "diff_id": &diff_id }
                 }
             })),
         )
@@ -356,8 +356,8 @@ impl Item {
                 "id": 6,
                 "method": "tools/call",
                 "params": {
-                    "name": "list_review_files",
-                    "arguments": { "review_id": &review_id, "pillar": "entities" }
+                    "name": "list_business_context",
+                    "arguments": { "diff_id": &diff_id, "pillar": "entities" }
                 }
             })),
         )
@@ -374,8 +374,8 @@ impl Item {
                 "id": 7,
                 "method": "tools/call",
                 "params": {
-                    "name": "read_review_files",
-                    "arguments": { "review_id": &review_id, "paths": ["entities/core-demo/Item.spec"] }
+                    "name": "read_business_context",
+                    "arguments": { "diff_id": &diff_id, "paths": ["entities/core-demo/Item.spec"] }
                 }
             })),
         )

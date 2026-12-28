@@ -13,22 +13,22 @@ use crate::flows::{FlowDiffStatus, FlowGraph};
 use crate::store::{JobKind, JobStatus, Store};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
-/// Specs at or below this size are auto-inlined in `compile_review(detail="overview")`
-/// so small PRs finish in a single round-trip while larger PRs stay compact.
+/// Specs at or below this size are auto-inlined in `compile_business_diff(detail="overview")`
+/// so small diffs finish in a single round-trip while larger diffs stay compact.
 const AUTO_INLINE_SPEC_MAX_BYTES: usize = 3_500;
 
 const MCP_INSTRUCTIONS: &str = "\
-Archetype compiles event-sourced Rust repositories deterministically into a canonical business-domain Intermediate Representation (entities & statecharts, value objects, rejections/faults, services, async jobs, outbox effects, accounting/ledger rules, public events, GraphQL/app flows).
+Archetype deterministically compiles event-sourced Rust codebases into a canonical Business Representation (entities & statecharts, value objects, domain rejections vs faults, services, async jobs, outbox effects, accounting/ledger rules, public events, and API/app execution flows).
 
 STRICT SCOPE — BUSINESS & DOMAIN ANALYSIS ONLY:
-- Use Archetype ONLY to reason about business behavior, domain invariants, state transitions, guards, rejections vs faults, cross-crate workflows, async jobs/effects, accounting/retention rules, and blast radius.
-- Do NOT use Archetype to review syntax, formatting, code style, UI/CSS, helper/adapter internals, or byte-level parsing. Leave implementation details to raw code diffs; treat Omission Radar files strictly as out-of-scope boundaries.
+- Analyze Archetype outputs ONLY to understand business behavior, domain invariants, state transitions, guards, rejections vs faults, cross-crate workflows, async jobs/effects, accounting/retention rules, and blast radius.
+- Do NOT use Archetype for syntax, formatting, code style, UI/CSS, helper/adapter internals, or low-level implementation details. Treat Omission Radar files strictly as out-of-scope boundaries.
 
 PROGRESSIVE DISCLOSURE (MINIMIZE CONTEXT WINDOW USAGE):
-1. Level 1 (Triage): Call `compile_review` with a GitHub PR URL, commit URL, compare URL, OR repo URL + `base_ref` & `head_ref` (branches, tags, or SHAs). By default (`detail=\"overview\"`) it returns only a compact triage overview (Summary, Flow Diff counts, Omission Radar, `web_url`) — auto-inlining full diffs only when tiny.
-2. Level 2 (Targeted Diff): Pull only what changed using `get_review(review_id, section=\"diffs\", pillar=...)`, `get_review(..., section=\"stacks\")`, and/or `get_flow_diff(review_id)` (compact changed edges/hops only).
-3. Level 3 (1-Hop Unchanged Invariants): Only when needed to verify a specific unchanged business invariant, use `list_review_files` and batched `read_review_files(review_id, paths=[...])` directly on `review_id`. Do NOT call `compile_atlas` during a PR/diff review.
-4. Level 4 (Standalone / Citations): Use `compile_atlas` only for standalone repo exploration with no diff, and `lookup_source` only when exact GitHub file:line citations are needed.";
+1. Level 1 (Triage): Call `compile_business_diff` with a GitHub PR URL, commit URL, compare URL, OR repo URL + `base_ref` & `head_ref` (branches, tags, or SHAs). By default (`detail=\"overview\"`) it returns only a compact triage overview (Summary, Flow Diff counts, Omission Radar, `web_url`) — auto-inlining full diffs only when tiny.
+2. Level 2 (Targeted Business Diff): Pull only what changed via `get_business_diff(diff_id, section=\"diffs\", pillar=...)`, `get_business_diff(..., section=\"stacks\")`, and/or `get_business_flow_diff(diff_id)` (compact changed nodes/edges/async hops only).
+3. Level 3 (1-Hop Unchanged Business Context): Only when needed to verify a specific unchanged business invariant, call `list_business_context` + batched `read_business_context(diff_id, paths=[...])` directly on `diff_id`. Do NOT call `compile_business_model` when analyzing a diff.
+4. Level 4 (Standalone / Citations): Use `compile_business_model` only for standalone architecture exploration with no diff, and `lookup_source` only when exact GitHub file:line citations are needed.";
 
 pub fn router() -> Router<Arc<Store>> {
     Router::new().route(
@@ -246,8 +246,8 @@ async fn dispatch_one(
 fn tool_definitions() -> Value {
     json!([
         {
-            "name": "compile_review",
-            "description": "Level 1 (Triage): Compile a business-domain diff for a GitHub PR URL, commit URL, compare URL, OR any two git refs on a repo (`base_ref` + `head_ref` branches/tags/SHAs, or `range`). Returns a compact overview (Summary, Flow Diff stats, Omission Radar, clickable `web_url`) by default to preserve context window; use `get_review` / `get_flow_diff` / `read_review_files` to drill down selectively. Business analysis only.",
+            "name": "compile_business_diff",
+            "description": "Level 1 (Triage): Compile the deterministic business-domain diff for a GitHub PR URL, commit URL, compare URL, OR any two git refs on a repository (`base_ref` + `head_ref` branches/tags/SHAs, or `range`). Returns a compact overview (Summary, Flow Diff counts, Omission Radar, clickable `web_url`) by default to minimize context usage. Business analysis only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -270,11 +270,7 @@ fn tool_definitions() -> Value {
                     "detail": {
                         "type": "string",
                         "enum": ["overview", "full"],
-                        "description": "Response detail level (default: `overview`). `overview` returns compact Summary + Flow Diff stats + Omission Radar (~1-2 KB, auto-inlining full spec only if <=3.5 KB). Pass `full` only when you want the entire review.spec at once."
-                    },
-                    "include_spec": {
-                        "type": "boolean",
-                        "description": "Deprecated alias for `detail`: true => `full`, false => `overview`."
+                        "description": "Response detail level (default: `overview`). `overview` returns compact Summary + Flow Diff stats + Omission Radar (~1-2 KB, auto-inlining full spec only if <=3.5 KB). Pass `full` only when you want the entire compiled diff at once."
                     },
                     "force": {
                         "type": "boolean",
@@ -285,58 +281,58 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "get_review",
-            "description": "Level 2 (Targeted Diff): Fetch a specific section of a compiled business review (`diffs`, `stacks`, `summary`, `radar`, or `all`). Filter `diffs` by `pillar` or `file` to minimize context tokens.",
+            "name": "get_business_diff",
+            "description": "Level 2 (Targeted Business Diff): Fetch a specific section of a compiled business diff (`diffs`, `stacks`, `summary`, `radar`, or `all`). Filter `diffs` by `pillar` or `file` to minimize context tokens.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "review_id": {
+                    "diff_id": {
                         "type": "string",
-                        "description": "The review_id returned by `compile_review` or `list_cached`."
+                        "description": "The `diff_id` returned by `compile_business_diff` or `list_cached`."
                     },
                     "section": {
                         "type": "string",
                         "enum": ["diffs", "stacks", "summary", "radar", "all"],
-                        "description": "Which section of review.spec to return (default: `diffs`)."
+                        "description": "Which section to return (default: `diffs`)."
                     },
                     "pillar": {
                         "type": "string",
                         "enum": ["entities", "db", "accounting", "events", "jobs", "effects", "services", "graphql", "crates"],
-                        "description": "Optional pillar filter when `section` is `diffs` (e.g. `entities`, `services`, `accounting`)."
+                        "description": "Optional domain pillar filter when `section` is `diffs` (e.g. `entities`, `services`, `accounting`)."
                     },
                     "file": {
                         "type": "string",
                         "description": "Optional path substring filter when `section` is `diffs` (e.g. `AltCreditFacilityProposal.spec`)."
                     }
                 },
-                "required": ["review_id"]
+                "required": ["diff_id"]
             }
         },
         {
-            "name": "get_flow_diff",
-            "description": "Level 2 (Flow Graph Diff): Return a compact text summary of ONLY the added, modified, and removed business flow nodes, edges (including async job/outbox hops and emitted events), and affected API/job entrypoints for a review.",
+            "name": "get_business_flow_diff",
+            "description": "Level 2 (Flow Graph Diff): Return a compact text summary of ONLY the added, modified, and removed business flow nodes, edges (including async job/outbox hops and emitted events), and affected API/job entrypoints for a compiled business diff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "review_id": {
+                    "diff_id": {
                         "type": "string",
-                        "description": "The review_id returned by `compile_review`."
+                        "description": "The `diff_id` returned by `compile_business_diff`."
                     },
                     "limit": {
                         "type": "integer",
                         "description": "Max changed nodes/edges to display per group (default: 50, max: 150)."
                     }
                 },
-                "required": ["review_id"]
+                "required": ["diff_id"]
             }
         },
         {
-            "name": "list_review_files",
-            "description": "Level 3 (1-Hop Context Discovery): List unchanged `.spec` files in a review's embedded base snapshot, filtered by pillar, crate_name, or substring. Use this instead of `compile_atlas` during PR reviews.",
+            "name": "list_business_context",
+            "description": "Level 3 (1-Hop Context Discovery): List unchanged business `.spec` files in a compiled diff's embedded base snapshot, filtered by pillar, crate_name, or query. Use this instead of `compile_business_model` when analyzing a diff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "review_id": { "type": "string" },
+                    "diff_id": { "type": "string" },
                     "pillar": {
                         "type": "string",
                         "enum": ["entities", "db", "accounting", "events", "jobs", "effects", "services", "graphql", "crates"]
@@ -344,34 +340,34 @@ fn tool_definitions() -> Value {
                     "crate_name": { "type": "string" },
                     "query": { "type": "string" }
                 },
-                "required": ["review_id"]
+                "required": ["diff_id"]
             }
         },
         {
-            "name": "read_review_files",
-            "description": "Level 3 (Batched 1-Hop Context Read): Read 1 to 8 unchanged `.spec` files from a review's embedded base snapshot in a SINGLE call to verify surrounding business invariants. Prefer batching related paths over multiple calls.",
+            "name": "read_business_context",
+            "description": "Level 3 (Batched 1-Hop Context Read): Read 1 to 8 unchanged business `.spec` files from a compiled diff's base snapshot in a SINGLE call to verify surrounding domain invariants. Prefer batching related paths over multiple calls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "review_id": { "type": "string" },
+                    "diff_id": { "type": "string" },
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
                         "minItems": 1,
                         "maxItems": 8,
-                        "description": "Relative `.spec` paths returned by `list_review_files` (max 8 per batch)."
+                        "description": "Relative `.spec` paths returned by `list_business_context` (max 8 per batch)."
                     },
                     "max_chars_per_file": {
                         "type": "integer",
                         "description": "Optional truncation cap per file to protect context window (default: 8000)."
                     }
                 },
-                "required": ["review_id", "paths"]
+                "required": ["diff_id", "paths"]
             }
         },
         {
-            "name": "compile_atlas",
-            "description": "Level 4 (Standalone Repo Exploration — NOT for PR reviews): Compile a repository snapshot at a branch/tag/SHA when exploring architecture with no diff. For PR/diff reviews, use `compile_review` + `list_review_files` + `read_review_files` instead.",
+            "name": "compile_business_model",
+            "description": "Level 4 (Standalone Repo Exploration — NOT for diffs): Compile the complete canonical business model (`.domain/` specs) of a repository at a branch/tag/SHA when exploring architecture with no diff. For PRs or ref diffs, use `compile_business_diff` + `list_business_context` + `read_business_context` instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -392,12 +388,12 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "list_atlas_files",
-            "description": "Level 4: List `.spec` files inside a standalone compiled Atlas, optionally filtered by pillar, crate_name, or query.",
+            "name": "list_business_specs",
+            "description": "Level 4: List `.spec` files inside a standalone compiled business model (`model_id`), optionally filtered by pillar, crate_name, or query.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "atlas_id": { "type": "string" },
+                    "model_id": { "type": "string" },
                     "pillar": {
                         "type": "string",
                         "enum": ["entities", "db", "accounting", "events", "jobs", "effects", "services", "graphql", "crates"]
@@ -405,29 +401,29 @@ fn tool_definitions() -> Value {
                     "crate_name": { "type": "string" },
                     "query": { "type": "string" }
                 },
-                "required": ["atlas_id"]
+                "required": ["model_id"]
             }
         },
         {
-            "name": "read_atlas_file",
-            "description": "Level 4: Read a single `.spec` file from a standalone compiled Atlas (e.g. `entities/core-credit/CreditFacility.spec`).",
+            "name": "read_business_spec",
+            "description": "Level 4: Read a single `.spec` file from a standalone compiled business model (`model_id`, e.g. `entities/core-credit/CreditFacility.spec`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "atlas_id": { "type": "string" },
-                    "path": { "type": "string", "description": "Relative .spec path returned by `list_atlas_files`." }
+                    "model_id": { "type": "string" },
+                    "path": { "type": "string", "description": "Relative .spec path returned by `list_business_specs`." }
                 },
-                "required": ["atlas_id", "path"]
+                "required": ["model_id", "path"]
             }
         },
         {
             "name": "lookup_source",
-            "description": "Level 4 (Citations Only): Resolve spec nodes/anchors in a compiled atlas or review to exact Rust file:start..end locations and GitHub blob permalinks for citing business findings.",
+            "description": "Level 4 (Citations Only): Resolve business spec nodes/anchors in a compiled business model or business diff to exact Rust file:start..end locations and GitHub blob permalinks for citing business findings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["atlas", "review"] },
-                    "id": { "type": "string", "description": "atlas_id or review_id." },
+                    "kind": { "type": "string", "enum": ["model", "diff"] },
+                    "id": { "type": "string", "description": "`model_id` or `diff_id`." },
                     "query": { "type": "string", "description": "Substring to match against node_id, spec anchor, or Rust file path." },
                     "limit": { "type": "integer", "description": "Max results (default: 15, max: 50)." }
                 },
@@ -436,7 +432,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_cached",
-            "description": "List previously compiled Reviews and Atlases cached on the server in a compact 1-line-per-entry format.",
+            "description": "List previously compiled Business Diffs and Business Models cached on the server in a compact 1-line-per-entry format.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -459,9 +455,21 @@ fn tool_err(msg: impl Into<String>) -> Value {
     })
 }
 
+fn arg_diff_id(args: &Value) -> Option<&str> {
+    args.get("diff_id")
+        .or_else(|| args.get("review_id"))
+        .and_then(|v| v.as_str())
+}
+
+fn arg_model_id(args: &Value) -> Option<&str> {
+    args.get("model_id")
+        .or_else(|| args.get("atlas_id"))
+        .and_then(|v| v.as_str())
+}
+
 async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
     match name {
-        "compile_review" => {
+        "compile_business_diff" | "compile_review" => {
             let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
                 return tool_err("missing required argument `url`");
             };
@@ -509,7 +517,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
             {
                 Ok((meta, cached)) => {
                     let mut out = String::new();
-                    out.push_str(&format!("review_id: {}\n", meta.id));
+                    out.push_str(&format!("diff_id: {}\n", meta.id));
                     out.push_str(&format!(
                         "repo: {}/{} ({}..{})\n",
                         meta.owner,
@@ -528,7 +536,6 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                         cached, meta.compile_ms, meta.has_base
                     ));
 
-                    // Compact 1-line flow diff stats (fast & cached in memory)
                     if let Ok(flow_json) = store.read_review_diff_flows_json(&meta.id).await
                         && let Ok(fg) = serde_json::from_str::<FlowGraph>(&flow_json)
                         && let Some(ds) = fg.diff_summary
@@ -545,7 +552,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                     }
 
                     if let Some(title) = &meta.title {
-                        out.push_str(&format!("\n### PR / Commit Intent\n{title}\n"));
+                        out.push_str(&format!("\n### Change Intent\n{title}\n"));
                         if let Some(body) = &meta.body
                             && !body.trim().is_empty()
                         {
@@ -572,7 +579,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                                     out.push_str(&radar);
                                 }
                                 out.push_str(&format!(
-                                    "\n\n[Progressive disclosure: full review.spec is {} bytes. Drill down selectively via `get_review(review_id=\"{}\", section=\"diffs\", pillar=...)`, `get_review(..., section=\"stacks\")`, `get_flow_diff(review_id=\"{}\")`, or `list_review_files` + `read_review_files`.]\n",
+                                    "\n\n[Progressive disclosure: full business diff is {} bytes. Drill down selectively via `get_business_diff(diff_id=\"{}\", section=\"diffs\", pillar=...)`, `get_business_diff(..., section=\"stacks\")`, `get_business_flow_diff(diff_id=\"{}\")`, or `list_business_context` + `read_business_context`.]\n",
                                     spec.len(),
                                     meta.id,
                                     meta.id
@@ -598,9 +605,9 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                 }
             }
         }
-        "get_review" => {
-            let Some(review_id) = args.get("review_id").and_then(|v| v.as_str()) else {
-                return tool_err("missing required argument `review_id`");
+        "get_business_diff" | "get_review" => {
+            let Some(diff_id) = arg_diff_id(&args) else {
+                return tool_err("missing required argument `diff_id`");
             };
             let section = args
                 .get("section")
@@ -616,7 +623,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            match store.read_review_spec(review_id) {
+            match store.read_review_spec(diff_id) {
                 Ok(spec) => {
                     let sliced = slice_review_section(&spec, section);
                     let out = if section == "diffs" && (pillar.is_some() || file.is_some()) {
@@ -629,36 +636,36 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                 Err(e) => tool_err(format!("{e:#}")),
             }
         }
-        "get_flow_diff" => {
-            let Some(review_id) = args.get("review_id").and_then(|v| v.as_str()) else {
-                return tool_err("missing required argument `review_id`");
+        "get_business_flow_diff" | "get_flow_diff" => {
+            let Some(diff_id) = arg_diff_id(&args) else {
+                return tool_err("missing required argument `diff_id`");
             };
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(50)
                 .clamp(1, 150) as usize;
-            match store.read_review_diff_flows_json(review_id).await {
+            match store.read_review_diff_flows_json(diff_id).await {
                 Ok(raw) => match serde_json::from_str::<FlowGraph>(&raw) {
-                    Ok(fg) => tool_ok(format_compact_flow_diff(review_id, &fg, limit)),
+                    Ok(fg) => tool_ok(format_compact_flow_diff(diff_id, &fg, limit)),
                     Err(e) => tool_err(format!("failed to decode flow diff: {e}")),
                 },
                 Err(e) => tool_err(format!("{e:#}")),
             }
         }
-        "list_review_files" => {
-            let Some(review_id) = args.get("review_id").and_then(|v| v.as_str()) else {
-                return tool_err("missing required argument `review_id`");
+        "list_business_context" | "list_review_files" => {
+            let Some(diff_id) = arg_diff_id(&args) else {
+                return tool_err("missing required argument `diff_id`");
             };
             let pillar = args.get("pillar").and_then(|v| v.as_str());
             let crate_name = args.get("crate_name").and_then(|v| v.as_str());
             let query = args.get("query").and_then(|v| v.as_str());
-            match store.list_review_base_files(review_id, pillar, crate_name, query) {
+            match store.list_review_base_files(diff_id, pillar, crate_name, query) {
                 Ok(files) => {
                     let mut text = format!(
-                        "{} matching base spec file(s) in review {}:\n",
+                        "{} matching base business spec file(s) for {}:\n",
                         files.len(),
-                        review_id
+                        diff_id
                     );
                     for f in files {
                         text.push_str(&f);
@@ -669,9 +676,9 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                 Err(e) => tool_err(format!("{e:#}")),
             }
         }
-        "read_review_files" => {
-            let Some(review_id) = args.get("review_id").and_then(|v| v.as_str()) else {
-                return tool_err("missing required argument `review_id`");
+        "read_business_context" | "read_review_files" => {
+            let Some(diff_id) = arg_diff_id(&args) else {
+                return tool_err("missing required argument `diff_id`");
             };
             let Some(paths_arr) = args.get("paths").and_then(|v| v.as_array()) else {
                 return tool_err("missing required array argument `paths`");
@@ -688,7 +695,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
             for item in paths_arr.iter().take(8) {
                 let Some(path) = item.as_str() else { continue };
                 out.push_str(&format!("=== {path} ===\n"));
-                match store.read_review_base_file(review_id, path) {
+                match store.read_review_base_file(diff_id, path) {
                     Ok(content) => {
                         if content.len() > max_chars {
                             out.push_str(truncate_str(&content, max_chars));
@@ -714,7 +721,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
             }
             tool_ok(out)
         }
-        "compile_atlas" => {
+        "compile_business_model" | "compile_atlas" => {
             let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
                 return tool_err("missing required argument `url`");
             };
@@ -728,7 +735,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
             {
                 Ok((meta, cached)) => {
                     let mut text = format!(
-                        "atlas_id: {}\nrepo: {}/{} @ {} ({})\ncached: {} | compile_ms: {}\nstats: {} files ({} entities, {} values, {} db, {} accounting, {} events, {} jobs, {} effects, {} services, {} graphql; {} KB)\n",
+                        "model_id: {}\nrepo: {}/{} @ {} ({})\ncached: {} | compile_ms: {}\nstats: {} files ({} entities, {} values, {} db, {} accounting, {} events, {} jobs, {} effects, {} services, {} graphql; {} KB)\n",
                         meta.id,
                         meta.owner,
                         meta.repo,
@@ -749,7 +756,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                         meta.stats.total_bytes / 1024,
                     );
                     text.push_str(
-                        "\nUse `list_atlas_files` and `read_atlas_file` with this `atlas_id` to inspect specific domain specs.",
+                        "\nUse `list_business_specs` and `read_business_spec` with this `model_id` to inspect specific domain specs.",
                     );
                     tool_ok(text)
                 }
@@ -766,16 +773,16 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                 }
             }
         }
-        "list_atlas_files" => {
-            let Some(atlas_id) = args.get("atlas_id").and_then(|v| v.as_str()) else {
-                return tool_err("missing required argument `atlas_id`");
+        "list_business_specs" | "list_atlas_files" => {
+            let Some(model_id) = arg_model_id(&args) else {
+                return tool_err("missing required argument `model_id`");
             };
             let pillar = args.get("pillar").and_then(|v| v.as_str());
             let crate_name = args.get("crate_name").and_then(|v| v.as_str());
             let query = args.get("query").and_then(|v| v.as_str());
-            match store.list_atlas_files(atlas_id, pillar, crate_name, query) {
+            match store.list_atlas_files(model_id, pillar, crate_name, query) {
                 Ok(files) => {
-                    let mut text = format!("{} matching file(s) in {}:\n", files.len(), atlas_id);
+                    let mut text = format!("{} matching file(s) in {}:\n", files.len(), model_id);
                     for f in files {
                         text.push_str(&f);
                         text.push('\n');
@@ -785,21 +792,26 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                 Err(e) => tool_err(format!("{e:#}")),
             }
         }
-        "read_atlas_file" => {
-            let Some(atlas_id) = args.get("atlas_id").and_then(|v| v.as_str()) else {
-                return tool_err("missing required argument `atlas_id`");
+        "read_business_spec" | "read_atlas_file" => {
+            let Some(model_id) = arg_model_id(&args) else {
+                return tool_err("missing required argument `model_id`");
             };
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
                 return tool_err("missing required argument `path`");
             };
-            match store.read_atlas_file(atlas_id, path) {
+            match store.read_atlas_file(model_id, path) {
                 Ok(content) => tool_ok(content),
                 Err(e) => tool_err(format!("{e:#}")),
             }
         }
         "lookup_source" => {
-            let Some(kind) = args.get("kind").and_then(|v| v.as_str()) else {
+            let Some(raw_kind) = args.get("kind").and_then(|v| v.as_str()) else {
                 return tool_err("missing required argument `kind`");
+            };
+            let kind = match raw_kind {
+                "model" | "atlas" => "atlas",
+                "diff" | "review" => "review",
+                other => return tool_err(format!("invalid kind `{other}` (expected `model` or `diff`)")),
             };
             let Some(id) = args.get("id").and_then(|v| v.as_str()) else {
                 return tool_err("missing required argument `id`");
@@ -829,7 +841,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
         "list_cached" => {
             let reviews = store.list_reviews();
             let atlases = store.list_atlases();
-            let mut out = format!("Cached Reviews ({}):\n", reviews.len());
+            let mut out = format!("Cached Business Diffs ({}):\n", reviews.len());
             for r in &reviews {
                 let pr = r
                     .pr_number
@@ -846,7 +858,7 @@ async fn call_tool(store: &Arc<Store>, name: &str, args: Value) -> Value {
                     truncate_str(title, 80)
                 ));
             }
-            out.push_str(&format!("\nCached Atlases ({}):\n", atlases.len()));
+            out.push_str(&format!("\nCached Business Models ({}):\n", atlases.len()));
             for a in &atlases {
                 out.push_str(&format!(
                     "- {} ({} files, {} KB)\n",
@@ -913,7 +925,6 @@ fn filter_spec_diffs_section(
             if let Some(p) = current_path.take() {
                 blocks.push((p, std::mem::take(&mut current_buf)));
             }
-            // Format: `### ~~~ entities/core-alt-credit/Foo.spec (+15/-15)`
             let path = rest
                 .split_whitespace()
                 .nth(1)
@@ -959,9 +970,9 @@ fn filter_spec_diffs_section(
     out.trim_end().to_string()
 }
 
-fn format_compact_flow_diff(review_id: &str, fg: &FlowGraph, limit: usize) -> String {
+fn format_compact_flow_diff(diff_id: &str, fg: &FlowGraph, limit: usize) -> String {
     let nodes_by_id: HashMap<&str, _> = fg.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut out = format!("# FLOW DIFF: {review_id}\n");
+    let mut out = format!("# BUSINESS FLOW DIFF: {diff_id}\n");
     if let Some(ds) = &fg.diff_summary {
         out.push_str(&format!(
             "summary: +{} added, ~{} modified, -{} removed nodes | +{} added, -{} removed edges | {} affected entrypoints\n",
@@ -1060,17 +1071,17 @@ fn list_resources(store: &Arc<Store>) -> Vec<Value> {
         let name = r
             .title
             .clone()
-            .unwrap_or_else(|| format!("Review {}", r.id));
+            .unwrap_or_else(|| format!("Business Diff {}", r.id));
         out.push(json!({
-            "uri": format!("archetype://review/{}/spec", r.id),
+            "uri": format!("archetype://diff/{}/spec", r.id),
             "name": name,
             "mimeType": "text/plain"
         }));
     }
     for a in store.list_atlases() {
         out.push(json!({
-            "uri": format!("archetype://atlas/{}/index", a.id),
-            "name": format!("Atlas {}/{} ({})", a.owner, a.repo, a.git_ref),
+            "uri": format!("archetype://model/{}/index", a.id),
+            "name": format!("Business Model {}/{} ({})", a.owner, a.repo, a.git_ref),
             "mimeType": "application/json"
         }));
     }
@@ -1081,7 +1092,9 @@ fn read_resource(store: &Arc<Store>, uri: &str) -> anyhow::Result<Value> {
     let Some(rest) = uri.strip_prefix("archetype://") else {
         anyhow::bail!("unsupported resource URI `{uri}`");
     };
-    if let Some(sub) = rest.strip_prefix("review/")
+    if let Some(sub) = rest
+        .strip_prefix("diff/")
+        .or_else(|| rest.strip_prefix("review/"))
         && let Some((id, kind)) = sub.split_once('/')
     {
         return match kind {
@@ -1097,10 +1110,12 @@ fn read_resource(store: &Arc<Store>, uri: &str) -> anyhow::Result<Value> {
                     "contents": [{ "uri": uri, "mimeType": "application/json", "text": serde_json::to_string_pretty(&val)? }]
                 }))
             }
-            _ => anyhow::bail!("unknown review resource `{kind}`"),
+            _ => anyhow::bail!("unknown business diff resource `{kind}`"),
         };
     }
-    if let Some(sub) = rest.strip_prefix("atlas/")
+    if let Some(sub) = rest
+        .strip_prefix("model/")
+        .or_else(|| rest.strip_prefix("atlas/"))
         && let Some((id, tail)) = sub.split_once('/')
     {
         if tail == "index" {
