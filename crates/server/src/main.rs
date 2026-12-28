@@ -34,7 +34,7 @@ pub fn build_app(store: Arc<Store>, web_dist: Option<PathBuf>) -> Router {
     {
         tracing::info!(dist = %dist.display(), "serving web UI static assets");
         let index = dist.join("index.html");
-        router = router.fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index)));
+        router = router.fallback_service(ServeDir::new(dist).fallback(ServeFile::new(index)));
     }
 
     router
