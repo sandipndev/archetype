@@ -820,24 +820,59 @@ impl GitManager {
                 repo,
                 number,
             } => {
-                let pr = self.fetch_github_pr(&owner, &repo, number).await?;
+                let api_pr = match self.fetch_github_pr(&owner, &repo, number).await {
+                    Ok(pr) => Some(pr),
+                    Err(err) => {
+                        tracing::warn!(
+                            owner,
+                            repo,
+                            number,
+                            error = %err,
+                            "GitHub PR API unavailable; falling back to refs/pull/{number}/head"
+                        );
+                        None
+                    }
+                };
                 let lock = self.lock_for(&format!("{owner}/{repo}")).await;
                 let _guard = lock.lock().await;
                 let mirror = self.ensure_mirror(&owner, &repo).await?;
-                if !self.has_commit(&mirror, &pr.head.sha).await {
-                    let _ = self
-                        .fetch_for_ref(
-                            &owner,
-                            &repo,
-                            &mirror,
-                            &format!("+refs/pull/{number}/head:refs/pull/{number}/head"),
-                        )
-                        .await;
+                let pr_head_ref = format!("refs/pull/{number}/head");
+                let target_rev = if let Some(pr) = api_pr {
                     if !self.has_commit(&mirror, &pr.head.sha).await {
-                        let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.head.sha).await;
+                        let _ = self
+                            .fetch_for_ref(
+                                &owner,
+                                &repo,
+                                &mirror,
+                                &format!("+{pr_head_ref}:{pr_head_ref}"),
+                            )
+                            .await;
+                        if !self.has_commit(&mirror, &pr.head.sha).await {
+                            let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.head.sha).await;
+                        }
                     }
-                }
-                let full_sha = self.resolve_rev(&mirror, &pr.head.sha).await?;
+                    pr.head.sha
+                } else {
+                    self.run_git_network(
+                        &owner,
+                        &repo,
+                        Some(&mirror),
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            "origin",
+                            &format!("+{pr_head_ref}:{pr_head_ref}"),
+                        ],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to fetch {pr_head_ref} for {owner}/{repo}#{number} after GitHub PR API fallback"
+                        )
+                    })?;
+                    pr_head_ref
+                };
+                let full_sha = self.resolve_rev(&mirror, &target_rev).await?;
                 Ok(ResolvedAtlasTarget {
                     repo_path: mirror,
                     github_url: Some(format!("https://github.com/{owner}/{repo}")),
@@ -901,14 +936,93 @@ impl GitManager {
                 repo,
                 number,
             } => {
-                let pr = self.fetch_github_pr(&owner, &repo, number).await?;
+                let api_pr = match self.fetch_github_pr(&owner, &repo, number).await {
+                    Ok(pr) => Some(pr),
+                    Err(err) => {
+                        tracing::warn!(
+                            owner,
+                            repo,
+                            number,
+                            error = %err,
+                            "GitHub PR API unavailable; falling back to git PR refs"
+                        );
+                        None
+                    }
+                };
                 let lock = self.lock_for(&format!("{owner}/{repo}")).await;
                 let _guard = lock.lock().await;
                 let mirror = self.ensure_mirror(&owner, &repo).await?;
+                let pr_head_ref = format!("refs/pull/{number}/head");
 
-                // Ensure both base and head SHAs are present in the bare mirror
-                if !self.has_commit(&mirror, &pr.head.sha).await {
-                    let _ = self
+                if let Some(pr) = api_pr {
+                    // Ensure both base and head SHAs are present in the bare mirror
+                    if !self.has_commit(&mirror, &pr.head.sha).await {
+                        let _ = self
+                            .run_git_network(
+                                &owner,
+                                &repo,
+                                Some(&mirror),
+                                &[
+                                    "fetch",
+                                    "--no-tags",
+                                    "origin",
+                                    &format!("+{pr_head_ref}:{pr_head_ref}"),
+                                ],
+                            )
+                            .await;
+                    }
+                    if !self.has_commit(&mirror, &pr.base.sha).await {
+                        let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.base.sha).await;
+                    }
+                    if !self.has_commit(&mirror, &pr.head.sha).await {
+                        let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.head.sha).await;
+                    }
+
+                    let head_sha = self.resolve_rev(&mirror, &pr.head.sha).await?;
+                    let raw_base = self.resolve_rev(&mirror, &pr.base.sha).await?;
+                    // Use merge-base so PR review shows ONLY the PR's own changes (not unrelated base commits)
+                    let base_sha = self
+                        .run_git_local(&mirror, &["merge-base", &raw_base, &head_sha])
+                        .await
+                        .unwrap_or(raw_base);
+
+                    Ok(ResolvedReviewTarget {
+                        repo_path: mirror,
+                        github_url: pr.html_url.or_else(|| {
+                            Some(format!("https://github.com/{owner}/{repo}/pull/{number}"))
+                        }),
+                        owner,
+                        repo,
+                        base_sha,
+                        head_sha,
+                        pr_number: Some(number),
+                        title: pr.title,
+                        body: pr.body,
+                    })
+                } else {
+                    // Fallback for contents:read-only credentials (e.g. GitOps reader GitHub App):
+                    // resolve head via refs/pull/<n>/head and base via refs/pull/<n>/merge^1 (or default HEAD).
+                    self.run_git_network(
+                        &owner,
+                        &repo,
+                        Some(&mirror),
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            "origin",
+                            &format!("+{pr_head_ref}:{pr_head_ref}"),
+                        ],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to fetch {pr_head_ref} for {owner}/{repo}#{number} after GitHub PR API fallback"
+                        )
+                    })?;
+                    let head_sha = self.resolve_rev(&mirror, &pr_head_ref).await?;
+
+                    let pr_merge_ref = format!("refs/pull/{number}/merge");
+                    let fetched_merge = self
                         .run_git_network(
                             &owner,
                             &repo,
@@ -917,39 +1031,61 @@ impl GitManager {
                                 "fetch",
                                 "--no-tags",
                                 "origin",
-                                &format!("+refs/pull/{number}/head:refs/pull/{number}/head"),
+                                &format!("+{pr_merge_ref}:{pr_merge_ref}"),
                             ],
                         )
-                        .await;
-                }
-                if !self.has_commit(&mirror, &pr.base.sha).await {
-                    let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.base.sha).await;
-                }
-                if !self.has_commit(&mirror, &pr.head.sha).await {
-                    let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.head.sha).await;
-                }
+                        .await
+                        .is_ok();
 
-                let head_sha = self.resolve_rev(&mirror, &pr.head.sha).await?;
-                let raw_base = self.resolve_rev(&mirror, &pr.base.sha).await?;
-                // Use merge-base so PR review shows ONLY the PR's own changes (not unrelated base commits)
-                let base_sha = self
-                    .run_git_local(&mirror, &["merge-base", &raw_base, &head_sha])
-                    .await
-                    .unwrap_or(raw_base);
+                    let base_sha = if fetched_merge
+                        && let Ok(merge_parent1) = self
+                            .run_git_local(
+                                &mirror,
+                                &["rev-parse", "--verify", &format!("{pr_merge_ref}^1^{{commit}}")],
+                            )
+                            .await
+                    {
+                        self.run_git_local(&mirror, &["merge-base", &merge_parent1, &head_sha])
+                            .await
+                            .unwrap_or(merge_parent1)
+                    } else {
+                        let _ = self
+                            .run_git_network(
+                                &owner,
+                                &repo,
+                                Some(&mirror),
+                                &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
+                            )
+                            .await;
+                        match self
+                            .run_git_local(&mirror, &["merge-base", "HEAD", &head_sha])
+                            .await
+                        {
+                            Ok(mb) if mb != head_sha => mb,
+                            _ => self
+                                .resolve_rev(&mirror, &format!("{head_sha}~1"))
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "could not determine base commit for {owner}/{repo}#{number} via git fallback"
+                                    )
+                                })?,
+                        }
+                    };
 
-                Ok(ResolvedReviewTarget {
-                    repo_path: mirror,
-                    github_url: pr
-                        .html_url
-                        .or_else(|| Some(format!("https://github.com/{owner}/{repo}/pull/{number}"))),
-                    owner,
-                    repo,
-                    base_sha,
-                    head_sha,
-                    pr_number: Some(number),
-                    title: pr.title,
-                    body: pr.body,
-                })
+                    let (commit_title, body) = self.commit_title_and_body(&mirror, &head_sha).await;
+                    Ok(ResolvedReviewTarget {
+                        repo_path: mirror,
+                        github_url: Some(format!("https://github.com/{owner}/{repo}/pull/{number}")),
+                        owner,
+                        repo,
+                        base_sha,
+                        head_sha,
+                        pr_number: Some(number),
+                        title: commit_title.or_else(|| Some(format!("PR #{number}"))),
+                        body,
+                    })
+                }
             }
             ParsedTarget::Commit { owner, repo, sha } => {
                 let lock = self.lock_for(&format!("{owner}/{repo}")).await;
