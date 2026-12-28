@@ -128,9 +128,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           gh release create "$TAG" dist/archetype-*.tar.gz dist/checksums.txt \
+            --repo "$REPO" \
             --title "Archetype $TAG" \
             --generate-notes \
             --latest || \
-          gh release upload "$TAG" dist/archetype-*.tar.gz dist/checksums.txt --clobber
+          gh release upload "$TAG" dist/archetype-*.tar.gz dist/checksums.txt --repo "$REPO" --clobber
