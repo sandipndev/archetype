@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use serde::Deserialize;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -257,9 +259,212 @@ fn is_likely_sha(s: &str) -> bool {
     (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+#[derive(Debug, Clone)]
+pub enum GitHubAuthConfig {
+    None,
+    Token(String),
+    App {
+        app_id: String,
+        private_key: String,
+    },
+}
+
+impl GitHubAuthConfig {
+    pub fn from_env() -> Self {
+        if let Some(tok) = std::env::var("GH_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+            .filter(|t| !t.trim().is_empty())
+        {
+            return Self::Token(tok);
+        }
+        if let (Some(app_id), Some(private_key)) = (
+            std::env::var("GH_APP_ID")
+                .ok()
+                .or_else(|| std::env::var("GITHUB_APP_ID").ok())
+                .filter(|s| !s.trim().is_empty()),
+            std::env::var("GH_APP_PRIVATE_KEY")
+                .ok()
+                .or_else(|| std::env::var("GITHUB_APP_PRIVATE_KEY").ok())
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            return Self::App {
+                app_id: app_id.trim().to_string(),
+                private_key,
+            };
+        }
+        Self::None
+    }
+}
+
+struct CachedInstallationToken {
+    token: String,
+    expires_at: Instant,
+}
+
+struct GitHubAppAuth {
+    app_id: String,
+    encoding_key: EncodingKey,
+    installations: Mutex<HashMap<String, u64>>,
+    tokens: Mutex<HashMap<u64, CachedInstallationToken>>,
+}
+
+#[derive(Serialize)]
+struct AppJwtClaims<'a> {
+    iat: i64,
+    exp: i64,
+    iss: &'a str,
+}
+
+#[derive(Deserialize)]
+struct GhInstallationResponse {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct GhAccessTokenResponse {
+    token: String,
+    expires_at: Option<String>,
+}
+
+/// Normalize a GitHub App PEM key passed either raw, with literal `\n`, or base64-encoded.
+fn normalize_pem_key(raw: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.contains("BEGIN") {
+        let unescaped = trimmed.replace("\\n", "\n");
+        return Ok(unescaped.into_bytes());
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .context("GH_APP_PRIVATE_KEY is neither a PEM block nor valid base64")?;
+    Ok(decoded)
+}
+
+impl GitHubAppAuth {
+    fn new(app_id: String, raw_private_key: &str) -> Result<Self> {
+        let pem = normalize_pem_key(raw_private_key)?;
+        let encoding_key = EncodingKey::from_rsa_pem(&pem)
+            .context("failed to parse GH_APP_PRIVATE_KEY as RSA PEM")?;
+        Ok(Self {
+            app_id,
+            encoding_key,
+            installations: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn mint_jwt(&self) -> Result<String> {
+        let now = chrono::Utc::now().timestamp();
+        let claims = AppJwtClaims {
+            iat: now - 60,
+            exp: now + 9 * 60,
+            iss: &self.app_id,
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &self.encoding_key)
+            .context("failed to sign GitHub App JWT")
+    }
+
+    async fn installation_token_for(
+        &self,
+        http: &reqwest::Client,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Option<String>> {
+        let repo_key = format!("{owner}/{repo}");
+        let cached_inst = { self.installations.lock().await.get(&repo_key).copied() };
+
+        let inst_id = if let Some(id) = cached_inst {
+            id
+        } else {
+            let jwt = self.mint_jwt()?;
+            let url = format!("https://api.github.com/repos/{owner}/{repo}/installation");
+            let resp = http
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .with_context(|| format!("GitHub App installation lookup failed for {repo_key}"))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                bail!("GitHub App installation lookup returned {status} for {repo_key}: {body}");
+            }
+            let inst: GhInstallationResponse = resp
+                .json()
+                .await
+                .context("failed to decode GitHub App installation response")?;
+            self.installations.lock().await.insert(repo_key, inst.id);
+            inst.id
+        };
+
+        {
+            let tokens = self.tokens.lock().await;
+            if let Some(entry) = tokens.get(&inst_id)
+                && entry.expires_at > Instant::now() + Duration::from_secs(300)
+            {
+                return Ok(Some(entry.token.clone()));
+            }
+        }
+
+        let jwt = self.mint_jwt()?;
+        let url = format!("https://api.github.com/app/installations/{inst_id}/access_tokens");
+        let resp = http
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .with_context(|| {
+                format!("GitHub App access_tokens request failed for installation {inst_id}")
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("GitHub App access_tokens returned {status} for installation {inst_id}: {body}");
+        }
+        let tok: GhAccessTokenResponse = resp
+            .json()
+            .await
+            .context("failed to decode GitHub App access_tokens response")?;
+
+        let ttl = tok
+            .expires_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|dt| {
+                let secs = (dt.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+                (secs > 60).then_some(Duration::from_secs(secs as u64))
+            })
+            .unwrap_or_else(|| Duration::from_secs(55 * 60));
+
+        let token = tok.token;
+        self.tokens.lock().await.insert(
+            inst_id,
+            CachedInstallationToken {
+                token: token.clone(),
+                expires_at: Instant::now() + ttl,
+            },
+        );
+        Ok(Some(token))
+    }
+}
+
+enum ResolvedGitHubAuth {
+    None,
+    Token(String),
+    App(GitHubAppAuth),
+}
+
 pub struct GitManager {
     repos_dir: PathBuf,
-    gh_token: Option<String>,
+    auth: ResolvedGitHubAuth,
     http: reqwest::Client,
     repo_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -279,21 +484,38 @@ struct GhPrRef {
 }
 
 impl GitManager {
-    pub fn new(repos_dir: PathBuf, gh_token: Option<String>) -> Result<Self> {
+    pub fn new(repos_dir: PathBuf, auth: GitHubAuthConfig) -> Result<Self> {
         std::fs::create_dir_all(&repos_dir)?;
         let http = reqwest::Client::builder()
             .user_agent("archetype-server/0.1")
             .build()?;
+        let resolved = match auth {
+            GitHubAuthConfig::None => ResolvedGitHubAuth::None,
+            GitHubAuthConfig::Token(t) if !t.trim().is_empty() => ResolvedGitHubAuth::Token(t),
+            GitHubAuthConfig::Token(_) => ResolvedGitHubAuth::None,
+            GitHubAuthConfig::App {
+                app_id,
+                private_key,
+            } => ResolvedGitHubAuth::App(GitHubAppAuth::new(app_id, &private_key)?),
+        };
         Ok(Self {
             repos_dir,
-            gh_token: gh_token.filter(|t| !t.trim().is_empty()),
+            auth: resolved,
             http,
             repo_locks: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn has_gh_token(&self) -> bool {
-        self.gh_token.is_some()
+        !matches!(self.auth, ResolvedGitHubAuth::None)
+    }
+
+    async fn token_for(&self, owner: &str, repo: &str) -> Result<Option<String>> {
+        match &self.auth {
+            ResolvedGitHubAuth::None => Ok(None),
+            ResolvedGitHubAuth::Token(tok) => Ok(Some(tok.clone())),
+            ResolvedGitHubAuth::App(app) => app.installation_token_for(&self.http, owner, repo).await,
+        }
     }
 
     async fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
@@ -307,31 +529,37 @@ impl GitManager {
         self.repos_dir.join(format!("{owner}__{repo}.git"))
     }
 
-    fn auth_header_value(&self) -> Option<String> {
-        let tok = self.gh_token.as_deref()?;
-        let creds = format!("x-access-token:{tok}");
+    fn auth_header_for(token: &str) -> String {
+        let creds = format!("x-access-token:{token}");
         let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
-        Some(format!("AUTHORIZATION: basic {encoded}"))
+        format!("AUTHORIZATION: basic {encoded}")
     }
 
-    fn redact(&self, text: &str) -> String {
+    fn redact(text: &str, token: Option<&str>) -> String {
         let mut out = text.to_string();
-        if let Some(tok) = &self.gh_token {
+        if let Some(tok) = token {
             out = out.replace(tok, "***");
-        }
-        if let Some(hdr) = self.auth_header_value() {
+            let hdr = Self::auth_header_for(tok);
             out = out.replace(&hdr, "AUTHORIZATION: ***");
         }
         out
     }
 
-    async fn run_git_network(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
+    async fn run_git_network(
+        &self,
+        owner: &str,
+        repo: &str,
+        cwd: Option<&Path>,
+        args: &[&str],
+    ) -> Result<String> {
+        let token = self.token_for(owner, repo).await?;
         let mut cmd = Command::new("git");
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         if let Some(dir) = cwd {
             cmd.arg("-C").arg(dir);
         }
-        if let Some(hdr) = self.auth_header_value() {
+        if let Some(tok) = token.as_deref() {
+            let hdr = Self::auth_header_for(tok);
             cmd.arg("-c")
                 .arg(format!("http.https://github.com/.extraheader={hdr}"));
         }
@@ -341,7 +569,7 @@ impl GitManager {
             .await
             .with_context(|| format!("failed to spawn git {:?}", args))?;
         if !out.status.success() {
-            let stderr = self.redact(&String::from_utf8_lossy(&out.stderr));
+            let stderr = Self::redact(&String::from_utf8_lossy(&out.stderr), token.as_deref());
             bail!("git {:?} failed: {}", args, stderr.trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -378,6 +606,8 @@ impl GitManager {
         tracing::info!(owner, repo, "cloning bare mirror");
         let res = self
             .run_git_network(
+                owner,
+                repo,
                 None,
                 &[
                     "clone",
@@ -425,7 +655,13 @@ impl GitManager {
         bail!("could not resolve git ref `{rev}` in {}", repo_path.display())
     }
 
-    async fn fetch_for_ref(&self, mirror: &Path, target_ref: &str) -> Result<()> {
+    async fn fetch_for_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        mirror: &Path,
+        target_ref: &str,
+    ) -> Result<()> {
         // Try targeted fetch first (works for branches, tags, PR refs, and reachable SHAs on GitHub)
         let refspec = if target_ref.starts_with("refs/") {
             target_ref.to_string()
@@ -435,7 +671,12 @@ impl GitManager {
             format!("+refs/heads/{target_ref}:refs/heads/{target_ref}")
         };
         if self
-            .run_git_network(Some(mirror), &["fetch", "--no-tags", "origin", &refspec])
+            .run_git_network(
+                owner,
+                repo,
+                Some(mirror),
+                &["fetch", "--no-tags", "origin", &refspec],
+            )
             .await
             .is_ok()
         {
@@ -443,6 +684,8 @@ impl GitManager {
         }
         // Fallback: refresh all heads from origin
         self.run_git_network(
+            owner,
+            repo,
             Some(mirror),
             &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
         )
@@ -451,13 +694,14 @@ impl GitManager {
     }
 
     async fn fetch_github_pr(&self, owner: &str, repo: &str, number: u64) -> Result<GhPrResponse> {
+        let token = self.token_for(owner, repo).await?;
         let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{number}");
         let mut req = self
             .http
             .get(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = &self.gh_token {
+        if let Some(tok) = token.as_deref() {
             req = req.bearer_auth(tok);
         }
         let resp = req
@@ -469,7 +713,7 @@ impl GitManager {
             let text = resp.text().await.unwrap_or_default();
             bail!(
                 "GitHub API returned {status} for {owner}/{repo}#{number}: {}",
-                self.redact(&text)
+                Self::redact(&text, token.as_deref())
             );
         }
         let pr: GhPrResponse = resp
@@ -535,12 +779,14 @@ impl GitManager {
                 if wanted == "HEAD" {
                     let _ = self
                         .run_git_network(
+                            &owner,
+                            &repo,
                             Some(&mirror),
                             &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
                         )
                         .await;
                 } else if !is_likely_sha(&wanted) || !self.has_commit(&mirror, &wanted).await {
-                    let _ = self.fetch_for_ref(&mirror, &wanted).await;
+                    let _ = self.fetch_for_ref(&owner, &repo, &mirror, &wanted).await;
                 }
                 let sha = self.resolve_rev(&mirror, &wanted).await?;
                 Ok(ResolvedAtlasTarget {
@@ -557,7 +803,7 @@ impl GitManager {
                 let _guard = lock.lock().await;
                 let mirror = self.ensure_mirror(&owner, &repo).await?;
                 if !self.has_commit(&mirror, &sha).await {
-                    self.fetch_for_ref(&mirror, &sha).await?;
+                    self.fetch_for_ref(&owner, &repo, &mirror, &sha).await?;
                 }
                 let full_sha = self.resolve_rev(&mirror, &sha).await?;
                 Ok(ResolvedAtlasTarget {
@@ -580,10 +826,15 @@ impl GitManager {
                 let mirror = self.ensure_mirror(&owner, &repo).await?;
                 if !self.has_commit(&mirror, &pr.head.sha).await {
                     let _ = self
-                        .fetch_for_ref(&mirror, &format!("+refs/pull/{number}/head:refs/pull/{number}/head"))
+                        .fetch_for_ref(
+                            &owner,
+                            &repo,
+                            &mirror,
+                            &format!("+refs/pull/{number}/head:refs/pull/{number}/head"),
+                        )
                         .await;
                     if !self.has_commit(&mirror, &pr.head.sha).await {
-                        let _ = self.fetch_for_ref(&mirror, &pr.head.sha).await;
+                        let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.head.sha).await;
                     }
                 }
                 let full_sha = self.resolve_rev(&mirror, &pr.head.sha).await?;
@@ -603,7 +854,7 @@ impl GitManager {
                 let _guard = lock.lock().await;
                 let mirror = self.ensure_mirror(&owner, &repo).await?;
                 if !self.has_commit(&mirror, &head).await {
-                    self.fetch_for_ref(&mirror, &head).await?;
+                    self.fetch_for_ref(&owner, &repo, &mirror, &head).await?;
                 }
                 let full_sha = self.resolve_rev(&mirror, &head).await?;
                 Ok(ResolvedAtlasTarget {
@@ -659,6 +910,8 @@ impl GitManager {
                 if !self.has_commit(&mirror, &pr.head.sha).await {
                     let _ = self
                         .run_git_network(
+                            &owner,
+                            &repo,
                             Some(&mirror),
                             &[
                                 "fetch",
@@ -670,10 +923,10 @@ impl GitManager {
                         .await;
                 }
                 if !self.has_commit(&mirror, &pr.base.sha).await {
-                    let _ = self.fetch_for_ref(&mirror, &pr.base.sha).await;
+                    let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.base.sha).await;
                 }
                 if !self.has_commit(&mirror, &pr.head.sha).await {
-                    let _ = self.fetch_for_ref(&mirror, &pr.head.sha).await;
+                    let _ = self.fetch_for_ref(&owner, &repo, &mirror, &pr.head.sha).await;
                 }
 
                 let head_sha = self.resolve_rev(&mirror, &pr.head.sha).await?;
@@ -703,7 +956,7 @@ impl GitManager {
                 let _guard = lock.lock().await;
                 let mirror = self.ensure_mirror(&owner, &repo).await?;
                 if !self.has_commit(&mirror, &sha).await {
-                    self.fetch_for_ref(&mirror, &sha).await?;
+                    self.fetch_for_ref(&owner, &repo, &mirror, &sha).await?;
                 }
                 let head_sha = self.resolve_rev(&mirror, &sha).await?;
                 let base_sha = self
@@ -735,7 +988,7 @@ impl GitManager {
                 let mirror = self.ensure_mirror(&owner, &repo).await?;
                 for r in [&base, &head] {
                     if !is_likely_sha(r) || !self.has_commit(&mirror, r).await {
-                        let _ = self.fetch_for_ref(&mirror, r).await;
+                        let _ = self.fetch_for_ref(&owner, &repo, &mirror, r).await;
                     }
                 }
                 let head_sha = self.resolve_rev(&mirror, &head).await?;
@@ -776,6 +1029,8 @@ impl GitManager {
                     .unwrap_or_else(|| "HEAD~1..HEAD".to_string());
                 let _ = self
                     .run_git_network(
+                        &owner,
+                        &repo,
                         Some(&mirror),
                         &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
                     )
@@ -878,5 +1133,18 @@ mod tests {
                 sha: "df739613cd".into()
             }
         );
+    }
+
+    #[test]
+    fn normalizes_raw_escaped_and_base64_pem_keys() {
+        let raw = "-----BEGIN RSA PRIVATE KEY-----\nLINE1\nLINE2\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(normalize_pem_key(&format!("{raw}\n")).unwrap(), raw.as_bytes());
+
+        let escaped =
+            "-----BEGIN RSA PRIVATE KEY-----\\nLINE1\\nLINE2\\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(normalize_pem_key(escaped).unwrap(), raw.as_bytes());
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        assert_eq!(normalize_pem_key(&b64).unwrap(), raw.as_bytes());
     }
 }

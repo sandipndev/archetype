@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::flow_diff::build_review_flow_diff;
 use crate::flows::{FlowGraph, build_flow_graph};
-use crate::github::{GitManager, ResolvedReviewTarget};
+use crate::github::{GitHubAuthConfig, GitManager, ResolvedReviewTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtlasMeta {
@@ -178,7 +178,7 @@ pub struct Store {
 impl Store {
     pub fn new(
         data_dir: PathBuf,
-        gh_token: Option<String>,
+        gh_auth: GitHubAuthConfig,
         public_url: Option<String>,
     ) -> Result<Self> {
         let repos_dir = data_dir.join("repos");
@@ -186,7 +186,7 @@ impl Store {
         let reviews_dir = data_dir.join("reviews");
         std::fs::create_dir_all(&atlases_dir)?;
         std::fs::create_dir_all(&reviews_dir)?;
-        let git = Arc::new(GitManager::new(repos_dir, gh_token)?);
+        let git = Arc::new(GitManager::new(repos_dir, gh_auth)?);
         Ok(Self {
             git,
             atlases_dir,

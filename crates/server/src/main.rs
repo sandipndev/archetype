@@ -16,6 +16,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
+use crate::github::GitHubAuthConfig;
 use crate::store::Store;
 
 pub fn build_app(store: Arc<Store>, web_dist: Option<PathBuf>) -> Router {
@@ -59,9 +60,7 @@ async fn main() -> Result<()> {
     let data_dir = PathBuf::from(
         std::env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()),
     );
-    let gh_token = std::env::var("GH_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("GITHUB_TOKEN").ok());
+    let gh_auth = GitHubAuthConfig::from_env();
     let public_url = std::env::var("PUBLIC_URL").ok();
     let web_dist = std::env::var("WEB_DIST_DIR")
         .ok()
@@ -71,7 +70,7 @@ async fn main() -> Result<()> {
             p.join("index.html").exists().then_some(p)
         });
 
-    let store = Arc::new(Store::new(data_dir.clone(), gh_token, public_url)?);
+    let store = Arc::new(Store::new(data_dir.clone(), gh_auth, public_url)?);
     let app = build_app(Arc::clone(&store), web_dist);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
@@ -245,7 +244,7 @@ impl Item {
         let data_dir = base.join("data");
         make_sample_repo(&repo_dir);
 
-        let store = Arc::new(Store::new(data_dir, None, None).unwrap());
+        let store = Arc::new(Store::new(data_dir, GitHubAuthConfig::None, None).unwrap());
         let app = build_app(store, None);
 
         // 1. Health check
