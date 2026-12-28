@@ -655,6 +655,38 @@ impl GitManager {
         bail!("could not resolve git ref `{rev}` in {}", repo_path.display())
     }
 
+    async fn fetch_default_branch(&self, owner: &str, repo: &str, mirror: &Path) -> Result<()> {
+        let head_ref = self
+            .run_git_local(mirror, &["symbolic-ref", "HEAD"])
+            .await
+            .ok()
+            .filter(|r| r.starts_with("refs/heads/"))
+            .unwrap_or_else(|| "refs/heads/main".to_string());
+        let refspec = format!("+{head_ref}:{head_ref}");
+        if self
+            .run_git_network(owner, repo, Some(mirror), &["fetch", "--no-tags", "origin", &refspec])
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Fallback to common default branch names if HEAD symbolic-ref differed
+        for fallback in ["refs/heads/main", "refs/heads/master"] {
+            if fallback == head_ref {
+                continue;
+            }
+            let spec = format!("+{fallback}:{fallback}");
+            if self
+                .run_git_network(owner, repo, Some(mirror), &["fetch", "--no-tags", "origin", &spec])
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     async fn fetch_for_ref(
         &self,
         owner: &str,
@@ -662,35 +694,43 @@ impl GitManager {
         mirror: &Path,
         target_ref: &str,
     ) -> Result<()> {
-        // Try targeted fetch first (works for branches, tags, PR refs, and reachable SHAs on GitHub)
-        let refspec = if target_ref.starts_with("refs/") {
-            target_ref.to_string()
-        } else if is_likely_sha(target_ref) {
-            target_ref.to_string()
-        } else {
-            format!("+refs/heads/{target_ref}:refs/heads/{target_ref}")
-        };
-        if self
-            .run_git_network(
-                owner,
-                repo,
-                Some(mirror),
-                &["fetch", "--no-tags", "origin", &refspec],
-            )
-            .await
-            .is_ok()
-        {
-            return Ok(());
+        // Strip ~N / ^N revision suffixes when fetching the underlying ref name.
+        let base_ref = target_ref
+            .split(['~', '^'])
+            .next()
+            .unwrap_or(target_ref)
+            .trim();
+        if base_ref.is_empty() || base_ref == "HEAD" {
+            return self.fetch_default_branch(owner, repo, mirror).await;
         }
-        // Fallback: refresh all heads from origin
-        self.run_git_network(
-            owner,
-            repo,
-            Some(mirror),
-            &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
-        )
-        .await?;
-        Ok(())
+        // Try targeted fetch first (works for branches, tags, PR refs, and reachable SHAs on GitHub)
+        let candidates: Vec<String> = if base_ref.starts_with("refs/") {
+            vec![base_ref.to_string()]
+        } else if is_likely_sha(base_ref) {
+            vec![base_ref.to_string()]
+        } else {
+            vec![
+                format!("+refs/heads/{base_ref}:refs/heads/{base_ref}"),
+                format!("+refs/tags/{base_ref}:refs/tags/{base_ref}"),
+                base_ref.to_string(),
+            ]
+        };
+        for refspec in candidates {
+            if self
+                .run_git_network(
+                    owner,
+                    repo,
+                    Some(mirror),
+                    &["fetch", "--no-tags", "origin", &refspec],
+                )
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        // Never fetch `+refs/heads/*:refs/heads/*` on huge monorepos — refresh only the default branch.
+        self.fetch_default_branch(owner, repo, mirror).await
     }
 
     async fn fetch_github_pr(&self, owner: &str, repo: &str, number: u64) -> Result<GhPrResponse> {
@@ -777,14 +817,7 @@ impl GitManager {
                     .or(git_ref)
                     .unwrap_or_else(|| "HEAD".to_string());
                 if wanted == "HEAD" {
-                    let _ = self
-                        .run_git_network(
-                            &owner,
-                            &repo,
-                            Some(&mirror),
-                            &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
-                        )
-                        .await;
+                    let _ = self.fetch_default_branch(&owner, &repo, &mirror).await;
                 } else if !is_likely_sha(&wanted) || !self.has_commit(&mirror, &wanted).await {
                     let _ = self.fetch_for_ref(&owner, &repo, &mirror, &wanted).await;
                 }
@@ -1049,14 +1082,7 @@ impl GitManager {
                             .await
                             .unwrap_or(merge_parent1)
                     } else {
-                        let _ = self
-                            .run_git_network(
-                                &owner,
-                                &repo,
-                                Some(&mirror),
-                                &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
-                            )
-                            .await;
+                        let _ = self.fetch_default_branch(&owner, &repo, &mirror).await;
                         match self
                             .run_git_local(&mirror, &["merge-base", "HEAD", &head_sha])
                             .await
@@ -1163,14 +1189,15 @@ impl GitManager {
                     .map(|s| s.to_string())
                     .or_else(|| git_ref.map(|r| format!("{r}~1..{r}")))
                     .unwrap_or_else(|| "HEAD~1..HEAD".to_string());
-                let _ = self
-                    .run_git_network(
-                        &owner,
-                        &repo,
-                        Some(&mirror),
-                        &["fetch", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
-                    )
-                    .await;
+                if let Some((b, h)) = range.split_once("...").or_else(|| range.split_once("..")) {
+                    for r in [b.trim(), h.trim()] {
+                        if !r.is_empty() && (!is_likely_sha(r) || !self.has_commit(&mirror, r).await) {
+                            let _ = self.fetch_for_ref(&owner, &repo, &mirror, r).await;
+                        }
+                    }
+                } else {
+                    let _ = self.fetch_default_branch(&owner, &repo, &mirror).await;
+                }
                 let (base_sha, head_sha) = self.resolve_range(&mirror, &range).await?;
                 let (title, body) = self.commit_title_and_body(&mirror, &head_sha).await;
                 Ok(ResolvedReviewTarget {

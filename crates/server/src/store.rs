@@ -463,38 +463,24 @@ impl Store {
         query: Option<&str>,
     ) -> Result<Vec<String>> {
         let idx = self.read_atlas_index(id)?;
-        let files_obj = idx
-            .get("files")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| anyhow!("malformed index.json for atlas `{id}`"))?;
-        let mut out = Vec::new();
-        let q_lower = query.map(|q| q.to_ascii_lowercase());
-        for (p, arr) in files_obj {
-            if let Some(want_p) = pillar
-                && p != want_p
-            {
-                continue;
-            }
-            if let Some(list) = arr.as_array() {
-                for item in list {
-                    let Some(path) = item.as_str() else { continue };
-                    if let Some(cn) = crate_name
-                        && !path.contains(&format!("/{cn}/"))
-                        && !path.ends_with(&format!("/{cn}.spec"))
-                    {
-                        continue;
-                    }
-                    if let Some(ql) = &q_lower
-                        && !path.to_ascii_lowercase().contains(ql)
-                    {
-                        continue;
-                    }
-                    out.push(path.to_string());
-                }
-            }
-        }
-        out.sort();
-        Ok(out)
+        filter_index_files(&idx, id, pillar, crate_name, query)
+    }
+
+    pub fn list_review_base_files(
+        &self,
+        id: &str,
+        pillar: Option<&str>,
+        crate_name: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let (_, idx) = self.read_review_base_index(id)?;
+        filter_index_files(&idx, id, pillar, crate_name, query)
+    }
+
+    pub fn review_web_url(&self, review_id: &str) -> Option<String> {
+        self.public_url
+            .as_deref()
+            .map(|base| format!("{}/reviews/{review_id}", base.trim_end_matches('/')))
     }
 
     pub fn read_review_meta(&self, id: &str) -> Result<ReviewMeta> {
@@ -963,5 +949,46 @@ pub fn safe_join_relative(root: &Path, rel: &str) -> Result<PathBuf> {
             _ => bail!("invalid relative path `{rel}`"),
         }
     }
+    Ok(out)
+}
+
+fn filter_index_files(
+    idx: &serde_json::Value,
+    id: &str,
+    pillar: Option<&str>,
+    crate_name: Option<&str>,
+    query: Option<&str>,
+) -> Result<Vec<String>> {
+    let files_obj = idx
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("malformed index.json for `{id}`"))?;
+    let mut out = Vec::new();
+    let q_lower = query.map(|q| q.to_ascii_lowercase());
+    for (p, arr) in files_obj {
+        if let Some(want_p) = pillar
+            && p != want_p
+        {
+            continue;
+        }
+        if let Some(list) = arr.as_array() {
+            for item in list {
+                let Some(path) = item.as_str() else { continue };
+                if let Some(cn) = crate_name
+                    && !path.contains(&format!("/{cn}/"))
+                    && !path.ends_with(&format!("/{cn}.spec"))
+                {
+                    continue;
+                }
+                if let Some(ql) = &q_lower
+                    && !path.to_ascii_lowercase().contains(ql)
+                {
+                    continue;
+                }
+                out.push(path.to_string());
+            }
+        }
+    }
+    out.sort();
     Ok(out)
 }

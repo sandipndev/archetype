@@ -276,9 +276,9 @@ impl Item {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
 
-        // 3. MCP compile_review on local sample repo
+        // 3. MCP compile_review using explicit base_ref + head_ref on local sample repo
         let (st, rev) = send_json(
             &app,
             Method::POST,
@@ -291,7 +291,8 @@ impl Item {
                     "name": "compile_review",
                     "arguments": {
                         "url": repo_dir.to_string_lossy(),
-                        "range": "HEAD~1..HEAD"
+                        "base_ref": "HEAD~1",
+                        "head_ref": "HEAD"
                     }
                 }
             })),
@@ -302,6 +303,85 @@ impl Item {
         let text = rev["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("feat: add weight to Item"), "{text}");
         assert!(text.contains("BREAKING_EVENT_SCHEMA_NO_MIGRATION"), "{text}");
+        let review_id = text
+            .lines()
+            .find_map(|l| l.strip_prefix("review_id: "))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // 3b. MCP progressive disclosure: pillar-filtered diffs, flow diff, list & batched read_review_files
+        let (st, diff_resp) = send_json(
+            &app,
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_review",
+                    "arguments": { "review_id": &review_id, "section": "diffs", "pillar": "entities" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(diff_resp["result"]["content"][0]["text"].as_str().unwrap().contains("Item.spec"));
+
+        let (st, flow_resp) = send_json(
+            &app,
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_flow_diff",
+                    "arguments": { "review_id": &review_id }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(flow_resp["result"]["isError"], false);
+
+        let (st, list_resp) = send_json(
+            &app,
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_review_files",
+                    "arguments": { "review_id": &review_id, "pillar": "entities" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(list_resp["result"]["content"][0]["text"].as_str().unwrap().contains("entities/core-demo/Item.spec"));
+
+        let (st, read_resp) = send_json(
+            &app,
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_review_files",
+                    "arguments": { "review_id": &review_id, "paths": ["entities/core-demo/Item.spec"] }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(read_resp["result"]["content"][0]["text"].as_str().unwrap().contains("entity Item"));
 
         // 4. REST compile_atlas + read file + history
         let (st, atlas_resp) = send_json(
