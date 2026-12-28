@@ -18,10 +18,12 @@ import { Route as ReviewsReviewIdLayoutRouteImport } from './../routes/reviews/$
 import { Route as AtlasesAtlasIdPageRouteImport } from './../routes/atlases/$atlasId/page'
 import { Route as ReviewsReviewIdPageRouteImport } from './../routes/reviews/$reviewId/page'
 import { Route as AtlasesAtlasIdCratesPageRouteImport } from './../routes/atlases/$atlasId/crates/page'
+import { Route as AtlasesAtlasIdFlowsPageRouteImport } from './../routes/atlases/$atlasId/flows/page'
 import { Route as AtlasesAtlasIdSpecSplatRouteImport } from './../routes/atlases/$atlasId/spec/$'
 import { Route as ReviewsReviewIdBaseSplatRouteImport } from './../routes/reviews/$reviewId/base/$'
 import { Route as ReviewsReviewIdDiffSplatRouteImport } from './../routes/reviews/$reviewId/diff/$'
 import { Route as ReviewsReviewIdEntitiesPageRouteImport } from './../routes/reviews/$reviewId/entities/page'
+import { Route as ReviewsReviewIdFlowsPageRouteImport } from './../routes/reviews/$reviewId/flows/page'
 import { Route as ReviewsReviewIdRadarPageRouteImport } from './../routes/reviews/$reviewId/radar/page'
 import { Route as ReviewsReviewIdRawPageRouteImport } from './../routes/reviews/$reviewId/raw/page'
 import { Route as ReviewsReviewIdStacksPageRouteImport } from './../routes/reviews/$reviewId/stacks/page'
@@ -72,6 +74,11 @@ const AtlasesAtlasIdCratesPageRoute =
     path: '/crates/',
     getParentRoute: () => AtlasesAtlasIdLayoutRoute,
   } as any)
+const AtlasesAtlasIdFlowsPageRoute = AtlasesAtlasIdFlowsPageRouteImport.update({
+  id: '/flows/',
+  path: '/flows/',
+  getParentRoute: () => AtlasesAtlasIdLayoutRoute,
+} as any)
 const AtlasesAtlasIdSpecSplatRoute = AtlasesAtlasIdSpecSplatRouteImport.update({
   id: '/spec/$',
   path: '/spec/$',
@@ -93,6 +100,12 @@ const ReviewsReviewIdEntitiesPageRoute =
   ReviewsReviewIdEntitiesPageRouteImport.update({
     id: '/entities/',
     path: '/entities/',
+    getParentRoute: () => ReviewsReviewIdLayoutRoute,
+  } as any)
+const ReviewsReviewIdFlowsPageRoute =
+  ReviewsReviewIdFlowsPageRouteImport.update({
+    id: '/flows/',
+    path: '/flows/',
     getParentRoute: () => ReviewsReviewIdLayoutRoute,
   } as any)
 const ReviewsReviewIdRadarPageRoute =
@@ -126,7 +139,9 @@ export interface FileRoutesByFullPath {
   '/reviews/$reviewId/base/$': typeof ReviewsReviewIdBaseSplatRoute
   '/reviews/$reviewId/diff/$': typeof ReviewsReviewIdDiffSplatRoute
   '/atlases/$atlasId/crates/': typeof AtlasesAtlasIdCratesPageRoute
+  '/atlases/$atlasId/flows/': typeof AtlasesAtlasIdFlowsPageRoute
   '/reviews/$reviewId/entities/': typeof ReviewsReviewIdEntitiesPageRoute
+  '/reviews/$reviewId/flows/': typeof ReviewsReviewIdFlowsPageRoute
   '/reviews/$reviewId/radar/': typeof ReviewsReviewIdRadarPageRoute
   '/reviews/$reviewId/raw/': typeof ReviewsReviewIdRawPageRoute
   '/reviews/$reviewId/stacks/': typeof ReviewsReviewIdStacksPageRoute
@@ -142,7 +157,9 @@ export interface FileRoutesByTo {
   '/reviews/$reviewId/base/$': typeof ReviewsReviewIdBaseSplatRoute
   '/reviews/$reviewId/diff/$': typeof ReviewsReviewIdDiffSplatRoute
   '/atlases/$atlasId/crates': typeof AtlasesAtlasIdCratesPageRoute
+  '/atlases/$atlasId/flows': typeof AtlasesAtlasIdFlowsPageRoute
   '/reviews/$reviewId/entities': typeof ReviewsReviewIdEntitiesPageRoute
+  '/reviews/$reviewId/flows': typeof ReviewsReviewIdFlowsPageRoute
   '/reviews/$reviewId/radar': typeof ReviewsReviewIdRadarPageRoute
   '/reviews/$reviewId/raw': typeof ReviewsReviewIdRawPageRoute
   '/reviews/$reviewId/stacks': typeof ReviewsReviewIdStacksPageRoute
@@ -161,7 +178,9 @@ export interface FileRoutesById {
   '/reviews/$reviewId/base/$': typeof ReviewsReviewIdBaseSplatRoute
   '/reviews/$reviewId/diff/$': typeof ReviewsReviewIdDiffSplatRoute
   '/atlases/$atlasId/crates/': typeof AtlasesAtlasIdCratesPageRoute
+  '/atlases/$atlasId/flows/': typeof AtlasesAtlasIdFlowsPageRoute
   '/reviews/$reviewId/entities/': typeof ReviewsReviewIdEntitiesPageRoute
+  '/reviews/$reviewId/flows/': typeof ReviewsReviewIdFlowsPageRoute
   '/reviews/$reviewId/radar/': typeof ReviewsReviewIdRadarPageRoute
   '/reviews/$reviewId/raw/': typeof ReviewsReviewIdRawPageRoute
   '/reviews/$reviewId/stacks/': typeof ReviewsReviewIdStacksPageRoute
@@ -181,7 +200,9 @@ export interface FileRouteTypes {
     | '/reviews/$reviewId/base/$'
     | '/reviews/$reviewId/diff/$'
     | '/atlases/$atlasId/crates/'
+    | '/atlases/$atlasId/flows/'
     | '/reviews/$reviewId/entities/'
+    | '/reviews/$reviewId/flows/'
     | '/reviews/$reviewId/radar/'
     | '/reviews/$reviewId/raw/'
     | '/reviews/$reviewId/stacks/'
@@ -197,7 +218,9 @@ export interface FileRouteTypes {
     | '/reviews/$reviewId/base/$'
     | '/reviews/$reviewId/diff/$'
     | '/atlases/$atlasId/crates'
+    | '/atlases/$atlasId/flows'
     | '/reviews/$reviewId/entities'
+    | '/reviews/$reviewId/flows'
     | '/reviews/$reviewId/radar'
     | '/reviews/$reviewId/raw'
     | '/reviews/$reviewId/stacks'
@@ -215,7 +238,9 @@ export interface FileRouteTypes {
     | '/reviews/$reviewId/base/$'
     | '/reviews/$reviewId/diff/$'
     | '/atlases/$atlasId/crates/'
+    | '/atlases/$atlasId/flows/'
     | '/reviews/$reviewId/entities/'
+    | '/reviews/$reviewId/flows/'
     | '/reviews/$reviewId/radar/'
     | '/reviews/$reviewId/raw/'
     | '/reviews/$reviewId/stacks/'
@@ -295,6 +320,13 @@ declare module '@tanstack/solid-router' {
       preLoaderRoute: typeof AtlasesAtlasIdCratesPageRouteImport
       parentRoute: typeof AtlasesAtlasIdLayoutRoute
     }
+    '/atlases/$atlasId/flows/': {
+      id: '/atlases/$atlasId/flows/'
+      path: '/flows'
+      fullPath: '/atlases/$atlasId/flows/'
+      preLoaderRoute: typeof AtlasesAtlasIdFlowsPageRouteImport
+      parentRoute: typeof AtlasesAtlasIdLayoutRoute
+    }
     '/atlases/$atlasId/spec/$': {
       id: '/atlases/$atlasId/spec/$'
       path: '/spec/$'
@@ -321,6 +353,13 @@ declare module '@tanstack/solid-router' {
       path: '/entities'
       fullPath: '/reviews/$reviewId/entities/'
       preLoaderRoute: typeof ReviewsReviewIdEntitiesPageRouteImport
+      parentRoute: typeof ReviewsReviewIdLayoutRoute
+    }
+    '/reviews/$reviewId/flows/': {
+      id: '/reviews/$reviewId/flows/'
+      path: '/flows'
+      fullPath: '/reviews/$reviewId/flows/'
+      preLoaderRoute: typeof ReviewsReviewIdFlowsPageRouteImport
       parentRoute: typeof ReviewsReviewIdLayoutRoute
     }
     '/reviews/$reviewId/radar/': {
@@ -351,12 +390,14 @@ interface AtlasesAtlasIdLayoutRouteChildren {
   AtlasesAtlasIdPageRoute: typeof AtlasesAtlasIdPageRoute
   AtlasesAtlasIdSpecSplatRoute: typeof AtlasesAtlasIdSpecSplatRoute
   AtlasesAtlasIdCratesPageRoute: typeof AtlasesAtlasIdCratesPageRoute
+  AtlasesAtlasIdFlowsPageRoute: typeof AtlasesAtlasIdFlowsPageRoute
 }
 
 const AtlasesAtlasIdLayoutRouteChildren: AtlasesAtlasIdLayoutRouteChildren = {
   AtlasesAtlasIdPageRoute: AtlasesAtlasIdPageRoute,
   AtlasesAtlasIdSpecSplatRoute: AtlasesAtlasIdSpecSplatRoute,
   AtlasesAtlasIdCratesPageRoute: AtlasesAtlasIdCratesPageRoute,
+  AtlasesAtlasIdFlowsPageRoute: AtlasesAtlasIdFlowsPageRoute,
 }
 
 const AtlasesAtlasIdLayoutRouteWithChildren =
@@ -367,6 +408,7 @@ interface ReviewsReviewIdLayoutRouteChildren {
   ReviewsReviewIdBaseSplatRoute: typeof ReviewsReviewIdBaseSplatRoute
   ReviewsReviewIdDiffSplatRoute: typeof ReviewsReviewIdDiffSplatRoute
   ReviewsReviewIdEntitiesPageRoute: typeof ReviewsReviewIdEntitiesPageRoute
+  ReviewsReviewIdFlowsPageRoute: typeof ReviewsReviewIdFlowsPageRoute
   ReviewsReviewIdRadarPageRoute: typeof ReviewsReviewIdRadarPageRoute
   ReviewsReviewIdRawPageRoute: typeof ReviewsReviewIdRawPageRoute
   ReviewsReviewIdStacksPageRoute: typeof ReviewsReviewIdStacksPageRoute
@@ -377,6 +419,7 @@ const ReviewsReviewIdLayoutRouteChildren: ReviewsReviewIdLayoutRouteChildren = {
   ReviewsReviewIdBaseSplatRoute: ReviewsReviewIdBaseSplatRoute,
   ReviewsReviewIdDiffSplatRoute: ReviewsReviewIdDiffSplatRoute,
   ReviewsReviewIdEntitiesPageRoute: ReviewsReviewIdEntitiesPageRoute,
+  ReviewsReviewIdFlowsPageRoute: ReviewsReviewIdFlowsPageRoute,
   ReviewsReviewIdRadarPageRoute: ReviewsReviewIdRadarPageRoute,
   ReviewsReviewIdRawPageRoute: ReviewsReviewIdRawPageRoute,
   ReviewsReviewIdStacksPageRoute: ReviewsReviewIdStacksPageRoute,

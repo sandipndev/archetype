@@ -1,9 +1,9 @@
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import {
   AlertCircle,
   CheckCircle2,
+  GitBranch,
   GitPullRequest,
-  Layers,
   Loader2,
   Play,
   RefreshCw,
@@ -14,49 +14,63 @@ export type CompileMode = "review" | "atlas";
 
 interface CompileFormProps {
   compact?: boolean;
-  defaultMode?: CompileMode;
   onCompiled: (kind: CompileMode, id: string) => void;
   onJobChange?: () => void;
 }
 
-function detectModeFromUrl(raw: string): CompileMode | null {
+interface DetectedTarget {
+  mode: CompileMode;
+  badge: string;
+}
+
+function detectTargetFromUrl(raw: string): DetectedTarget {
   const s = raw.trim();
-  if (!s) return null;
+  if (!s) return { mode: "review", badge: "" };
+
+  const clean = s.split("?")[0] ?? s;
+
+  // PR URL or owner/repo#123
   if (
-    s.includes("/pull/") ||
-    s.includes("/commit/") ||
-    s.includes("/compare/") ||
-    (!s.startsWith("http") && s.includes("#")) ||
-    (!s.startsWith("http") && /@[0-9a-f]{7,40}$/i.test(s))
+    /\/pulls?\/\d+/i.test(clean) ||
+    (!clean.startsWith("http") && /^[^/\s]+\/[^#\s]+#\d+$/.test(clean))
   ) {
-    return "review";
+    return { mode: "review", badge: "PR Diff" };
   }
+
+  // Compare URL or explicit a..b / a...b range
+  if (clean.includes("/compare/") || clean.includes("..")) {
+    return { mode: "review", badge: "Compare Diff" };
+  }
+
+  // Commit URL or owner/repo@<sha>
   if (
-    s.includes("/tree/") ||
-    /^https?:\/\/github\.com\/[^/]+\/[^/]+\/?$/.test(s)
+    /\/commits?\/[0-9a-f]{6,40}/i.test(clean) ||
+    (!clean.startsWith("http") && /@[0-9a-f]{7,40}$/i.test(clean))
   ) {
-    return "atlas";
+    return { mode: "review", badge: "Commit Diff" };
   }
-  return null;
+
+  // Repo / branch / tree URL
+  return { mode: "atlas", badge: "Repo" };
 }
 
 const PHASE_LABELS: Record<JobRecord["status"], string> = {
   queued: "Queued",
-  fetching: "Cloning / fetching from GitHub...",
-  compiling: "Extracting AST & linking domain graph...",
+  fetching: "Fetching from GitHub...",
+  compiling: "Indexing domain architecture & flows...",
   ready: "Ready",
   failed: "Failed",
 };
 
 export function CompileForm(props: CompileFormProps) {
-  const [mode, setMode] = createSignal<CompileMode>(props.defaultMode ?? "review");
   const [url, setUrl] = createSignal("");
-  const [refOrRange, setRefOrRange] = createSignal("");
   const [force, setForce] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
   const [job, setJob] = createSignal<JobRecord | null>(null);
   const [error, setError] = createSignal<string | null>(null);
   const [elapsedSec, setElapsedSec] = createSignal(0);
+
+  const detected = createMemo(() => detectTargetFromUrl(url()));
 
   const isRunning = () => {
     const j = job();
@@ -89,7 +103,7 @@ export function CompileForm(props: CompileFormProps) {
         } else if (updated.status === "failed") {
           window.clearInterval(poll);
           window.clearInterval(tick);
-          setError(updated.error || "Compilation failed");
+          setError(updated.error || "Indexing failed");
           props.onJobChange?.();
         }
       } catch (e) {
@@ -105,25 +119,20 @@ export function CompileForm(props: CompileFormProps) {
     });
   });
 
-  const handleUrlInput = (next: string) => {
-    setUrl(next);
-    const detected = detectModeFromUrl(next);
-    if (detected) setMode(detected);
-  };
-
   const handleSubmit = async (e: SubmitEvent) => {
     e.preventDefault();
     const trimmed = url().trim();
     if (!trimmed || isRunning()) return;
 
+    const target = detectTargetFromUrl(trimmed);
     setError(null);
     setElapsedSec(0);
     setSubmitting(true);
     try {
       const resp =
-        mode() === "review"
-          ? await api.compileReview(trimmed, refOrRange(), force())
-          : await api.compileAtlas(trimmed, refOrRange(), force());
+        target.mode === "review"
+          ? await api.compileReview(trimmed, "", force())
+          : await api.compileAtlas(trimmed, "", force());
       setJob(resp.job);
       props.onJobChange?.();
       if (resp.job.status === "ready" && resp.job.result_id) {
@@ -137,77 +146,42 @@ export function CompileForm(props: CompileFormProps) {
   };
 
   return (
-    <form onSubmit={handleSubmit} class="space-y-3">
-      {/* Mode Switcher */}
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="inline-flex rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-sidebar)] p-0.5 text-[11.5px]">
-          <button
-            type="button"
-            onClick={() => setMode("review")}
-            class={`flex items-center gap-1.5 rounded-[3px] px-2.5 py-1 transition ${
-              mode() === "review"
-                ? "bg-[var(--vscode-accent)] text-white"
-                : "text-[var(--vscode-fg-muted)] hover:text-white"
-            }`}
-          >
-            <GitPullRequest class="h-3 w-3" />
-            <span>PR / Commit</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode("atlas")}
-            class={`flex items-center gap-1.5 rounded-[3px] px-2.5 py-1 transition ${
-              mode() === "atlas"
-                ? "bg-[var(--vscode-accent)] text-white"
-                : "text-[var(--vscode-fg-muted)] hover:text-white"
-            }`}
-          >
-            <Layers class="h-3 w-3" />
-            <span>Repo / Commit</span>
-          </button>
+    <form onSubmit={handleSubmit} class="space-y-2.5">
+      {/* Unified Link Input */}
+      <div class={props.compact ? "space-y-2" : "flex flex-col gap-2 sm:flex-row"}>
+        <div class="relative min-w-0 flex-1">
+          <input
+            type="text"
+            value={url()}
+            onInput={(e) => setUrl(e.currentTarget.value)}
+            placeholder="Paste GitHub PR, commit, compare, or repo link..."
+            disabled={isRunning()}
+            class="w-full rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-input)] py-1.5 pr-24 pl-2.5 font-mono text-[12px] text-[var(--vscode-fg-bright)] placeholder-[var(--vscode-fg-muted)] outline-none focus:border-[var(--vscode-accent)] disabled:opacity-50"
+          />
+          <Show when={detected().badge}>
+            <span
+              class={`pointer-events-none absolute top-1/2 right-2 inline-flex -translate-y-1/2 items-center gap-1 rounded px-1.5 py-[1px] font-mono text-[10px] font-medium ${
+                detected().mode === "review"
+                  ? "bg-[#893ca8]/25 text-[#d89ce0]"
+                  : "bg-[#007acc]/25 text-[#75beff]"
+              }`}
+            >
+              <Show
+                when={detected().mode === "review"}
+                fallback={<GitBranch class="h-2.5 w-2.5" />}
+              >
+                <GitPullRequest class="h-2.5 w-2.5" />
+              </Show>
+              <span>{detected().badge}</span>
+            </span>
+          </Show>
         </div>
 
-        <label class="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--vscode-fg-muted)] hover:text-[var(--vscode-fg)]">
-          <input
-            type="checkbox"
-            checked={force()}
-            onChange={(e) => setForce(e.currentTarget.checked)}
-            class="h-3.5 w-3.5 accent-[var(--vscode-accent)]"
-          />
-          <RefreshCw class="h-3 w-3" />
-          <span>Force recompile</span>
-        </label>
-      </div>
-
-      {/* Inputs */}
-      <div class={props.compact ? "space-y-2" : "flex flex-col gap-2 sm:flex-row"}>
-        <input
-          type="text"
-          value={url()}
-          onInput={(e) => handleUrlInput(e.currentTarget.value)}
-          placeholder={
-            mode() === "review"
-              ? "https://github.com/org/repo/pull/123 or org/repo#123"
-              : "https://github.com/org/repo or org/repo"
-          }
-          disabled={isRunning()}
-          class="min-w-0 flex-1 rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-input)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--vscode-fg-bright)] placeholder-[var(--vscode-fg-muted)] outline-none focus:border-[var(--vscode-accent)] disabled:opacity-50"
-        />
-        <input
-          type="text"
-          value={refOrRange()}
-          onInput={(e) => setRefOrRange(e.currentTarget.value)}
-          placeholder={mode() === "review" ? "Range (a..b)" : "Ref (main)"}
-          disabled={isRunning()}
-          class={`rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-input)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--vscode-fg)] placeholder-[var(--vscode-fg-muted)] outline-none focus:border-[var(--vscode-accent)] disabled:opacity-50 ${
-            props.compact ? "w-full" : "w-full sm:w-44"
-          }`}
-        />
         <button
           type="submit"
           disabled={!url().trim() || isRunning()}
-          class={`inline-flex items-center justify-center gap-1.5 rounded bg-[var(--vscode-accent)] px-3.5 py-1.5 text-[12px] font-medium text-white transition hover:bg-[var(--vscode-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 ${
-            props.compact ? "w-full" : ""
+          class={`inline-flex items-center justify-center gap-1.5 rounded bg-[var(--vscode-accent)] px-4 py-1.5 text-[12px] font-medium text-white transition hover:bg-[var(--vscode-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 ${
+            props.compact ? "w-full" : "shrink-0"
           }`}
         >
           <Show
@@ -215,17 +189,34 @@ export function CompileForm(props: CompileFormProps) {
             fallback={
               <>
                 <Play class="h-3.5 w-3.5 fill-current" />
-                <span>Compile</span>
+                <span>Start</span>
               </>
             }
           >
             <Loader2 class="h-3.5 w-3.5 animate-spin" />
-            <span>Compiling...</span>
+            <span>Indexing...</span>
           </Show>
         </button>
       </div>
 
-      {/* Job progress */}
+      {/* Subtle Re-index toggle */}
+      <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--vscode-fg-muted)]">
+        <span class="font-mono text-[10.5px] opacity-80">
+          Auto-detects PRs, commits, compares &amp; repos · re-indexes on new commits
+        </span>
+        <label class="flex cursor-pointer items-center gap-1.5 hover:text-[var(--vscode-fg)]">
+          <input
+            type="checkbox"
+            checked={force()}
+            onChange={(e) => setForce(e.currentTarget.checked)}
+            class="h-3 w-3 accent-[var(--vscode-accent)]"
+          />
+          <RefreshCw class="h-3 w-3" />
+          <span>Force re-index</span>
+        </label>
+      </div>
+
+      {/* Active Job Progress */}
       <Show when={job() && job()!.status !== "failed" ? job() : null}>
         {(j) => (
           <div
@@ -244,7 +235,7 @@ export function CompileForm(props: CompileFormProps) {
               </Show>
               <span class="truncate">
                 {j().status === "ready"
-                  ? `Compiled ${j().result_id}${j().cached ? " (cached)" : ""}`
+                  ? `Ready${j().cached ? " (cached)" : ""}`
                   : PHASE_LABELS[j().status]}
               </span>
             </span>

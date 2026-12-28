@@ -96,7 +96,8 @@ impl Hook for ServiceHook {
                     let Some(struct_name) = type_last_ident(&imp.self_ty) else {
                         continue;
                     };
-                    if !struct_name.ends_with("Service") && !in_service_file {
+                    let direct_match = struct_name.ends_with("Service") || in_service_file;
+                    if !direct_match && is_excluded_non_service_name(&struct_name) {
                         continue;
                     }
                     let impl_scope_bounds = extract_scope_bounds(&imp.generics);
@@ -112,7 +113,10 @@ impl Hook for ServiceHook {
                             methods.push(mf);
                         }
                     }
-                    if !methods.is_empty() {
+                    let has_ctx = methods.iter().any(|m| {
+                        matches!(m.ctx_kind, ServiceCtxKind::Write | ServiceCtxKind::Query)
+                    });
+                    if !methods.is_empty() && (direct_match || has_ctx) {
                         out.service_impls.push(ServiceImplFact {
                             struct_name,
                             impl_scope_bounds,
@@ -124,6 +128,49 @@ impl Hook for ServiceHook {
             }
         }
     }
+}
+
+fn is_excluded_non_service_name(name: &str) -> bool {
+    const EXCLUDED_SUFFIXES: &[&str] = &[
+        "Config",
+        "Error",
+        "Fault",
+        "Rejection",
+        "Builder",
+        "Args",
+        "Input",
+        "Output",
+        "Event",
+        "Publisher",
+        "Repo",
+        "Params",
+        "Filters",
+        "Scope",
+        "Spawner",
+        "Client",
+        "Store",
+        "Cache",
+        "State",
+        "Row",
+        "Record",
+        "Item",
+        "Result",
+        "Response",
+        "Request",
+        "Inner",
+        "Ledger",
+        "Effect",
+        "Job",
+        "Sweep",
+        "Projection",
+        "Consumer",
+        "Handler",
+        "Resolver",
+        "View",
+        "Query",
+        "Mutation",
+    ];
+    EXCLUDED_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
 fn is_candidate_service_struct(
@@ -144,39 +191,12 @@ fn is_candidate_service_struct(
     if name.ends_with("Service") {
         return true;
     }
-    if !in_service_file {
-        return false;
+    if in_service_file {
+        return !is_excluded_non_service_name(name) && !name.ends_with("Handle");
     }
-    const EXCLUDED_SUFFIXES: &[&str] = &[
-        "Config",
-        "Error",
-        "Fault",
-        "Rejection",
-        "Builder",
-        "Args",
-        "Input",
-        "Output",
-        "Event",
-        "Publisher",
-        "Repo",
-        "Params",
-        "Filters",
-        "Scope",
-        "Handle",
-        "Spawner",
-        "Client",
-        "Store",
-        "Cache",
-        "State",
-        "Row",
-        "Record",
-        "Item",
-        "Result",
-        "Response",
-        "Request",
-        "Inner",
-    ];
-    !EXCLUDED_SUFFIXES.iter().any(|s| name.ends_with(s))
+    // Outside `service.rs`, still capture candidate structs (like `AccountingCalendar` or
+    // `PolicyHandle`) so the linker can promote those with domain execution-context methods.
+    !is_excluded_non_service_name(name)
 }
 
 fn extract_service_method(

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { createFileRoute, useNavigate } from "@tanstack/solid-router";
 import {
   Check,
@@ -6,12 +6,17 @@ import {
   ChevronUp,
   Copy,
   ExternalLink,
+  Workflow,
 } from "@/components/icons";
+import { inferFlowNodeIdFromSpecPath } from "@/lib/flow-slicer";
+import { CrateDepsGraph } from "@/components/CrateDepsGraph";
+import { EffectVisualDiff } from "@/components/EffectVisualDiff";
 import { EntityVisualDiff } from "@/components/EntityVisualDiff";
+import { ServiceVisualDiff } from "@/components/ServiceVisualDiff";
 import { navigateToSymbol } from "@/components/SymbolText";
 import { api } from "@/lib/api";
 import { mergeDiffWithBase, type ContextDiffLine } from "@/lib/diff-context";
-import { getFileBaseName, inferPillarFromPath } from "@/lib/pillars";
+import { getFileBaseName, getSpecCrateAndName, inferPillarFromPath } from "@/lib/pillars";
 import { tokenizeSpecLine } from "@/lib/spec-parser";
 import { useWorkbench } from "@/lib/workbench";
 
@@ -49,7 +54,12 @@ function ReviewDiffRoute() {
 
   const supportsVisual = createMemo(() => {
     const d = diff();
-    return d?.pillar === "entities";
+    return (
+      d?.pillar === "entities" ||
+      d?.pillar === "services" ||
+      d?.pillar === "effects" ||
+      d?.pillar === "crates"
+    );
   });
 
   const activeView = createMemo<"visual" | "diff">(() => {
@@ -190,9 +200,11 @@ function ReviewDiffRoute() {
 
     wb.setActiveSpec(null);
     wb.setActiveDiffPath(path);
+    const { crateName } = getSpecCrateAndName(path);
     wb.registerTab({
       id: `/reviews/${id}/diff/${path}`,
       label: getFileBaseName(path),
+      sublabel: crateName,
       pillar: inferPillarFromPath(path),
       badge: d ? (d.change === "new" ? "A" : d.change === "removed" ? "D" : "M") : "M",
       kind: "review-diff",
@@ -274,6 +286,28 @@ function ReviewDiffRoute() {
                   />
                   <span>In context</span>
                 </label>
+              </Show>
+
+              <Show when={rev().meta.has_base && inferFlowNodeIdFromSpecPath(d().rel_path)}>
+                {(nid) => (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      wb.setActiveView("flows");
+                      wb.setSidebarOpen(true);
+                      void navigate({
+                        to: "/reviews/$reviewId/flows",
+                        params: { reviewId: reviewId() },
+                        search: { node: nid() },
+                      });
+                    }}
+                    class="mr-1 inline-flex items-center gap-1 rounded border border-[#c586c0]/40 bg-[#c586c0]/10 px-2 py-[2px] font-mono text-[10.5px] text-[#e5b5e2] transition hover:border-[#c586c0]/70 hover:bg-[#c586c0]/20 hover:text-white"
+                    title="Trace PR diff flow in Flow Explorer"
+                  >
+                    <Workflow class="h-3 w-3" />
+                    <span>Flow</span>
+                  </button>
+                )}
               </Show>
 
               <Show when={supportsVisual()}>
@@ -457,13 +491,64 @@ function ReviewDiffRoute() {
               </div>
             }
           >
-            <div class="min-h-0 flex-1 overflow-y-auto">
-              <EntityVisualDiff
-                relPath={d().rel_path}
-                content={merged()?.fullUnifiedDiff ?? d().diff_body}
-                mode="diff"
-              />
-            </div>
+            <Switch>
+              <Match when={d().pillar === "crates"}>
+                <div class="min-h-0 flex-1 overflow-hidden">
+                  <CrateDepsGraph
+                    content={mergedWithBase()?.fullUnifiedDiff ?? d().diff_body}
+                    mode="diff"
+                  />
+                </div>
+              </Match>
+              <Match when={d().pillar === "services"}>
+                <div class="min-h-0 flex-1 overflow-y-auto">
+                  <ServiceVisualDiff
+                    relPath={d().rel_path}
+                    content={merged()?.fullUnifiedDiff ?? d().diff_body}
+                    fullContent={
+                      mergedWithBase()?.hasBaseContext
+                        ? mergedWithBase()?.fullUnifiedDiff
+                        : undefined
+                    }
+                    onEnsureFullContext={
+                      canShowInContext() ? () => setShowInContext(true) : undefined
+                    }
+                    mode="diff"
+                  />
+                </div>
+              </Match>
+              <Match when={d().pillar === "effects"}>
+                <div class="min-h-0 flex-1 overflow-y-auto">
+                  <EffectVisualDiff
+                    relPath={d().rel_path}
+                    content={merged()?.fullUnifiedDiff ?? d().diff_body}
+                    fullContent={
+                      mergedWithBase()?.hasBaseContext
+                        ? mergedWithBase()?.fullUnifiedDiff
+                        : undefined
+                    }
+                    mode="diff"
+                  />
+                </div>
+              </Match>
+              <Match when={d().pillar === "entities"}>
+                <div class="min-h-0 flex-1 overflow-y-auto">
+                  <EntityVisualDiff
+                    relPath={d().rel_path}
+                    content={merged()?.fullUnifiedDiff ?? d().diff_body}
+                    fullContent={
+                      mergedWithBase()?.hasBaseContext
+                        ? mergedWithBase()?.fullUnifiedDiff
+                        : undefined
+                    }
+                    onEnsureFullContext={
+                      canShowInContext() ? () => setShowInContext(true) : undefined
+                    }
+                    mode="diff"
+                  />
+                </div>
+              </Match>
+            </Switch>
           </Show>
         </div>
       )}

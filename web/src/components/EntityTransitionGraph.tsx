@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "so
 import dagre from "@dagrejs/dagre";
 import { Maximize2, X, ZoomIn, ZoomOut } from "@/components/icons";
 import type {
+  DiffStatus,
   ParsedCreateSpec,
   ParsedEventItem,
   ParsedTerminalState,
@@ -31,7 +32,7 @@ interface LayoutNode {
   kind: "state" | "any" | "command";
   command?: string;
   fromAny?: boolean;
-  status: "added" | "removed" | "unchanged";
+  status: DiffStatus;
   created?: CreatedMarker;
   terminal?: "added" | "removed" | "unchanged";
   x: number;
@@ -48,7 +49,7 @@ interface RenderEdge {
   tooltip: string;
   command: string;
   fromAny?: boolean;
-  status: "added" | "removed" | "unchanged";
+  status: DiffStatus;
   path: string;
   labelX: number;
   labelY: number;
@@ -456,7 +457,7 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
   const [fullscreen, setFullscreen] = createSignal(false);
 
   const layout = createMemo(() => {
-    const eventStatus = new Map<string, "added" | "removed" | "unchanged">();
+    const eventStatus = new Map<string, DiffStatus>();
     for (const ev of props.events) eventStatus.set(ev.name, ev.status);
 
     const terminalMap = new Map<string, "added" | "removed" | "unchanged">();
@@ -491,35 +492,89 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
       }
     }
 
-    // 2. Group real command transitions by (command, status), excluding `create` (shown via ●)
+    // 2. Group real command transitions by command name (deduplicating diff lines so
+    //    each command appears ONCE, with per-source and per-target edge diff statuses).
     interface CmdTransitionGroup {
       command: string;
-      status: "added" | "removed" | "unchanged";
-      sources: string[];
-      targets: string[];
+      status: DiffStatus;
+      sources: { id: string; status: "added" | "removed" | "unchanged" }[];
+      targets: { id: string; status: "added" | "removed" | "unchanged" }[];
     }
 
-    const byCmd = new Map<string, CmdTransitionGroup>();
+    interface CmdAcc {
+      command: string;
+      inOld: boolean;
+      inNew: boolean;
+      oldSources: Set<string>;
+      newSources: Set<string>;
+      sourceOrder: string[];
+      oldTargets: Set<string>;
+      newTargets: Set<string>;
+      targetOrder: string[];
+    }
+
+    const byCmd = new Map<string, CmdAcc>();
     for (const tr of props.transitions) {
       if (tr.to.length === 0) continue;
       for (const cmd of tr.commands) {
         if (!cmd || cmd === "create") continue;
-        const key = `${cmd}::${tr.status}`;
-        let g = byCmd.get(key);
-        if (!g) {
-          g = { command: cmd, status: tr.status, sources: [], targets: [] };
-          byCmd.set(key, g);
+        let acc = byCmd.get(cmd);
+        if (!acc) {
+          acc = {
+            command: cmd,
+            inOld: false,
+            inNew: false,
+            oldSources: new Set(),
+            newSources: new Set(),
+            sourceOrder: [],
+            oldTargets: new Set(),
+            newTargets: new Set(),
+            targetOrder: [],
+          };
+          byCmd.set(cmd, acc);
         }
+        const addToOld = tr.status === "removed" || tr.status === "unchanged";
+        const addToNew = tr.status === "added" || tr.status === "unchanged";
+        if (addToOld) acc.inOld = true;
+        if (addToNew) acc.inNew = true;
+
         for (const s of tr.from) {
-          if (!g.sources.includes(s)) g.sources.push(s);
+          if (!acc.sourceOrder.includes(s)) acc.sourceOrder.push(s);
+          if (addToOld) acc.oldSources.add(s);
+          if (addToNew) acc.newSources.add(s);
         }
         for (const t of tr.to) {
-          if (!g.targets.includes(t)) g.targets.push(t);
+          if (!acc.targetOrder.includes(t)) acc.targetOrder.push(t);
+          if (addToOld) acc.oldTargets.add(t);
+          if (addToNew) acc.newTargets.add(t);
         }
       }
     }
 
-    const cmdGroups = Array.from(byCmd.values());
+    const cmdGroups: CmdTransitionGroup[] = [];
+    for (const acc of byCmd.values()) {
+      const status: DiffStatus =
+        acc.inNew && !acc.inOld
+          ? "added"
+          : acc.inOld && !acc.inNew
+            ? "removed"
+            : "unchanged";
+      const sources = acc.sourceOrder.map((id) => {
+        const o = acc.oldSources.has(id);
+        const n = acc.newSources.has(id);
+        const st: "added" | "removed" | "unchanged" =
+          n && !o ? "added" : o && !n ? "removed" : "unchanged";
+        return { id, status: st };
+      });
+      const targets = acc.targetOrder.map((id) => {
+        const o = acc.oldTargets.has(id);
+        const n = acc.newTargets.has(id);
+        const st: "added" | "removed" | "unchanged" =
+          n && !o ? "added" : o && !n ? "removed" : "unchanged";
+        return { id, status: st };
+      });
+      cmdGroups.push({ command: acc.command, status, sources, targets });
+    }
 
     // 3. Collect states and collapse wide 5+-source fan-ins into one subtle italicized `any state` source
     const stateIds = new Set<string>();
@@ -529,11 +584,11 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
     for (const cg of cmdGroups) {
       if (cg.sources.length >= 5) {
         usedAny = true;
-        for (const s of cg.sources) anyMembers.add(s);
+        for (const s of cg.sources) anyMembers.add(s.id);
       } else {
-        for (const s of cg.sources) stateIds.add(s);
+        for (const s of cg.sources) stateIds.add(s.id);
       }
-      for (const t of cg.targets) stateIds.add(t);
+      for (const t of cg.targets) stateIds.add(t.id);
     }
 
     for (const k of createdMap.keys()) stateIds.add(k);
@@ -552,7 +607,8 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
 
     const measureStateNode = (id: string) => {
       const status = eventStatus.get(id) ?? "unchanged";
-      const displayLabel = status === "added" ? `+ ${id}` : id;
+      const displayLabel =
+        status === "added" ? `+ ${id}` : status === "modified" ? `~ ${id}` : id;
       const extraPad = (createdMap.has(id) ? 16 : 0) + (terminalMap.has(id) ? 16 : 0);
       return Math.max(96, displayLabel.length * 7.4 + 24 + extraPad);
     };
@@ -583,7 +639,7 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
       {
         label: string;
         command: string;
-        status: "added" | "removed" | "unchanged";
+        status: DiffStatus;
         w: number;
         fromAny: boolean;
       }
@@ -593,7 +649,7 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
       from: string;
       to: string;
       command: string;
-      status: "added" | "removed" | "unchanged";
+      status: DiffStatus;
       label: string;
       labelW: number;
       fromAny: boolean;
@@ -603,12 +659,14 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
     let eIdx = 0;
     for (const cg of cmdGroups) {
       const fromAny = cg.sources.length >= 5;
-      const effectiveSources = fromAny ? ["__any__"] : cg.sources;
+      const effectiveSources = fromAny
+        ? [{ id: "__any__", status: cg.status as "added" | "removed" | "unchanged" }]
+        : cg.sources;
       const short = shortCmdName(cg.command);
       const isPureSelfLoop =
         effectiveSources.length === 1 &&
         cg.targets.length === 1 &&
-        effectiveSources[0] === cg.targets[0];
+        effectiveSources[0].id === cg.targets[0].id;
       const useJunction =
         effectiveSources.length >= 2 || cg.targets.length >= 2 || isPureSelfLoop;
 
@@ -626,13 +684,13 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
 
         for (const s of effectiveSources) {
           const name = `e${eIdx++}`;
-          g.setEdge(s, cid, { width: 0, height: 0 }, name);
+          g.setEdge(s.id, cid, { width: 0, height: 0 }, name);
           edgeRecs.push({
             name,
-            from: s,
+            from: s.id,
             to: cid,
             command: cg.command,
-            status: cg.status,
+            status: s.status,
             label: "",
             labelW: 0,
             fromAny,
@@ -640,13 +698,13 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
         }
         for (const t of cg.targets) {
           const name = `e${eIdx++}`;
-          g.setEdge(cid, t, { width: 0, height: 0 }, name);
+          g.setEdge(cid, t.id, { width: 0, height: 0 }, name);
           edgeRecs.push({
             name,
             from: cid,
-            to: t,
+            to: t.id,
             command: cg.command,
-            status: cg.status,
+            status: t.status,
             label: "",
             labelW: 0,
             fromAny,
@@ -655,18 +713,24 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
       } else if (effectiveSources.length === 1 && cg.targets.length === 1) {
         const labelW = Math.max(36, short.length * 6.5 + 16);
         const name = `e${eIdx++}`;
+        const edgeSt =
+          cg.status !== "unchanged"
+            ? cg.status
+            : effectiveSources[0].status !== "unchanged"
+              ? effectiveSources[0].status
+              : cg.targets[0].status;
         g.setEdge(
-          effectiveSources[0],
-          cg.targets[0],
+          effectiveSources[0].id,
+          cg.targets[0].id,
           { width: labelW, height: LABEL_H, labelpos: "c" },
           name,
         );
         edgeRecs.push({
           name,
-          from: effectiveSources[0],
-          to: cg.targets[0],
+          from: effectiveSources[0].id,
+          to: cg.targets[0].id,
           command: cg.command,
-          status: cg.status,
+          status: edgeSt,
           label: short,
           labelW,
           fromAny,
@@ -967,19 +1031,25 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
                 ? "rgba(63, 185, 80, 0.12)"
                 : node.status === "removed"
                   ? "rgba(248, 81, 73, 0.1)"
-                  : "#1f1f1f";
+                  : node.status === "modified"
+                    ? "rgba(226, 192, 141, 0.08)"
+                    : "#1f1f1f";
             const stroke =
               node.status === "added"
                 ? "#3fb950"
                 : node.status === "removed"
                   ? "#f85149"
-                  : "#3c3c3c";
+                  : node.status === "modified"
+                    ? "#cca700"
+                    : "#3c3c3c";
             const textFill =
               node.status === "added"
                 ? "#7ee787"
                 : node.status === "removed"
                   ? "#ffa198"
-                  : "#e2e6eb";
+                  : node.status === "modified"
+                    ? "#e2c08d"
+                    : "#e2e6eb";
             const termColor =
               node.terminal === "added"
                 ? "#3fb950"
@@ -1049,7 +1119,11 @@ export function EntityTransitionGraph(props: EntityTransitionGraphProps) {
                     node.status === "removed" ? "line-through" : undefined
                   }
                 >
-                  {node.status === "added" ? `+ ${node.label}` : node.label}
+                  {node.status === "added"
+                    ? `+ ${node.label}`
+                    : node.status === "modified"
+                      ? `~ ${node.label}`
+                      : node.label}
                 </text>
 
                 {/* Terminal marker (◎) on right */}

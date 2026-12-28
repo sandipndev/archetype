@@ -96,35 +96,21 @@ export function CommandPalette() {
       const cmds: PaletteItem[] = [
         {
           id: "cmd-compile",
-          label: "Compile PR, Commit, or Repo",
-          detail: "/compile",
+          label: "Open GitHub Link (PR / Commit / Repo)",
+          detail: "/",
           kind: "command",
-          run: () => void navigate({ to: "/compile" }),
-        },
-        {
-          id: "cmd-atlases",
-          label: "Open Repos",
-          detail: "/atlases",
-          kind: "command",
-          run: () => void navigate({ to: "/atlases" }),
-        },
-        {
-          id: "cmd-reviews",
-          label: "Open Reviews",
-          detail: "/reviews",
-          kind: "command",
-          run: () => void navigate({ to: "/reviews" }),
+          run: () => void navigate({ to: "/" }),
         },
         {
           id: "cmd-crates",
-          label: "Open Crate Graph",
-          detail: atlas ? `/atlases/${atlas.meta.id}/crates` : undefined,
+          label: "Open crates.spec (Workspace Dependencies)",
+          detail: atlas ? `/atlases/${atlas.meta.id}/spec/crates.spec` : undefined,
           kind: "command",
           run: () => {
             if (atlas) {
               void navigate({
-                to: "/atlases/$atlasId/crates",
-                params: { atlasId: atlas.meta.id },
+                to: "/atlases/$atlasId/spec/$",
+                params: { atlasId: atlas.meta.id, _splat: "crates.spec" },
               });
             }
           },

@@ -10,6 +10,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::flow_diff::build_review_flow_diff;
+use crate::flows::{FlowGraph, build_flow_graph};
 use crate::github::{GitManager, ResolvedReviewTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +172,7 @@ pub struct Store {
     pub public_url: Option<String>,
     jobs: RwLock<HashMap<String, JobRecord>>,
     compile_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    flow_cache: RwLock<HashMap<PathBuf, Arc<String>>>,
 }
 
 impl Store {
@@ -191,6 +194,7 @@ impl Store {
             public_url,
             jobs: RwLock::new(HashMap::new()),
             compile_locks: Mutex::new(HashMap::new()),
+            flow_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -315,6 +319,7 @@ impl Store {
             let _ = std::fs::remove_dir_all(&out_dir);
         }
         std::fs::rename(&tmp_dir, &out_dir)?;
+        self.flow_cache.write().await.remove(&out_dir);
 
         if let Some(jid) = job_id {
             self.update_job(jid, |j| {
@@ -407,6 +412,7 @@ impl Store {
             let _ = std::fs::remove_dir_all(&out_dir);
         }
         std::fs::rename(&tmp_dir, &out_dir)?;
+        self.flow_cache.write().await.remove(&out_dir);
 
         if let Some(jid) = job_id {
             self.update_job(jid, |j| {
@@ -554,6 +560,57 @@ impl Store {
         let raw = std::fs::read_to_string(base_dir.join("sourcemap.json"))
             .with_context(|| format!("base sourcemap.json missing for review `{id}`"))?;
         Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub async fn read_atlas_flows_json(&self, id: &str) -> Result<Arc<String>> {
+        let dir = self.atlas_dir(id)?;
+        self.read_flows_for_dir(dir).await
+    }
+
+    pub async fn read_review_base_flows_json(&self, id: &str) -> Result<Arc<String>> {
+        let rev_meta = self.read_review_meta(id)?;
+        let base_dir = self
+            .resolve_review_base_dir(id, &rev_meta)
+            .ok_or_else(|| anyhow!("base snapshot not found for review `{id}`"))?;
+        self.read_flows_for_dir(base_dir).await
+    }
+
+    pub async fn read_review_diff_flows_json(&self, id: &str) -> Result<Arc<String>> {
+        let rev_meta = self.read_review_meta(id)?;
+        let base_dir = self
+            .resolve_review_base_dir(id, &rev_meta)
+            .ok_or_else(|| anyhow!("base snapshot not found for review `{id}`"))?;
+        let review_dir = self.review_dir(id)?;
+        let cache_key = review_dir.join("__flow_diff__");
+        if let Some(cached) = self.flow_cache.read().await.get(&cache_key) {
+            return Ok(Arc::clone(cached));
+        }
+        let json = tokio::task::spawn_blocking(move || -> Result<String> {
+            let built: FlowGraph = build_review_flow_diff(&base_dir, &review_dir)?;
+            Ok(serde_json::to_string(&built)?)
+        })
+        .await??;
+        let arc = Arc::new(json);
+        self.flow_cache
+            .write()
+            .await
+            .insert(cache_key, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    async fn read_flows_for_dir(&self, dir: PathBuf) -> Result<Arc<String>> {
+        if let Some(cached) = self.flow_cache.read().await.get(&dir) {
+            return Ok(Arc::clone(cached));
+        }
+        let dir_clone = dir.clone();
+        let json = tokio::task::spawn_blocking(move || -> Result<String> {
+            let built: FlowGraph = build_flow_graph(&dir_clone)?;
+            Ok(serde_json::to_string(&built)?)
+        })
+        .await??;
+        let arc = Arc::new(json);
+        self.flow_cache.write().await.insert(dir, Arc::clone(&arc));
+        Ok(arc)
     }
 
     pub fn read_review_spec(&self, id: &str) -> Result<String> {

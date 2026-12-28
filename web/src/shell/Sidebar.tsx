@@ -29,7 +29,9 @@ import {
   type PillarKey,
 } from "@/lib/pillars";
 import { useWorkbench } from "@/lib/workbench";
+import { DomainSymbol, pillarToSymbolKind } from "@/components/DomainSymbol";
 import { CompileForm } from "@/components/CompileForm";
+import { FlowSidebarView } from "@/shell/FlowSidebar";
 
 interface CrateGroup {
   crateName: string | null;
@@ -92,9 +94,15 @@ function buildPillarTrees(
   return trees;
 }
 
+interface ReviewCrateGroup {
+  crateName: string | null;
+  diffs: SpecFileDiff[];
+}
+
 interface ReviewPillarGroup {
   pillar: PillarKey;
-  diffs: SpecFileDiff[];
+  totalFiles: number;
+  groups: ReviewCrateGroup[];
 }
 
 function buildReviewGroups(
@@ -117,10 +125,32 @@ function buildReviewGroups(
   const out: ReviewPillarGroup[] = [];
   for (const pillar of PILLAR_ORDER) {
     const list = byPillar.get(pillar);
-    if (list && list.length > 0) {
-      list.sort((a, b) => a.rel_path.localeCompare(b.rel_path));
-      out.push({ pillar, diffs: list });
+    if (!list || list.length === 0) continue;
+    list.sort((a, b) => a.rel_path.localeCompare(b.rel_path));
+
+    const byCrate = new Map<string, SpecFileDiff[]>();
+    const flat: SpecFileDiff[] = [];
+    for (const d of list) {
+      const parts = d.rel_path.split("/");
+      if (parts.length >= 3) {
+        const crateName = parts[1];
+        const arr = byCrate.get(crateName);
+        if (arr) arr.push(d);
+        else byCrate.set(crateName, [d]);
+      } else {
+        flat.push(d);
+      }
     }
+
+    const groups: ReviewCrateGroup[] = [];
+    if (flat.length > 0) {
+      groups.push({ crateName: null, diffs: flat });
+    }
+    for (const crateName of Array.from(byCrate.keys()).sort()) {
+      groups.push({ crateName, diffs: byCrate.get(crateName)! });
+    }
+
+    out.push({ pillar, totalFiles: list.length, groups });
   }
   return out;
 }
@@ -153,6 +183,9 @@ function ExplorerView() {
   });
   const [expandedCrates, setExpandedCrates] = createSignal<Record<string, boolean>>({});
   const [collapsedReviewPillars, setCollapsedReviewPillars] = createSignal<
+    Record<string, boolean>
+  >({});
+  const [collapsedReviewCrates, setCollapsedReviewCrates] = createSignal<
     Record<string, boolean>
   >({});
   const [reviewTreeScope, setReviewTreeScope] = createSignal<"changed" | "all">("changed");
@@ -209,6 +242,10 @@ function ExplorerView() {
     setCollapsedReviewPillars((prev) => ({ ...prev, [p]: !prev[p] }));
   };
 
+  const toggleReviewCrate = (key: string) => {
+    setCollapsedReviewCrates((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   const collapseAll = () => {
     if (wb.workspaceMode() === "review") {
       const all: Record<string, boolean> = {};
@@ -222,32 +259,11 @@ function ExplorerView() {
 
   const isFiltering = () => filter().trim().length > 0;
 
-  const workspaceSelectValue = () => {
-    if (wb.workspaceMode() === "review" && wb.activeReviewId()) {
-      return `review:${wb.activeReviewId()}`;
-    }
-    if (wb.activeAtlasId()) {
-      return `atlas:${wb.activeAtlasId()}`;
-    }
-    return "";
-  };
-
-  const onWorkspaceChange = (val: string) => {
-    if (val.startsWith("review:")) {
-      const id = val.slice("review:".length);
-      wb.setWorkspaceMode("review");
-      wb.setActiveReviewId(id);
-      void navigate({ to: "/reviews/$reviewId", params: { reviewId: id } });
-    } else if (val.startsWith("atlas:")) {
-      const id = val.slice("atlas:".length);
-      wb.setWorkspaceMode("atlas");
-      wb.setActiveAtlasId(id);
-      void navigate({ to: "/atlases/$atlasId", params: { atlasId: id } });
-    }
-  };
-
-  const hasAnyWorkspace = () =>
-    wb.history().atlases.length > 0 || wb.history().reviews.length > 0;
+  const hasActiveWorkspace = () =>
+    !!wb.activeAtlas() ||
+    !!wb.activeReview() ||
+    wb.atlasLoading() ||
+    wb.reviewLoading();
 
   return (
     <div class="flex h-full flex-col">
@@ -274,92 +290,26 @@ function ExplorerView() {
         </div>
       </div>
 
-      {/* Unified Workspace Switcher (Reviews + Atlases) & Filter */}
+      {/* Filter Input (workspace switcher now lives globally in the top TitleBar) */}
       <div class="shrink-0 border-b border-[var(--vscode-border)] bg-[#1c1c1c] p-2">
         <Show
-          when={hasAnyWorkspace()}
+          when={hasActiveWorkspace()}
           fallback={
             <div class="flex items-center justify-between text-[11.5px] text-[var(--vscode-fg-muted)]">
-              <span>No workspace</span>
-              <Link to="/compile" class="text-[var(--vscode-accent)] hover:underline">
-                Compile
+              <span>No link open</span>
+              <Link to="/" class="text-[var(--vscode-accent)] hover:underline">
+                Open link
               </Link>
             </div>
           }
         >
-          <div class="flex items-center gap-1.5">
-            <select
-              value={workspaceSelectValue()}
-              onChange={(e) => onWorkspaceChange(e.currentTarget.value)}
-              class="min-w-0 flex-1 truncate rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-elevated)] px-2 py-1 font-mono text-[11.5px] text-[var(--vscode-fg-bright)] outline-none focus:border-[var(--vscode-accent)]"
-            >
-              <Show when={wb.history().reviews.length > 0}>
-                <optgroup label="PR / Commit Reviews">
-                  <For each={wb.history().reviews}>
-                    {(r) => (
-                      <option value={`review:${r.id}`}>
-                        PR {r.pr_number ? `#${r.pr_number}` : r.head_sha.slice(0, 7)} · {r.repo}
-                      </option>
-                    )}
-                  </For>
-                </optgroup>
-              </Show>
-              <Show when={wb.history().atlases.length > 0}>
-                <optgroup label="Repos / Commits">
-                  <For each={wb.history().atlases}>
-                    {(a) => (
-                      <option value={`atlas:${a.id}`}>
-                        {a.owner}/{a.repo} ({a.sha.slice(0, 7)})
-                      </option>
-                    )}
-                  </For>
-                </optgroup>
-              </Show>
-            </select>
-
-            <Show
-              when={wb.workspaceMode() === "review" && wb.activeReview()}
-              fallback={
-                <Show when={wb.activeAtlasId()}>
-                  {(id) => (
-                    <Link
-                      to="/atlases/$atlasId"
-                      params={{ atlasId: id() }}
-                      class="rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-elevated)] p-1 text-[var(--vscode-fg-muted)] transition hover:border-[var(--vscode-accent)] hover:text-white"
-                      title="Repo Index"
-                    >
-                      <Layers class="h-3.5 w-3.5" />
-                    </Link>
-                  )}
-                </Show>
-              }
-            >
-              {(rev) => (
-                <Show when={rev().meta.github_url}>
-                  {(url) => (
-                    <a
-                      href={url()}
-                      target="_blank"
-                      rel="noreferrer"
-                      class="rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-elevated)] p-1 text-[var(--vscode-fg-muted)] transition hover:border-[var(--vscode-accent)] hover:text-white"
-                      title="Open PR on GitHub"
-                    >
-                      <ExternalLink class="h-3.5 w-3.5" />
-                    </a>
-                  )}
-                </Show>
-              )}
-            </Show>
-          </div>
-
-          {/* Filter Input */}
-          <div class="relative mt-2">
+          <div class="relative">
             <Search class="pointer-events-none absolute top-1.5 left-2 h-3.5 w-3.5 text-[var(--vscode-fg-muted)]" />
             <input
               type="text"
               value={filter()}
               onInput={(e) => setFilter(e.currentTarget.value)}
-              placeholder="Filter..."
+              placeholder="Filter files..."
               class="w-full rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-input)] py-1 pr-6 pl-7 font-mono text-[11.5px] text-[var(--vscode-fg-bright)] placeholder-[var(--vscode-fg-muted)] outline-none focus:border-[var(--vscode-accent)]"
             />
             <Show when={filter().length > 0}>
@@ -484,47 +434,107 @@ function ExplorerView() {
                                     >
                                       <ChevronDown class="h-3.5 w-3.5 shrink-0 text-[var(--vscode-fg-muted)]" />
                                     </Show>
-                                    <span
-                                      class="inline-block h-2 w-2 shrink-0 rounded-full"
-                                      style={{ background: pm.color }}
+                                    <DomainSymbol
+                                      kind={pillarToSymbolKind(group.pillar)}
+                                      color={pm.color}
+                                      size={13}
                                     />
                                     <span class="min-w-0 flex-1 truncate font-medium text-[var(--vscode-fg)]">
                                       {pm.label}
                                     </span>
                                     <span class="font-mono text-[10.5px] text-[var(--vscode-fg-muted)] tabular-nums">
-                                      {group.diffs.length}
+                                      {group.totalFiles}
                                     </span>
                                   </button>
 
                                   <Show when={isOpen()}>
-                                    <For each={group.diffs}>
-                                      {(diff) => {
-                                        const targetPath = `/reviews/${reviewId()}/diff/${diff.rel_path}`;
-                                        const dec = gitDecorator(diff.change);
-                                        return (
-                                          <Link
-                                            to="/reviews/$reviewId/diff/$"
-                                            params={{
-                                              reviewId: reviewId(),
-                                              _splat: diff.rel_path,
-                                            }}
-                                            class={`flex items-center justify-between gap-2 py-[3px] pr-2.5 pl-7 font-mono text-[12px] transition ${
-                                              isPathActive(targetPath)
-                                                ? "bg-[var(--vscode-selection)] text-white"
-                                                : "text-[var(--vscode-fg)] hover:bg-[var(--vscode-hover)]"
-                                            }`}
-                                            title={`${diff.rel_path} (+${diff.added_lines} -${diff.removed_lines})`}
-                                          >
-                                            <span class="min-w-0 flex-1 truncate">
-                                              {getFileBaseName(diff.rel_path)}
-                                            </span>
-                                            <span
-                                              class="shrink-0 text-[11px] font-semibold"
-                                              style={{ color: dec.color }}
+                                    <For each={group.groups}>
+                                      {(cg) => {
+                                        const renderDiffLink = (diff: SpecFileDiff, indentClass: string) => {
+                                          const targetPath = `/reviews/${reviewId()}/diff/${diff.rel_path}`;
+                                          const dec = gitDecorator(diff.change);
+                                          return (
+                                            <Link
+                                              to="/reviews/$reviewId/diff/$"
+                                              params={{
+                                                reviewId: reviewId(),
+                                                _splat: diff.rel_path,
+                                              }}
+                                              class={`flex items-center justify-between gap-2 py-[2.5px] pr-2.5 ${indentClass} font-mono text-[12px] transition ${
+                                                isPathActive(targetPath)
+                                                  ? "bg-[var(--vscode-selection)] text-white"
+                                                  : "text-[var(--vscode-fg)] hover:bg-[var(--vscode-hover)]"
+                                              }`}
+                                              title={`${diff.rel_path} (+${diff.added_lines} -${diff.removed_lines})`}
                                             >
-                                              {dec.letter}
-                                            </span>
-                                          </Link>
+                                              <span class="flex min-w-0 flex-1 items-center gap-1.5 truncate">
+                                                <DomainSymbol
+                                                  kind={pillarToSymbolKind(group.pillar)}
+                                                  color={pm.color}
+                                                  size={11.5}
+                                                />
+                                                <span class="truncate">
+                                                  {getFileBaseName(diff.rel_path)}
+                                                </span>
+                                              </span>
+                                              <span
+                                                class="shrink-0 text-[11px] font-semibold"
+                                                style={{ color: dec.color }}
+                                              >
+                                                {dec.letter}
+                                              </span>
+                                            </Link>
+                                          );
+                                        };
+
+                                        if (!cg.crateName) {
+                                          return (
+                                            <For each={cg.diffs}>
+                                              {(diff) => renderDiffLink(diff, "pl-7")}
+                                            </For>
+                                          );
+                                        }
+
+                                        const crateKey = `review/${group.pillar}/${cg.crateName}`;
+                                        const crateOpen = () =>
+                                          isFiltering() || !collapsedReviewCrates()[crateKey];
+
+                                        return (
+                                          <div>
+                                            <button
+                                              type="button"
+                                              onClick={() => toggleReviewCrate(crateKey)}
+                                              class="flex w-full items-center gap-1.5 py-[2.5px] pr-2.5 pl-5 text-left text-[12px] text-[var(--vscode-fg)] hover:bg-[var(--vscode-hover)]"
+                                            >
+                                              <Show
+                                                when={crateOpen()}
+                                                fallback={
+                                                  <ChevronRight class="h-3 w-3 shrink-0 text-[var(--vscode-fg-muted)]" />
+                                                }
+                                              >
+                                                <ChevronDown class="h-3 w-3 shrink-0 text-[var(--vscode-fg-muted)]" />
+                                              </Show>
+                                              <Show
+                                                when={crateOpen()}
+                                                fallback={
+                                                  <Folder class="h-3.5 w-3.5 shrink-0 text-[var(--vscode-fg-muted)]" />
+                                                }
+                                              >
+                                                <FolderOpen class="h-3.5 w-3.5 shrink-0 text-[#dcb67a]" />
+                                              </Show>
+                                              <span class="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                                                {cg.crateName}
+                                              </span>
+                                              <span class="font-mono text-[10px] text-[var(--vscode-fg-muted)] tabular-nums">
+                                                {cg.diffs.length}
+                                              </span>
+                                            </button>
+                                            <Show when={crateOpen()}>
+                                              <For each={cg.diffs}>
+                                                {(diff) => renderDiffLink(diff, "pl-10")}
+                                              </For>
+                                            </Show>
+                                          </div>
                                         );
                                       }}
                                     </For>
@@ -611,9 +621,10 @@ function ExplorerView() {
                                     >
                                       <ChevronDown class="h-3.5 w-3.5 shrink-0 text-[var(--vscode-fg-muted)]" />
                                     </Show>
-                                    <span
-                                      class="inline-block h-2 w-2 shrink-0 rounded-full"
-                                      style={{ background: pm.color }}
+                                    <DomainSymbol
+                                      kind={pillarToSymbolKind(tree.pillar)}
+                                      color={pm.color}
+                                      size={13}
                                     />
                                     <span class="min-w-0 flex-1 truncate font-medium text-[var(--vscode-fg)]">
                                       {pm.label}
@@ -809,9 +820,10 @@ function ExplorerView() {
                             >
                               <ChevronDown class="h-3.5 w-3.5 shrink-0 text-[var(--vscode-fg-muted)]" />
                             </Show>
-                            <span
-                              class="inline-block h-2 w-2 shrink-0 rounded-full"
-                              style={{ background: meta.color }}
+                            <DomainSymbol
+                              kind={pillarToSymbolKind(tree.pillar)}
+                              color={meta.color}
+                              size={13}
                             />
                             <span class="min-w-0 flex-1 truncate font-medium text-[var(--vscode-fg)]">
                               {meta.label}
@@ -846,9 +858,10 @@ function ExplorerView() {
                                             }`}
                                             title={relPath}
                                           >
-                                            <span
-                                              class="inline-block h-1.5 w-1.5 shrink-0 rounded-full opacity-80"
-                                              style={{ background: meta.color }}
+                                            <DomainSymbol
+                                              kind={pillarToSymbolKind(tree.pillar)}
+                                              color={meta.color}
+                                              size={11.5}
                                             />
                                             <span class="truncate">
                                               {getFileBaseName(relPath)}
@@ -869,7 +882,7 @@ function ExplorerView() {
                                     <button
                                       type="button"
                                       onClick={() => toggleCrate(crateKey)}
-                                      class="flex w-full items-center gap-1.5 py-[2.5px] pr-2 pl-5 text-left text-[12px] text-[var(--vscode-fg)] transition hover:bg-[var(--vscode-hover)]"
+                                      class="flex w-full items-center gap-1.5 py-[2.5px] pr-2 pl-5 text-left text-[12px] text-[var(--vscode-fg)] hover:bg-[var(--vscode-hover)]"
                                     >
                                       <Show
                                         when={crateOpen()}
@@ -916,9 +929,10 @@ function ExplorerView() {
                                               }`}
                                               title={relPath}
                                             >
-                                              <span
-                                                class="inline-block h-1.5 w-1.5 shrink-0 rounded-full opacity-80"
-                                                style={{ background: meta.color }}
+                                              <DomainSymbol
+                                                kind={pillarToSymbolKind(tree.pillar)}
+                                                color={meta.color}
+                                                size={11.5}
                                               />
                                               <span class="truncate">
                                                 {getFileBaseName(relPath)}
@@ -1119,159 +1133,6 @@ function SearchView() {
   );
 }
 
-function ReviewsSidebarView() {
-  const wb = useWorkbench();
-
-  return (
-    <div class="flex h-full flex-col">
-      <div class="flex h-[35px] shrink-0 items-center justify-between border-b border-[var(--vscode-border)] px-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--vscode-fg-muted)]">
-        <span>Reviews</span>
-        <Link
-          to="/compile"
-          class="rounded bg-[var(--vscode-accent)] px-1.5 py-0.5 text-[10px] font-medium normal-case tracking-normal text-white hover:bg-[var(--vscode-accent-hover)]"
-        >
-          + New
-        </Link>
-      </div>
-
-      <div class="min-h-0 flex-1 overflow-y-auto p-2">
-        <Show
-          when={wb.history().reviews.length > 0}
-          fallback={
-            <div class="px-1 py-2 text-[12px] text-[var(--vscode-fg-muted)]">
-              No reviews.
-            </div>
-          }
-        >
-          <div class="space-y-1">
-            <For each={wb.history().reviews}>
-              {(r) => (
-                <Link
-                  to="/reviews/$reviewId"
-                  params={{ reviewId: r.id }}
-                  onClick={() => wb.setActiveView("explorer")}
-                  class="block rounded border border-transparent px-2.5 py-2 transition hover:border-[var(--vscode-border-strong)] hover:bg-[var(--vscode-hover)]"
-                >
-                  <div class="flex items-center gap-1.5 truncate text-[12px] font-medium text-[var(--vscode-fg-bright)]">
-                    <GitPullRequest class="h-3.5 w-3.5 shrink-0 text-[#c586c0]" />
-                    <span class="truncate">{r.title || r.id}</span>
-                  </div>
-                  <div class="mt-1 flex items-center justify-between gap-2 font-mono text-[11px] text-[var(--vscode-fg-muted)]">
-                    <span class="truncate">
-                      {r.owner}/{r.repo}
-                      {r.pr_number ? `#${r.pr_number}` : ""}
-                    </span>
-                    <span class="flex shrink-0 items-center gap-1">
-                      <Show when={r.summary.high_alerts > 0}>
-                        <span class="rounded bg-[#f14c4c]/20 px-1 text-[#f14c4c]">
-                          {r.summary.high_alerts}H
-                        </span>
-                      </Show>
-                      <Show when={r.summary.warn_alerts > 0}>
-                        <span class="rounded bg-[#cca700]/20 px-1 text-[#cca700]">
-                          {r.summary.warn_alerts}W
-                        </span>
-                      </Show>
-                    </span>
-                  </div>
-                </Link>
-              )}
-            </For>
-          </div>
-        </Show>
-      </div>
-    </div>
-  );
-}
-
-function CratesSidebarView() {
-  const wb = useWorkbench();
-  const [q, setQ] = createSignal("");
-
-  const groupedCrates = createMemo(() => {
-    const atlas = wb.activeAtlas();
-    const crates = atlas?.index.crates;
-    if (!crates) return [];
-    const term = q().trim().toLowerCase();
-    const byLayer = new Map<string, string[]>();
-    for (const [name, c] of Object.entries(crates)) {
-      if (term && !name.toLowerCase().includes(term) && !c.layer.toLowerCase().includes(term)) {
-        continue;
-      }
-      const list = byLayer.get(c.layer) ?? [];
-      list.push(name);
-      byLayer.set(c.layer, list);
-    }
-    const order = ["ingress", "app", "domain", "lib", "adapter"];
-    return Array.from(byLayer.entries())
-      .sort(([a], [b]) => {
-        const ia = order.indexOf(a);
-        const ib = order.indexOf(b);
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-      })
-      .map(([layer, names]) => ({ layer, names: names.sort() }));
-  });
-
-  return (
-    <div class="flex h-full flex-col">
-      <div class="flex h-[35px] shrink-0 items-center justify-between border-b border-[var(--vscode-border)] px-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--vscode-fg-muted)]">
-        <span>Crates</span>
-        <Show when={wb.activeAtlasId()}>
-          {(id) => (
-            <Link
-              to="/atlases/$atlasId/crates"
-              params={{ atlasId: id() }}
-              class="text-[11px] font-normal normal-case text-[var(--vscode-accent)] hover:underline"
-            >
-              Open
-            </Link>
-          )}
-        </Show>
-      </div>
-
-      <div class="shrink-0 border-b border-[var(--vscode-border)] p-2">
-        <input
-          type="text"
-          value={q()}
-          onInput={(e) => setQ(e.currentTarget.value)}
-          placeholder="Filter crates..."
-          class="w-full rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-input)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--vscode-fg-bright)] placeholder-[var(--vscode-fg-muted)] outline-none focus:border-[var(--vscode-accent)]"
-        />
-      </div>
-
-      <div class="min-h-0 flex-1 overflow-y-auto py-1">
-        <For each={groupedCrates()}>
-          {(g) => (
-            <div class="mb-2">
-              <div class="flex items-center justify-between px-3 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--vscode-fg-muted)]">
-                <span>{g.layer}</span>
-                <span class="font-mono">{g.names.length}</span>
-              </div>
-              <For each={g.names}>
-                {(name) => (
-                  <Show when={wb.activeAtlasId()}>
-                    {(id) => (
-                      <Link
-                        to="/atlases/$atlasId/crates"
-                        params={{ atlasId: id() }}
-                        search={{ crate: name }}
-                        class="flex items-center gap-2 px-3 py-[3px] font-mono text-[11.5px] text-[var(--vscode-fg)] transition hover:bg-[var(--vscode-hover)] hover:text-white"
-                      >
-                        <Network class="h-3 w-3 shrink-0 text-[#d7ba7d]" />
-                        <span class="truncate">{name}</span>
-                      </Link>
-                    )}
-                  </Show>
-                )}
-              </For>
-            </div>
-          )}
-        </For>
-      </div>
-    </div>
-  );
-}
-
 function CompileSidebarView() {
   const wb = useWorkbench();
   const navigate = useNavigate();
@@ -1279,19 +1140,12 @@ function CompileSidebarView() {
   return (
     <div class="flex h-full flex-col">
       <div class="flex h-[35px] shrink-0 items-center justify-between border-b border-[var(--vscode-border)] px-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--vscode-fg-muted)]">
-        <span>Compile</span>
-        <Link
-          to="/compile"
-          class="text-[11px] font-normal normal-case text-[var(--vscode-accent)] hover:underline"
-        >
-          Jobs
-        </Link>
+        <span>Open Link</span>
       </div>
       <div class="min-h-0 flex-1 overflow-y-auto p-3">
         <CompileForm
           compact
           onCompiled={(kind, id) => {
-            void wb.refreshHistory();
             wb.setActiveView("explorer");
             if (kind === "atlas") {
               wb.setWorkspaceMode("atlas");
@@ -1321,14 +1175,11 @@ export function Sidebar() {
         <Match when={wb.activeView() === "explorer"}>
           <ExplorerView />
         </Match>
+        <Match when={wb.activeView() === "flows"}>
+          <FlowSidebarView />
+        </Match>
         <Match when={wb.activeView() === "search"}>
           <SearchView />
-        </Match>
-        <Match when={wb.activeView() === "reviews"}>
-          <ReviewsSidebarView />
-        </Match>
-        <Match when={wb.activeView() === "crates"}>
-          <CratesSidebarView />
         </Match>
         <Match when={wb.activeView() === "compile"}>
           <CompileSidebarView />

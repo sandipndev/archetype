@@ -22,6 +22,15 @@ export interface ParsedDataField {
 export interface ParsedEventField {
   name: string;
   type: string;
+  tags: string[];
+  status?: DiffStatus;
+  oldType?: string;
+  oldTags?: string[];
+}
+
+export interface ParsedApplyAssignment {
+  text: string;
+  status: "added" | "removed" | "unchanged";
 }
 
 export interface ParsedEventItem {
@@ -29,7 +38,8 @@ export interface ParsedEventItem {
   rawPayload: string;
   fields: ParsedEventField[];
   applyEffect?: string;
-  status: "added" | "removed" | "unchanged";
+  applyAssignments?: ParsedApplyAssignment[];
+  status: DiffStatus;
 }
 
 export interface ParsedTransitionEdge {
@@ -62,6 +72,7 @@ export interface ParsedEmitItem {
 export interface ParsedCreateSpec {
   name: string;
   needs: string;
+  needsFields: ParsedEventField[];
   guards: ParsedGuardItem[];
   emits: ParsedEmitItem[];
   rawLines: RawDiffLine[];
@@ -120,7 +131,7 @@ export interface ParsedDtoItem {
   name: string;
   rawPayload: string;
   fields: ParsedEventField[];
-  status: "added" | "removed" | "unchanged";
+  status: DiffStatus;
 }
 
 export interface ParsedRejectionItem {
@@ -271,32 +282,93 @@ function parseEventLine(trimmed: string): { name: string; rawPayload: string; fi
   const rawPayload = (m[2] ?? m[3] ?? "").trim();
   const fields: ParsedEventField[] = [];
   if (m[2]) {
-    let depth = 0;
-    let start = 0;
-    const s = m[2];
-    const parts: string[] = [];
-    for (let i = 0; i < s.length; i++) {
-      const c = s[i];
-      if (c === "<" || c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ">" || c === ")" || c === "]" || c === "}") depth--;
-      else if (c === "," && depth === 0) {
-        parts.push(s.slice(start, i));
-        start = i + 1;
-      }
-    }
-    parts.push(s.slice(start));
-    for (const part of parts) {
-      const p = part.trim();
+    const parts = splitTopLevel(m[2], ",");
+    for (const p of parts) {
       const colon = p.indexOf(":");
       if (colon > 0) {
+        const fieldName = p.slice(0, colon).trim();
+        let rest = p.slice(colon + 1).trim();
+        const tags: string[] = [];
+        const tagMatch = rest.match(/\s*\[([^\]]+)\]\s*$/);
+        if (tagMatch) {
+          rest = rest.slice(0, tagMatch.index).trim();
+          for (const t of tagMatch[1].split(",")) {
+            const s = t.trim();
+            if (s) tags.push(s);
+          }
+        }
         fields.push({
-          name: p.slice(0, colon).trim(),
-          type: p.slice(colon + 1).trim(),
+          name: fieldName,
+          type: rest,
+          tags,
         });
       }
     }
   }
   return { name, rawPayload, fields };
+}
+
+function diffEventFields(
+  oldFields: ParsedEventField[],
+  newFields: ParsedEventField[],
+): ParsedEventField[] {
+  const oldByName = new Map<string, ParsedEventField>();
+  for (const f of oldFields) oldByName.set(f.name, f);
+  const newByName = new Map<string, ParsedEventField>();
+  for (const f of newFields) newByName.set(f.name, f);
+
+  const out: ParsedEventField[] = [];
+  const emitted = new Set<string>();
+
+  for (const nf of newFields) {
+    const of = oldByName.get(nf.name);
+    if (!of) {
+      out.push({ ...nf, status: "added" });
+    } else if (of.type !== nf.type || of.tags.join(",") !== nf.tags.join(",")) {
+      out.push({
+        ...nf,
+        status: "modified",
+        oldType: of.type !== nf.type ? of.type : undefined,
+        oldTags: of.tags.join(",") !== nf.tags.join(",") ? of.tags : undefined,
+      });
+    } else {
+      out.push({ ...nf, status: "unchanged" });
+    }
+    emitted.add(nf.name);
+  }
+
+  for (const of of oldFields) {
+    if (!emitted.has(of.name) && !newByName.has(of.name)) {
+      out.push({ ...of, status: "removed" });
+    }
+  }
+
+  return out;
+}
+
+function diffApplyAssignments(
+  oldApply: string | undefined,
+  newApply: string | undefined,
+): ParsedApplyAssignment[] {
+  const oldParts = oldApply ? splitTopLevel(oldApply, ",") : [];
+  const newParts = newApply ? splitTopLevel(newApply, ",") : [];
+  if (oldApply === newApply) {
+    return newParts.map((text) => ({ text, status: "unchanged" }));
+  }
+
+  const oldSet = new Set(oldParts);
+  const newSet = new Set(newParts);
+  const out: ParsedApplyAssignment[] = [];
+
+  for (const text of oldParts) {
+    if (!newSet.has(text)) {
+      out.push({ text, status: "removed" });
+    }
+  }
+  for (const text of newParts) {
+    out.push({ text, status: oldSet.has(text) ? "unchanged" : "added" });
+  }
+  return out;
 }
 
 function parseTransitionLine(trimmed: string): Omit<ParsedTransitionEdge, "status"> | null {
@@ -635,12 +707,36 @@ function buildCommandDiff(
   };
 }
 
+function parseFieldList(raw: string): ParsedEventField[] {
+  const fields: ParsedEventField[] = [];
+  for (const p of splitTopLevel(raw, ",")) {
+    const colon = p.indexOf(":");
+    if (colon > 0) {
+      const fieldName = p.slice(0, colon).trim();
+      let rest = p.slice(colon + 1).trim();
+      const tags: string[] = [];
+      const tagMatch = rest.match(/\s*\[([^\]]+)\]\s*$/);
+      if (tagMatch) {
+        rest = rest.slice(0, tagMatch.index).trim();
+        for (const t of tagMatch[1].split(",")) {
+          const s = t.trim();
+          if (s) tags.push(s);
+        }
+      }
+      fields.push({ name: fieldName, type: rest, tags });
+    }
+  }
+  return fields;
+}
+
 function parseCreateBlock(lines: RawDiffLine[]): ParsedCreateSpec | null {
   if (lines.length === 0) return null;
   const header = lines[0].text.trim();
   const m = header.match(/^create\s+([^:]+):?/);
   const name = m ? m[1].trim() : "Create";
-  let needs = "";
+  let oldNeeds = "";
+  let newNeeds = "";
+  let hasNeedsDiff = false;
   const guards: ParsedGuardItem[] = [];
   const emits: ParsedEmitItem[] = [];
 
@@ -648,7 +744,17 @@ function parseCreateBlock(lines: RawDiffLine[]): ParsedCreateSpec | null {
     const trimmed = ln.text.trim();
     if (!trimmed) continue;
     if (trimmed.startsWith("needs:")) {
-      needs = trimmed.slice("needs:".length).trim();
+      const val = trimmed.slice("needs:".length).trim();
+      if (ln.op === "-") {
+        oldNeeds = val;
+        hasNeedsDiff = true;
+      } else if (ln.op === "+") {
+        newNeeds = val;
+        hasNeedsDiff = true;
+      } else {
+        oldNeeds = val;
+        newNeeds = val;
+      }
     } else {
       const g = parseGuard(trimmed);
       if (g) {
@@ -668,7 +774,17 @@ function parseCreateBlock(lines: RawDiffLine[]): ParsedCreateSpec | null {
     }
   }
 
-  return { name, needs, guards, emits, rawLines: lines };
+  const needs = newNeeds || oldNeeds;
+  const needsFields = hasNeedsDiff
+    ? diffEventFields(
+        oldNeeds ? parseFieldList(oldNeeds) : [],
+        newNeeds ? parseFieldList(newNeeds) : [],
+      )
+    : needs
+      ? parseFieldList(needs).map((f) => ({ ...f, status: "unchanged" as const }))
+      : [];
+
+  return { name, needs, needsFields, guards, emits, rawLines: lines };
 }
 
 function parseFunctionsSection(sectionLines: RawDiffLine[]): ParsedFunctionDiff[] {
@@ -879,9 +995,27 @@ function parseValuesFile(
       if (indent === 2) {
         const parsedDto = parseEventLine(trimmed);
         if (parsedDto) {
+          const st: DiffStatus =
+            ln.op === "+" ? "added" : ln.op === "-" ? "removed" : "unchanged";
+          // Pair `- DtoName` immediately followed by `+ DtoName` into a single modified DTO
+          if (st === "added") {
+            const prevIdx = dtos.findIndex(
+              (d) => d.name === parsedDto.name && d.status === "removed",
+            );
+            if (prevIdx !== -1) {
+              const oldDto = dtos[prevIdx];
+              dtos[prevIdx] = {
+                name: parsedDto.name,
+                rawPayload: parsedDto.rawPayload,
+                fields: diffEventFields(oldDto.fields, parsedDto.fields),
+                status: "modified",
+              };
+              continue;
+            }
+          }
           dtos.push({
             ...parsedDto,
-            status: ln.op === "+" ? "added" : ln.op === "-" ? "removed" : "unchanged",
+            status: st,
           });
         }
       }
@@ -1211,26 +1345,104 @@ export function parseEntitySpec(
     if (f) snapshotFields.push(f);
   }
 
-  // Map apply effects by event name so snapshot events can display hydration effects inline
-  const applyByEvent = new Map<string, string>();
+  // Map apply effects separately for base (-) and head (+) so diffs compare old vs new cleanly
+  const oldApplyByEvent = new Map<string, string>();
+  const newApplyByEvent = new Map<string, string>();
   for (const ln of sections.apply) {
     const trimmed = ln.text.trim();
     const colon = trimmed.indexOf(":");
     if (colon > 0) {
-      applyByEvent.set(trimmed.slice(0, colon).trim(), trimmed.slice(colon + 1).trim());
+      const evName = trimmed.slice(0, colon).trim();
+      const rhs = trimmed.slice(colon + 1).trim();
+      if (ln.op === "-") {
+        oldApplyByEvent.set(evName, rhs);
+      } else if (ln.op === "+") {
+        newApplyByEvent.set(evName, rhs);
+      } else {
+        oldApplyByEvent.set(evName, rhs);
+        newApplyByEvent.set(evName, rhs);
+      }
     }
   }
 
-  // Parse events
-  const events: ParsedEventItem[] = [];
+  // Parse events and pair `- EventName` + `+ EventName` into a single `modified` event with field-level diff
+  const rawEvents: {
+    name: string;
+    rawPayload: string;
+    fields: ParsedEventField[];
+    op: "+" | "-" | " ";
+  }[] = [];
   for (const ln of sections.events) {
     const parsed = parseEventLine(ln.text.trim());
     if (!parsed) continue;
-    events.push({
-      ...parsed,
-      applyEffect: applyByEvent.get(parsed.name),
-      status: ln.op === "+" ? "added" : ln.op === "-" ? "removed" : "unchanged",
-    });
+    rawEvents.push({ ...parsed, op: ln.op });
+  }
+
+  const events: ParsedEventItem[] = [];
+  const consumedAdded = new Set<number>();
+
+  for (let i = 0; i < rawEvents.length; i++) {
+    if (consumedAdded.has(i)) continue;
+    const item = rawEvents[i];
+
+    if (item.op === "-") {
+      // Look for matching `+` with the same event name
+      const addIdx = rawEvents.findIndex(
+        (other, j) => j > i && !consumedAdded.has(j) && other.op === "+" && other.name === item.name,
+      );
+      if (addIdx !== -1) {
+        consumedAdded.add(addIdx);
+        const added = rawEvents[addIdx];
+        const oldApply = oldApplyByEvent.get(item.name);
+        const newApply = newApplyByEvent.get(item.name);
+        const applyAssignments = diffApplyAssignments(oldApply, newApply);
+        events.push({
+          name: added.name,
+          rawPayload: added.rawPayload,
+          fields: diffEventFields(item.fields, added.fields),
+          applyEffect: newApply ?? oldApply,
+          applyAssignments: applyAssignments.length > 0 ? applyAssignments : undefined,
+          status: "modified",
+        });
+      } else {
+        const oldApply = oldApplyByEvent.get(item.name);
+        events.push({
+          name: item.name,
+          rawPayload: item.rawPayload,
+          fields: item.fields.map((f) => ({ ...f, status: "removed" })),
+          applyEffect: oldApply,
+          applyAssignments: oldApply
+            ? splitTopLevel(oldApply, ",").map((text) => ({ text, status: "removed" }))
+            : undefined,
+          status: "removed",
+        });
+      }
+    } else if (item.op === "+") {
+      const newApply = newApplyByEvent.get(item.name);
+      events.push({
+        name: item.name,
+        rawPayload: item.rawPayload,
+        fields: item.fields.map((f) => ({ ...f, status: "added" })),
+        applyEffect: newApply,
+        applyAssignments: newApply
+          ? splitTopLevel(newApply, ",").map((text) => ({ text, status: "added" }))
+          : undefined,
+        status: "added",
+      });
+    } else {
+      const oldApply = oldApplyByEvent.get(item.name);
+      const newApply = newApplyByEvent.get(item.name);
+      const applyChanged = oldApply !== newApply;
+      const applyAssignments = diffApplyAssignments(oldApply, newApply);
+      events.push({
+        name: item.name,
+        rawPayload: item.rawPayload,
+        fields: item.fields.map((f) => ({ ...f, status: "unchanged" })),
+        applyEffect: newApply ?? oldApply,
+        applyAssignments: applyAssignments.length > 0 ? applyAssignments : undefined,
+        status: applyChanged ? "modified" : "unchanged",
+      });
+    }
   }
 
   // Parse transitions + terminal states

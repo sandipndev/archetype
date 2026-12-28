@@ -23,12 +23,15 @@ pub fn router() -> Router<Arc<Store>> {
         .route("/api/atlas/{id}/files", get(list_atlas_files))
         .route("/api/atlas/{id}/file/{*path}", get(get_atlas_file))
         .route("/api/atlas/{id}/sourcemap", get(get_atlas_sourcemap))
+        .route("/api/atlas/{id}/flows", get(get_atlas_flows))
         .route("/api/review/{id}", get(get_review))
         .route("/api/review/{id}/spec", get(get_review_spec))
         .route("/api/review/{id}/sourcemap", get(get_review_sourcemap))
+        .route("/api/review/{id}/flows", get(get_review_flows))
         .route("/api/review/{id}/base", get(get_review_base))
         .route("/api/review/{id}/base/file/{*path}", get(get_review_base_file))
         .route("/api/review/{id}/base/sourcemap", get(get_review_base_sourcemap))
+        .route("/api/review/{id}/base/flows", get(get_review_base_flows))
         .route("/api/source/{kind}/{id}", get(lookup_source))
 }
 
@@ -370,6 +373,25 @@ async fn get_atlas_sourcemap(
     Ok(Json(sm))
 }
 
+async fn get_atlas_flows(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let body = store
+        .read_atlas_flows_json(&id)
+        .await
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )],
+        (*body).clone(),
+    )
+        .into_response())
+}
+
 async fn get_review(
     State(store): State<Arc<Store>>,
     Path(id): Path<String>,
@@ -447,6 +469,44 @@ async fn get_review_base_sourcemap(
         .read_review_base_sourcemap(&id)
         .map_err(|e| ApiError::not_found(e.to_string()))?;
     Ok(Json(sm))
+}
+
+async fn get_review_base_flows(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let body = store
+        .read_review_base_flows_json(&id)
+        .await
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )],
+        (*body).clone(),
+    )
+        .into_response())
+}
+
+async fn get_review_flows(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let body = store
+        .read_review_diff_flows_json(&id)
+        .await
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )],
+        (*body).clone(),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]

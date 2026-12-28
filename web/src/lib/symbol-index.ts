@@ -193,6 +193,18 @@ export function buildSymbolIndex(sm: AtlasSourceMap): SymbolIndex {
       priority = 9;
       name = rest.replace(/^:+/, "");
       crateName = inferCrateFromRelPath(loc.relPath);
+    } else if (prefix === "entrypoint") {
+      kind = "graphql";
+      priority = 10;
+      const parts = rest.split("::");
+      crateName = parts[0];
+      name = parts[parts.length - 1];
+    } else if (prefix === "job" || prefix === "sweep" || prefix === "subscription") {
+      kind = "effect";
+      priority = 11;
+      const parts = rest.split("::");
+      crateName = parts[0];
+      name = parts[parts.length - 1];
     }
 
     if (kind && name) {

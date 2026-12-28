@@ -3099,13 +3099,7 @@ fn extract_value_impl(
                     || ret.starts_with(&format!("Result<{type_name}"))
                     || ret.starts_with("Option<Self")
                     || ret.starts_with(&format!("Option<{type_name}"));
-                let is_ctor = returns_self
-                    && (is_result
-                        || fname.starts_with("try_")
-                        || fname.starts_with("parse")
-                        || fname.starts_with("validate")
-                        || fname.starts_with("from_")
-                        || fname == "new");
+                let is_ctor = returns_self;
                 let val_flow = crate::flow_ir::lower_block(
                     &func.block,
                     is_fault_return_type(&ret),

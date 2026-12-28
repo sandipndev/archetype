@@ -6,8 +6,9 @@ use archetype_hooks::callers::{
 use archetype_hooks::ingress::ExternalIoMethodFact;
 use archetype_hooks::services::{ServiceDefFact, ServiceImplFact, ServiceMethodFact};
 use archetype_ir::{
-    DomainAtlas, EntityCaller, ServiceCallStep, ServiceCtxKind, ServiceDepKind, ServiceDepModel,
-    ServiceKind, ServiceMethodModel, ServiceModel, ServiceStepKind, SourceMap, Visibility,
+    DomainAtlas, EntityCaller, Layer, ServiceCallStep, ServiceCtxKind, ServiceDepKind,
+    ServiceDepModel, ServiceKind, ServiceMethodModel, ServiceModel, ServiceStepKind, SourceMap,
+    Visibility,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -183,6 +184,7 @@ pub fn attach_services(
         let mut all_methods: Vec<(ServiceMethodFact, Vec<String>)> = Vec::new();
         let mut pub_method_count = 0usize;
         let mut has_ctx_method = false;
+        let mut has_authed_ctx_method = false;
 
         for imp in impls {
             for m in &imp.methods {
@@ -194,6 +196,11 @@ pub fn attach_services(
                 }
                 if m.ctx_kind != ServiceCtxKind::None {
                     has_ctx_method = true;
+                }
+                if m.vis != Visibility::Private
+                    && matches!(m.ctx_kind, ServiceCtxKind::Write | ServiceCtxKind::Query)
+                {
+                    has_authed_ctx_method = true;
                 }
                 if m.vis != Visibility::Private {
                     pub_method_count += 1;
@@ -223,8 +230,14 @@ pub fn attach_services(
                 || bare.ends_with("Spawner")
         });
 
+        let is_domain_crate = atlas
+            .crates
+            .get(cname)
+            .is_some_and(|cm| cm.layer == Layer::Domain);
+
         let qualifies = sname.ends_with("Service")
-            || (def.in_service_file && (has_domain_dep || has_ctx_method));
+            || (def.in_service_file && (has_domain_dep || has_ctx_method))
+            || (is_domain_crate && has_authed_ctx_method);
         if !qualifies {
             continue;
         }

@@ -13,12 +13,14 @@ import {
   api,
   type AtlasIndex,
   type AtlasMeta,
+  type FlowGraph,
   type HealthResponse,
   type HistoryResponse,
   type PrReviewBundle,
   type ReviewMeta,
   type SourceMatch,
 } from "./api";
+import { buildFlowIndex, type FlowIndex } from "./flow-slicer";
 import type { PillarKey } from "./pillars";
 import type { OutlineItem } from "./spec-parser";
 import {
@@ -48,12 +50,13 @@ export interface ResolvedSymbolTarget {
 
 export type ActivityView =
   | "explorer"
+  | "flows"
   | "search"
   | "reviews"
-  | "crates"
   | "compile";
 
 export type WorkspaceMode = "atlas" | "review";
+export type ThemeMode = "dark" | "light";
 export type BottomPanelTab = "sourcemap" | "problems" | "mcp";
 export type InspectorTab = "outline" | "references" | "sourcemap";
 
@@ -65,6 +68,7 @@ export interface EditorTab {
   badge?: string;
   kind:
     | "spec"
+    | "flow"
     | "atlas-overview"
     | "crates"
     | "review-entities"
@@ -108,6 +112,10 @@ interface WorkbenchContextValue {
   workspaceMode: Accessor<WorkspaceMode>;
   setWorkspaceMode: (mode: WorkspaceMode) => void;
 
+  theme: Accessor<ThemeMode>;
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
+
   activeView: Accessor<ActivityView>;
   setActiveView: (view: ActivityView) => void;
   toggleActivityView: (view: ActivityView) => void;
@@ -150,6 +158,12 @@ interface WorkbenchContextValue {
   ensureReviewLoaded: (id: string) => Promise<ActiveReviewState | null>;
   setActiveReview: (review: ActiveReviewState | null) => void;
 
+  activeFlowIndex: Accessor<FlowIndex | null>;
+  flowLoading: Accessor<boolean>;
+  flowError: Accessor<string | null>;
+  ensureAtlasFlowsLoaded: (atlasId: string) => Promise<FlowIndex | null>;
+  ensureReviewFlowsLoaded: (reviewId: string) => Promise<FlowIndex | null>;
+
   openTabs: Accessor<EditorTab[]>;
   registerTab: (tab: EditorTab) => void;
   closeTab: (id: string) => EditorTab | null;
@@ -186,6 +200,32 @@ export function WorkbenchProvider(props: ParentProps) {
   });
 
   const [workspaceMode, setWorkspaceMode] = createSignal<WorkspaceMode>("atlas");
+  const initialTheme: ThemeMode =
+    typeof window !== "undefined" &&
+    window.localStorage.getItem("archetype-theme") === "light"
+      ? "light"
+      : "dark";
+  const [theme, setThemeSignal] = createSignal<ThemeMode>(initialTheme);
+
+  const setTheme = (next: ThemeMode) => {
+    setThemeSignal(next);
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = next;
+    }
+    try {
+      window.localStorage.setItem("archetype-theme", next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleTheme = () => setTheme(theme() === "dark" ? "light" : "dark");
+
+  createEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = theme();
+    }
+  });
   const [activeView, setActiveView] = createSignal<ActivityView>("explorer");
   const [sidebarOpen, setSidebarOpen] = createSignal(true);
   const [sidebarWidth, setSidebarWidth] = createSignal(276);
@@ -236,6 +276,77 @@ export function WorkbenchProvider(props: ParentProps) {
     Record<string, LoadedAtlas>
   >({});
   const inFlightReviewBase = new Map<string, Promise<LoadedAtlas | null>>();
+
+  const [flowCache, setFlowCache] = createSignal<Record<string, FlowIndex>>({});
+  const [flowLoading, setFlowLoading] = createSignal(false);
+  const [flowError, setFlowError] = createSignal<string | null>(null);
+  const inFlightFlows = new Map<string, Promise<FlowIndex | null>>();
+
+  const ensureAtlasFlowsLoaded = async (
+    atlasId: string,
+  ): Promise<FlowIndex | null> => {
+    const key = `atlas:${atlasId}`;
+    const existing = flowCache()[key];
+    if (existing) {
+      setFlowError(null);
+      return existing;
+    }
+    const inflight = inFlightFlows.get(key);
+    if (inflight) return inflight;
+
+    setFlowLoading(true);
+    setFlowError(null);
+    const p = api
+      .getAtlasFlows(atlasId)
+      .then((g: FlowGraph) => {
+        const idx = buildFlowIndex(g);
+        setFlowCache((prev) => ({ ...prev, [key]: idx }));
+        return idx;
+      })
+      .catch((err) => {
+        setFlowError(err instanceof Error ? err.message : String(err));
+        return null;
+      })
+      .finally(() => {
+        inFlightFlows.delete(key);
+        setFlowLoading(false);
+      });
+    inFlightFlows.set(key, p);
+    return p;
+  };
+
+  const ensureReviewFlowsLoaded = async (
+    reviewId: string,
+  ): Promise<FlowIndex | null> => {
+    const key = `review:${reviewId}`;
+    const existing = flowCache()[key];
+    if (existing) {
+      setFlowError(null);
+      return existing;
+    }
+    const inflight = inFlightFlows.get(key);
+    if (inflight) return inflight;
+
+    setFlowLoading(true);
+    setFlowError(null);
+    const p = api
+      .getReviewFlows(reviewId)
+      .then((g: FlowGraph) => {
+        const idx = buildFlowIndex(g);
+        setFlowCache((prev) => ({ ...prev, [key]: idx }));
+        return idx;
+      })
+      .catch((err) => {
+        setFlowError(err instanceof Error ? err.message : String(err));
+        return null;
+      })
+      .finally(() => {
+        inFlightFlows.delete(key);
+        setFlowLoading(false);
+      });
+    inFlightFlows.set(key, p);
+    return p;
+  };
 
   const ensureSymbolIndexLoaded = async (
     atlasId: string,
@@ -398,17 +509,8 @@ export function WorkbenchProvider(props: ParentProps) {
 
   const refreshHistory = async () => {
     try {
-      const [h, hist] = await Promise.all([api.health(), api.history()]);
+      const h = await api.health();
       setHealth(h);
-      setHistory(hist);
-      if (!activeAtlasId() && hist.atlases.length > 0) {
-        const firstId = hist.atlases[0].id;
-        setActiveAtlasId(firstId);
-        void ensureAtlasLoaded(firstId);
-      }
-      if (!activeReviewId() && hist.reviews.length > 0) {
-        setActiveReviewId(hist.reviews[0].id);
-      }
     } catch {
       // keep previous state on transient failure
     }
@@ -441,6 +543,10 @@ export function WorkbenchProvider(props: ParentProps) {
       } else if (mod && e.shiftKey && e.key.toLowerCase() === "e") {
         e.preventDefault();
         setActiveView("explorer");
+        setSidebarOpen(true);
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        setActiveView("flows");
         setSidebarOpen(true);
       }
     };
@@ -511,6 +617,41 @@ export function WorkbenchProvider(props: ParentProps) {
     return reviewBaseCache()[rev.meta.id] ?? null;
   });
 
+  const activeFlowIndex = createMemo(() => {
+    if (workspaceMode() === "review") {
+      const rev = activeReview();
+      if (rev?.meta.has_base) {
+        return flowCache()[`review:${rev.meta.id}`] ?? null;
+      }
+      const aid = symbolAtlasId();
+      return aid ? (flowCache()[`atlas:${aid}`] ?? null) : null;
+    }
+    const aid = activeAtlasId();
+    return aid ? (flowCache()[`atlas:${aid}`] ?? null) : null;
+  });
+
+  createEffect(() => {
+    if (activeView() !== "flows") return;
+    if (workspaceMode() === "review") {
+      const rev = activeReview();
+      if (rev?.meta.has_base) {
+        if (!flowCache()[`review:${rev.meta.id}`]) {
+          void ensureReviewFlowsLoaded(rev.meta.id);
+        }
+        return;
+      }
+      const aid = symbolAtlasId();
+      if (aid && !flowCache()[`atlas:${aid}`]) {
+        void ensureAtlasFlowsLoaded(aid);
+      }
+    } else {
+      const aid = activeAtlasId();
+      if (aid && !flowCache()[`atlas:${aid}`]) {
+        void ensureAtlasFlowsLoaded(aid);
+      }
+    }
+  });
+
   createEffect(() => {
     const rev = activeReview();
     if (rev?.meta.has_base) {
@@ -550,7 +691,13 @@ export function WorkbenchProvider(props: ParentProps) {
     const atlasDef = resolveSymbolInAtlas(symIdx, rawToken, contextRelPath);
 
     const shouldOpenVisual = (relPath: string) => {
-      if (!relPath.startsWith("entities/")) return false;
+      if (
+        !relPath.startsWith("entities/") &&
+        !relPath.startsWith("services/") &&
+        !relPath.startsWith("effects/")
+      ) {
+        return false;
+      }
       // Clicking a symbol in the SAME file while already in Visual jumps to its Spec/code line!
       if ((origin === "atlas-visual" || origin === "review-visual") && relPath === contextRelPath) {
         return false;
@@ -698,6 +845,16 @@ export function WorkbenchProvider(props: ParentProps) {
         copy[idx] = tab;
         return copy;
       }
+      // Reuse the active Flow tab (VS Code preview-tab style) so browsing flows in
+      // Flow Explorer doesn't spam 10 identical-looking tabs across the tab strip.
+      if (tab.kind === "flow") {
+        const flowIdx = prev.findIndex((t) => t.kind === "flow");
+        if (flowIdx !== -1) {
+          const copy = prev.slice();
+          copy[flowIdx] = tab;
+          return copy;
+        }
+      }
       const next = [...prev, tab];
       return next.length > 18 ? next.slice(next.length - 18) : next;
     });
@@ -738,6 +895,9 @@ export function WorkbenchProvider(props: ParentProps) {
         refreshHistory,
         workspaceMode,
         setWorkspaceMode,
+        theme,
+        setTheme,
+        toggleTheme,
         activeView,
         setActiveView,
         toggleActivityView,
@@ -773,6 +933,11 @@ export function WorkbenchProvider(props: ParentProps) {
         reviewError,
         ensureReviewLoaded,
         setActiveReview,
+        activeFlowIndex,
+        flowLoading,
+        flowError,
+        ensureAtlasFlowsLoaded,
+        ensureReviewFlowsLoaded,
         openTabs,
         registerTab,
         closeTab,

@@ -36,8 +36,8 @@ export interface CrateEntry {
   name: string;
   path: string;
   layer: string;
-  workspace_deps: string[];
-  external_deps: Record<string, string>;
+  workspace_deps?: string[];
+  external_deps?: Record<string, string>;
 }
 
 export interface ReverseEdges {
@@ -161,6 +161,92 @@ export interface HistoryResponse {
   reviews: ReviewMeta[];
 }
 
+export type FlowNodeKind =
+  | "gql_mutation"
+  | "gql_query"
+  | "gql_subscription"
+  | "http_route"
+  | "effect"
+  | "service_op"
+  | "entity"
+  | "public_event"
+  | "job"
+  | "ledger"
+  | "io"
+  | "plan";
+
+export type FlowEdgeKind =
+  | "calls"
+  | "mutates"
+  | "queries"
+  | "posts_ledger"
+  | "spawns"
+  | "emits"
+  | "consumes"
+  | "external_io"
+  | "plan_phase";
+
+export type FlowDiffStatus = "added" | "removed" | "modified";
+
+export interface FlowDiffSummary {
+  changed_node_ids: string[];
+  affected_root_ids: string[];
+  added_nodes: number;
+  removed_nodes: number;
+  modified_nodes: number;
+  added_edges: number;
+  removed_edges: number;
+}
+
+export interface FlowNode {
+  id: string;
+  kind: FlowNodeKind;
+  subkind?: string;
+  label: string;
+  crate_name: string;
+  layer?: string;
+  detail?: string;
+  spec_path?: string;
+  spec_line?: number;
+  spec_hash?: string;
+  diff?: FlowDiffStatus;
+}
+
+export interface FlowEdge {
+  from: string;
+  to: string;
+  kind: FlowEdgeKind;
+  async_edge: boolean;
+  label?: string;
+  emits_events?: string[];
+  diff?: FlowDiffStatus;
+}
+
+export interface PlanPhase {
+  name: string;
+  blocking: boolean;
+  after: string[];
+  target_job_id?: string;
+  target_label?: string;
+  diff?: FlowDiffStatus;
+}
+
+export interface ProcessPlan {
+  id: string;
+  name: string;
+  crate_name: string;
+  orchestrator?: string;
+  spec_path: string;
+  phases: PlanPhase[];
+}
+
+export interface FlowGraph {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+  plans: ProcessPlan[];
+  diff_summary?: FlowDiffSummary;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
   const text = await resp.text();
@@ -229,6 +315,9 @@ export const api = {
   getAtlasSourceMap: (id: string) =>
     fetchJson<AtlasSourceMap>(`/api/atlas/${encodeURIComponent(id)}/sourcemap`),
 
+  getAtlasFlows: (id: string) =>
+    fetchJson<FlowGraph>(`/api/atlas/${encodeURIComponent(id)}/flows`),
+
   lookupSource: (
     kind: "atlas" | "review",
     id: string,
@@ -270,5 +359,13 @@ export const api = {
   getReviewBaseSourceMap: (id: string) =>
     fetchJson<AtlasSourceMap>(
       `/api/review/${encodeURIComponent(id)}/base/sourcemap`,
+    ),
+
+  getReviewFlows: (id: string) =>
+    fetchJson<FlowGraph>(`/api/review/${encodeURIComponent(id)}/flows`),
+
+  getReviewBaseFlows: (id: string) =>
+    fetchJson<FlowGraph>(
+      `/api/review/${encodeURIComponent(id)}/base/flows`,
     ),
 };

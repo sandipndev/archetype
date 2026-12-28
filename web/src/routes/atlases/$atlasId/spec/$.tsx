@@ -1,10 +1,14 @@
-import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import { createFileRoute, useNavigate } from "@tanstack/solid-router";
-import { Check, Copy, Loader2 } from "@/components/icons";
+import { Check, Copy, Loader2, Workflow } from "@/components/icons";
 import { api, type SourceMatch } from "@/lib/api";
+import { inferFlowNodeIdFromSpecPath } from "@/lib/flow-slicer";
 import { getFileBaseName, getSpecCrateAndName, inferPillarFromPath } from "@/lib/pillars";
 import { extractOutline } from "@/lib/spec-parser";
+import { CrateDepsGraph } from "@/components/CrateDepsGraph";
+import { EffectVisualDiff } from "@/components/EffectVisualDiff";
 import { EntityVisualDiff } from "@/components/EntityVisualDiff";
+import { ServiceVisualDiff } from "@/components/ServiceVisualDiff";
 import { SpecEditor } from "@/components/SpecEditor";
 import { SpecInspector } from "@/components/SpecInspector";
 import { useWorkbench } from "@/lib/workbench";
@@ -30,7 +34,14 @@ function SpecEditorRoute() {
   const relPath = () => params()._splat || "";
   const atlasId = () => params().atlasId;
 
-  const supportsVisual = createMemo(() => inferPillarFromPath(relPath()) === "entities");
+  const pillar = createMemo(() => inferPillarFromPath(relPath()));
+  const supportsVisual = createMemo(
+    () =>
+      pillar() === "entities" ||
+      pillar() === "services" ||
+      pillar() === "effects" ||
+      pillar() === "crates",
+  );
 
   const activeView = createMemo<"visual" | "spec">(() => {
     if (!supportsVisual()) return "spec";
@@ -157,33 +168,60 @@ function SpecEditorRoute() {
     window.setTimeout(() => setCopied(false), 1500);
   };
 
+  const flowNodeId = createMemo(() => inferFlowNodeIdFromSpecPath(relPath()));
+
+  const openInFlowExplorer = () => {
+    const nid = flowNodeId();
+    if (!nid) return;
+    wb.setActiveView("flows");
+    wb.setSidebarOpen(true);
+    void navigate({
+      to: "/atlases/$atlasId/flows",
+      params: { atlasId: atlasId() },
+      search: { node: nid },
+    });
+  };
+
   const viewToggle = () => (
-    <Show when={supportsVisual()}>
-      <div class="mr-1 inline-flex rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-sidebar)] p-[1px] font-mono text-[10.5px]">
+    <div class="mr-1 inline-flex items-center gap-1.5">
+      <Show when={flowNodeId()}>
         <button
           type="button"
-          onClick={() => setView("visual")}
-          class={`rounded-[2px] px-2 py-[1px] transition ${
-            activeView() === "visual"
-              ? "bg-[var(--vscode-active)] text-white"
-              : "text-[var(--vscode-fg-muted)] hover:text-white"
-          }`}
+          onClick={openInFlowExplorer}
+          class="inline-flex items-center gap-1 rounded border border-[#c586c0]/40 bg-[#c586c0]/10 px-2 py-[2px] font-mono text-[10.5px] text-[#e5b5e2] transition hover:border-[#c586c0]/70 hover:bg-[#c586c0]/20 hover:text-white"
+          title="Trace end-to-end flow in Flow Explorer"
         >
-          Visual
+          <Workflow class="h-3 w-3" />
+          <span>Flow</span>
         </button>
-        <button
-          type="button"
-          onClick={() => setView("spec")}
-          class={`rounded-[2px] px-2 py-[1px] transition ${
-            activeView() === "spec"
-              ? "bg-[var(--vscode-active)] text-white"
-              : "text-[var(--vscode-fg-muted)] hover:text-white"
-          }`}
-        >
-          Spec
-        </button>
-      </div>
-    </Show>
+      </Show>
+      <Show when={supportsVisual()}>
+        <div class="inline-flex rounded border border-[var(--vscode-border-strong)] bg-[var(--vscode-sidebar)] p-[1px] font-mono text-[10.5px]">
+          <button
+            type="button"
+            onClick={() => setView("visual")}
+            class={`rounded-[2px] px-2 py-[1px] transition ${
+              activeView() === "visual"
+                ? "bg-[var(--vscode-active)] text-white"
+                : "text-[var(--vscode-fg-muted)] hover:text-white"
+            }`}
+          >
+            Visual
+          </button>
+          <button
+            type="button"
+            onClick={() => setView("spec")}
+            class={`rounded-[2px] px-2 py-[1px] transition ${
+              activeView() === "spec"
+                ? "bg-[var(--vscode-active)] text-white"
+                : "text-[var(--vscode-fg-muted)] hover:text-white"
+            }`}
+          >
+            Spec
+          </button>
+        </div>
+      </Show>
+    </div>
   );
 
   return (
@@ -243,13 +281,40 @@ function SpecEditorRoute() {
                   </div>
                 </div>
 
-                <div class="min-h-0 flex-1 overflow-y-auto">
-                  <EntityVisualDiff
-                    relPath={relPath()}
-                    content={content()}
-                    mode="snapshot"
-                  />
-                </div>
+                <Switch>
+                  <Match when={pillar() === "crates"}>
+                    <div class="min-h-0 flex-1 overflow-hidden">
+                      <CrateDepsGraph content={content()} mode="snapshot" />
+                    </div>
+                  </Match>
+                  <Match when={pillar() === "services"}>
+                    <div class="min-h-0 flex-1 overflow-y-auto">
+                      <ServiceVisualDiff
+                        relPath={relPath()}
+                        content={content()}
+                        mode="snapshot"
+                      />
+                    </div>
+                  </Match>
+                  <Match when={pillar() === "effects"}>
+                    <div class="min-h-0 flex-1 overflow-y-auto">
+                      <EffectVisualDiff
+                        relPath={relPath()}
+                        content={content()}
+                        mode="snapshot"
+                      />
+                    </div>
+                  </Match>
+                  <Match when={pillar() === "entities"}>
+                    <div class="min-h-0 flex-1 overflow-y-auto">
+                      <EntityVisualDiff
+                        relPath={relPath()}
+                        content={content()}
+                        mode="snapshot"
+                      />
+                    </div>
+                  </Match>
+                </Switch>
               </div>
             </Show>
           </Show>

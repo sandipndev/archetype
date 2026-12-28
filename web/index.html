@@ -3,7 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Archetype | Domain IDE</title>
+    <script>
+      try {
+        var t = localStorage.getItem("archetype-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.dataset.theme = t;
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body class="overflow-hidden bg-[#1f1f1f] text-[#cccccc] antialiased selection:bg-[#264f78] selection:text-white">
     <div id="root"></div>

@@ -2,12 +2,11 @@ import { Show } from "solid-js";
 import { useNavigate } from "@tanstack/solid-router";
 import {
   Files,
-  GitPullRequest,
   Home,
-  Network,
   Play,
   Search,
   Terminal,
+  Workflow,
 } from "@/components/icons";
 import { useWorkbench, type ActivityView } from "@/lib/workbench";
 
@@ -52,8 +51,6 @@ export function ActivityBar() {
   const isViewActive = (v: ActivityView) =>
     wb.sidebarOpen() && wb.activeView() === v;
 
-  const reviewCount = () => wb.history().reviews.length;
-
   return (
     <aside class="flex w-[48px] shrink-0 select-none flex-col justify-between border-r border-[var(--vscode-border)] bg-[var(--vscode-sidebar)]">
       <div class="flex flex-col items-center">
@@ -67,6 +64,15 @@ export function ActivityBar() {
         </ActivityButton>
 
         <ActivityButton
+          view="flows"
+          active={isViewActive("flows")}
+          label="Flow Explorer (⌘⇧G)"
+          onClick={() => wb.toggleActivityView("flows")}
+        >
+          <Workflow class="h-[20px] w-[20px] stroke-[1.6]" />
+        </ActivityButton>
+
+        <ActivityButton
           view="search"
           active={isViewActive("search")}
           label="Search Specs & Rust Source Map (⌘⇧F)"
@@ -76,37 +82,9 @@ export function ActivityBar() {
         </ActivityButton>
 
         <ActivityButton
-          view="reviews"
-          active={isViewActive("reviews")}
-          label="PR & Commit Reviews"
-          badge={reviewCount()}
-          onClick={() => wb.toggleActivityView("reviews")}
-        >
-          <GitPullRequest class="h-[20px] w-[20px] stroke-[1.6]" />
-        </ActivityButton>
-
-        <ActivityButton
-          view="crates"
-          active={isViewActive("crates")}
-          label="Workspace Crates & Architecture"
-          onClick={() => {
-            wb.toggleActivityView("crates");
-            const id = wb.activeAtlasId();
-            if (id) {
-              void navigate({
-                to: "/atlases/$atlasId/crates",
-                params: { atlasId: id },
-              });
-            }
-          }}
-        >
-          <Network class="h-[20px] w-[20px] stroke-[1.6]" />
-        </ActivityButton>
-
-        <ActivityButton
           view="compile"
           active={isViewActive("compile")}
-          label="Compile Repo / PR"
+          label="Open GitHub Link"
           onClick={() => {
             wb.toggleActivityView("compile");
           }}

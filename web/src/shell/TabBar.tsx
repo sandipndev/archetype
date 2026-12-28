@@ -9,18 +9,28 @@ import {
   Layers,
   Network,
   Play,
+  Workflow,
   X,
 } from "@/components/icons";
+import { DomainSymbol, pillarToSymbolKind } from "@/components/DomainSymbol";
 import { useWorkbench, type EditorTab } from "@/lib/workbench";
 import { PILLAR_META } from "@/lib/pillars";
+
+function middleTruncateTab(text: string, maxLen = 28): string {
+  if (text.length <= maxLen) return text;
+  const tail = Math.max(12, Math.floor(maxLen * 0.56));
+  const head = Math.max(6, maxLen - tail - 1);
+  return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
+}
 
 function TabIcon(props: { tab: EditorTab }) {
   if ((props.tab.kind === "spec" || props.tab.kind === "review-diff") && props.tab.pillar) {
     const meta = PILLAR_META[props.tab.pillar];
     return (
-      <span
-        class="inline-block h-2 w-2 shrink-0 rounded-full"
-        style={{ background: meta.color }}
+      <DomainSymbol
+        kind={pillarToSymbolKind(props.tab.pillar)}
+        color={meta.color}
+        size={13}
       />
     );
   }
@@ -29,6 +39,9 @@ function TabIcon(props: { tab: EditorTab }) {
   }
   if (props.tab.kind === "crates") {
     return <Network class="h-3.5 w-3.5 shrink-0 text-[#d7ba7d]" />;
+  }
+  if (props.tab.kind === "flow") {
+    return <Workflow class="h-3.5 w-3.5 shrink-0 text-[#c586c0]" />;
   }
   if (props.tab.kind === "review-entities") {
     return <Layers class="h-3.5 w-3.5 shrink-0 text-[#4ec9b0]" />;
@@ -54,18 +67,36 @@ function TabIcon(props: { tab: EditorTab }) {
 export function TabBar() {
   const wb = useWorkbench();
   const navigate = useNavigate();
-  const pathname = useLocation({
-    select: (loc) => loc.pathname,
+  const location = useLocation({
+    select: (loc) => ({
+      pathname: loc.pathname,
+      searchStr: loc.searchStr,
+    }),
   });
+
+  const isTabActive = (tabId: string) => {
+    const loc = location();
+    if (tabId.includes("?")) {
+      return (
+        decodeURIComponent(`${loc.pathname}${loc.searchStr || ""}`) ===
+        decodeURIComponent(tabId)
+      );
+    }
+    return decodeURIComponent(loc.pathname) === decodeURIComponent(tabId);
+  };
+
+  const navigateToTab = (tabId: string) => {
+    void navigate({ href: tabId } as any);
+  };
 
   const handleClose = (e: MouseEvent, id: string) => {
     e.preventDefault();
     e.stopPropagation();
-    const isCurrent = decodeURIComponent(pathname()) === decodeURIComponent(id);
+    const isCurrent = isTabActive(id);
     const fallback = wb.closeTab(id);
     if (isCurrent) {
       if (fallback) {
-        void navigate({ to: fallback.id as any });
+        navigateToTab(fallback.id);
       } else {
         void navigate({ to: "/" });
       }
@@ -103,8 +134,13 @@ export function TabBar() {
         <div class="flex h-[35px] items-stretch overflow-x-auto border-b border-[var(--vscode-border)]">
           <For each={wb.openTabs()}>
             {(tab) => {
-              const active = () =>
-                decodeURIComponent(pathname()) === decodeURIComponent(tab.id);
+              const active = () => isTabActive(tab.id);
+              const qIdx = tab.id.indexOf("?");
+              const linkTo = qIdx >= 0 ? tab.id.slice(0, qIdx) : tab.id;
+              const linkSearch =
+                qIdx >= 0
+                  ? Object.fromEntries(new URLSearchParams(tab.id.slice(qIdx + 1)))
+                  : undefined;
               return (
                 <div
                   onAuxClick={(e) => {
@@ -120,22 +156,23 @@ export function TabBar() {
                     <span class="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] bg-[var(--vscode-accent)]" />
                   </Show>
                   <Link
-                    to={tab.id as any}
+                    to={linkTo as any}
+                    search={linkSearch as any}
                     class="flex h-full items-center gap-1.5 pl-3 pr-1.5"
                     title={tab.sublabel ? `${tab.sublabel}/${tab.label}` : tab.label}
                   >
                     <TabIcon tab={tab} />
-                    <span class="max-w-[180px] truncate font-mono text-[12px]">
-                      {tab.label}
+                    <span class="max-w-[230px] truncate font-mono text-[12px]">
+                      {middleTruncateTab(tab.label, 28)}
                     </span>
+                    <Show when={tab.sublabel}>
+                      <span class="hidden max-w-[110px] truncate font-mono text-[10.5px] opacity-50 xl:inline">
+                        {tab.sublabel}
+                      </span>
+                    </Show>
                     <Show when={tab.badge}>
                       <span class="font-mono text-[10px] font-semibold text-[#e2c08d]">
                         {tab.badge}
-                      </span>
-                    </Show>
-                    <Show when={tab.sublabel && !tab.badge}>
-                      <span class="hidden max-w-[100px] truncate font-mono text-[10.5px] opacity-50 xl:inline">
-                        {tab.sublabel}
                       </span>
                     </Show>
                   </Link>

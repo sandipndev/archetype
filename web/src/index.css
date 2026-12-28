@@ -35,6 +35,119 @@
   --tok-removed: #f85149;
 }
 
+:root[data-theme="light"] {
+  --vscode-bg: #ffffff;
+  --vscode-sidebar: #f6f6f7;
+  --vscode-panel: #f6f6f7;
+  --vscode-elevated: #eceef1;
+  --vscode-input: #ffffff;
+  --vscode-hover: #e7e9ed;
+  --vscode-active: #dce6f2;
+  --vscode-selection: #d3e5fa;
+  --vscode-border: #e3e5e8;
+  --vscode-border-strong: #cdd1d8;
+  --vscode-accent: #005fb8;
+  --vscode-accent-hover: #02529e;
+  --vscode-fg: #2c2f36;
+  --vscode-fg-bright: #111318;
+  --vscode-fg-muted: #5c6370;
+  --vscode-fg-subtle: #88909c;
+
+  /* VS Code Light Modern syntax tokens */
+  --tok-keyword: #0000ff;
+  --tok-control: #af00db;
+  --tok-type: #267f99;
+  --tok-fn: #795e26;
+  --tok-var: #001080;
+  --tok-string: #a31515;
+  --tok-number: #098658;
+  --tok-comment: #008000;
+  --tok-tag: #795e26;
+  --tok-op: #3b3b3b;
+  --tok-err: #cd3131;
+  --tok-warn: #9a6700;
+  --tok-added: #1a7f37;
+  --tok-removed: #cf222e;
+}
+
+/* Light-mode overrides for legacy dark hex utility classes used across visual/editor panels */
+:root[data-theme="light"] .bg-\[\#141414\],
+:root[data-theme="light"] .bg-\[\#151515\],
+:root[data-theme="light"] .bg-\[\#161616\],
+:root[data-theme="light"] .bg-\[\#171717\] {
+  background-color: #f7f8fa !important;
+}
+
+:root[data-theme="light"] .bg-\[\#181818\],
+:root[data-theme="light"] .bg-\[\#191919\],
+:root[data-theme="light"] .bg-\[\#1a1a1a\],
+:root[data-theme="light"] .bg-\[\#1b1b1b\],
+:root[data-theme="light"] .bg-\[\#1c1c1c\],
+:root[data-theme="light"] .bg-\[\#1d1d1d\],
+:root[data-theme="light"] .bg-\[\#1e1e1e\],
+:root[data-theme="light"] .bg-\[\#1f1f1f\] {
+  background-color: #ffffff !important;
+}
+
+:root[data-theme="light"] .bg-\[\#1b1b1b\]\/90,
+:root[data-theme="light"] .bg-\[\#1f1f1f\]\/95 {
+  background-color: rgba(255, 255, 255, 0.94) !important;
+}
+
+:root[data-theme="light"] .bg-\[\#222222\],
+:root[data-theme="light"] .bg-\[\#252526\],
+:root[data-theme="light"] .bg-\[\#262626\] {
+  background-color: #eff1f5 !important;
+}
+
+:root[data-theme="light"] .bg-\[var\(--vscode-selection\)\].text-white,
+:root[data-theme="light"] .bg-\[var\(--vscode-active\)\].text-white {
+  color: #0b2545 !important;
+}
+
+:root[data-theme="light"] .hover\:text-white:hover {
+  color: #111318 !important;
+}
+
+:root[data-theme="light"] .text-\[\#e2c08d\] {
+  color: #8a5b00 !important;
+}
+
+:root[data-theme="light"] .text-\[\#4ec9b0\] {
+  color: #0e7a6d !important;
+}
+
+:root[data-theme="light"] .text-\[\#9cdcfe\] {
+  color: #0550ae !important;
+}
+
+:root[data-theme="light"] .text-\[\#dcdcaa\] {
+  color: #795e26 !important;
+}
+
+:root[data-theme="light"] .text-\[\#c586c0\],
+:root[data-theme="light"] .text-\[\#e5b5e2\] {
+  color: #8250df !important;
+}
+
+:root[data-theme="light"] .text-\[\#73c991\] {
+  color: #1a7f37 !important;
+}
+
+:root[data-theme="light"] .text-\[\#f0b49c\],
+:root[data-theme="light"] .text-\[\#ce9178\] {
+  color: #a33e1c !important;
+}
+
+:root[data-theme="light"] .text-\[\#98c379\] {
+  color: #1a7f37 !important;
+}
+
+:root[data-theme="light"] .text-\[\#f14c4c\],
+:root[data-theme="light"] .text-\[\#f48771\] {
+  color: #cf222e !important;
+}
+
 @layer base {
   html,
   body,
